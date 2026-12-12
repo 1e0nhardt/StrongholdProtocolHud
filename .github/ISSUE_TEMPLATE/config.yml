@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 常见问题（先看这个）
+    url: https://github.com/OWNER/REPO/blob/main/docs/player/03-常见问题.md
+    about: 版本不符 / 赛季不符 / 独占全屏 / 未签名被拦 都属于预期行为，这一页有解释
+  - name: 安装与权限
+    url: https://github.com/OWNER/REPO/blob/main/docs/player/01-下载与安装.md
+    about: 装在哪、怎么卸、绿色版怎么清理防火墙规则

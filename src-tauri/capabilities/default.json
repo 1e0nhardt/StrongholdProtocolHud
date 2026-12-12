@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "卫戍 HUD 的三个窗口：实况窗 hud（默认穿透）+ 信息窗 hud-info（普通可缩放）+ 游戏画面路线覆盖层 hud-overlay（ADR-0091 / ADR-0071）",
+  "windows": ["hud", "hud-info", "hud-overlay"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-set-position"
+  ]
+}

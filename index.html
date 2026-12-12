@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>卫戍 HUD</title>
+  </head>
+
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+    <script>
+      // 兜底（ADR-0185）：8 s 后入口还没标上 `data-booted`（bundle 没加载 / 挂载前就崩了），
+      // 给一句状态，别留一张透明窗。正常启动由 `main.ts` 写成 "1"（挂载成功）或 "failed"。
+      setTimeout(function () {
+        if (document.documentElement.dataset.booted) return;
+        var el = document.createElement("div");
+        el.textContent = "界面没有渲染出来";
+        el.setAttribute(
+          "style",
+          "position:fixed;inset:0;display:flex;align-items:center;justify-content:center;" +
+            "padding:12px;box-sizing:border-box;background:rgba(12,13,16,0.92);color:#eae6da;" +
+            "font:12px/1.6 system-ui,-apple-system,'Segoe UI',sans-serif;letter-spacing:0.04em;" +
+            "text-align:center;z-index:2147483647;",
+        );
+        document.body.appendChild(el);
+      }, 8000);
+    </script>
+  </body>
+</html>

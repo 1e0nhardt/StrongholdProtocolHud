@@ -1,0 +1,6 @@
+{
+  "_comment": "数据包身份（ADR-0201）：CI 按 tag + asset 拼 URL 从本仓的发布页下载，sha256 不符就失败。换包只改这一份，不写 URL —— 域名由工作流用 github.repository 拼。",
+  "tag": "data-261127",
+  "asset": "hud-data-261127.zip",
+  "sha256": "791c9950f6637f1d73e25f5c4640f81fba9ec838d65d08b8485aed9d2d6d3099"
+}

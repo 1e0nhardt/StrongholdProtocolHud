@@ -1,0 +1,39 @@
+# 依赖与构建产物
+node_modules/
+dist/
+
+# Tauri / Rust
+src-tauri/target/
+src-tauri/gen/
+
+# 数据包（由 `pnpm data` 从 arknights_actool 的产物导出，≈40 MB，不入库）
+public/
+
+# 发行件的校验和（pnpm checksums 生成，随发布页走，不入库）
+SHA256SUMS.txt
+
+# 数据包 zip（挂到 data-<版本> 发布上的那份资产，60 MB；身份钉在 scripts/release-data.json）
+release-assets/
+
+# 开发快循环的本地状态
+.archify/
+.dev/
+*.log
+
+# 取证资产（`pnpm dump` 出的 IL2CPP 字段表 ≈30 MB/份 + manifest，不入库；
+# 入库的是 scripts/il2cpp_contract.json 那份小契约）
+.data/
+
+# 系统 / 编辑器
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# 本地 agent 说明（每台机器自己维护，不入库）
+AGENTS.local.md
+
+# Python
+__pycache__/
+*.py[cod]

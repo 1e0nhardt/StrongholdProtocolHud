@@ -1,0 +1,159 @@
+{
+  "kind": "enemy-scale-medians",
+  "modeId": "mode_multi_abyss",
+  "measuredAt": "2026-12-02",
+  "source": "%APPDATA%/com.arknights.strongholdhud/enemy-stats/match-890382713.jsonl（74 条 / 61 个对象，按 ptr 首见回合取中位数）",
+  "note": "同一回合内不同敌人共用同一组倍率（彼此差 <1%）；已剔除未缩放对象（比值恰为 1.0）。",
+  "rounds": [
+    {
+      "round": 1,
+      "n": 1,
+      "hp": 1.2,
+      "atk": 1.1,
+      "tableHp": 1.2,
+      "tableAtk": 1.1,
+      "hpErrPct": 0,
+      "atkErrPct": 0
+    },
+    {
+      "round": 2,
+      "n": 1,
+      "hp": 1.44,
+      "atk": 1.2097,
+      "tableHp": 1.44,
+      "tableAtk": 1.21,
+      "hpErrPct": 0,
+      "atkErrPct": 0.0248
+    },
+    {
+      "round": 3,
+      "n": 4,
+      "hp": 1.5552,
+      "atk": 1.2102,
+      "tableHp": 1.5552,
+      "tableAtk": 1.21,
+      "hpErrPct": 0,
+      "atkErrPct": -0.0165
+    },
+    {
+      "round": 4,
+      "n": 5,
+      "hp": 1.8663,
+      "atk": 1.3308,
+      "tableHp": 1.86624,
+      "tableAtk": 1.331,
+      "hpErrPct": -0.0032,
+      "atkErrPct": 0.015
+    },
+    {
+      "round": 5,
+      "n": 2,
+      "hp": 2.24,
+      "atk": 1.3318,
+      "tableHp": 2.239488,
+      "tableAtk": 1.331,
+      "hpErrPct": -0.0229,
+      "atkErrPct": -0.0601
+    },
+    {
+      "round": 6,
+      "n": 5,
+      "hp": 2.6874,
+      "atk": 1.465,
+      "tableHp": 2.687386,
+      "tableAtk": 1.4641,
+      "hpErrPct": -0.0005,
+      "atkErrPct": -0.0614
+    },
+    {
+      "round": 7,
+      "n": 5,
+      "hp": 3.2253,
+      "atk": 1.4636,
+      "tableHp": 3.224863,
+      "tableAtk": 1.4641,
+      "hpErrPct": -0.0135,
+      "atkErrPct": 0.0342
+    },
+    {
+      "round": 8,
+      "n": 4,
+      "hp": 3.4827,
+      "atk": 1.4641,
+      "tableHp": 3.482852,
+      "tableAtk": 1.4641,
+      "hpErrPct": 0.0044,
+      "atkErrPct": 0
+    },
+    {
+      "round": 9,
+      "n": 4,
+      "hp": 4.3534,
+      "atk": 1.464,
+      "tableHp": 4.353565,
+      "tableAtk": 1.4641,
+      "hpErrPct": 0.0038,
+      "atkErrPct": 0.0068
+    },
+    {
+      "round": 10,
+      "n": 5,
+      "hp": 5.442,
+      "atk": 1.61,
+      "tableHp": 5.441956,
+      "tableAtk": 1.61051,
+      "hpErrPct": -0.0008,
+      "atkErrPct": 0.0317
+    },
+    {
+      "round": 11,
+      "n": 6,
+      "hp": 6.5304,
+      "atk": 1.7707,
+      "tableHp": 6.530347,
+      "tableAtk": 1.771561,
+      "hpErrPct": -0.0008,
+      "atkErrPct": 0.0486
+    },
+    {
+      "round": 12,
+      "n": 5,
+      "hp": 7.836,
+      "atk": 1.7706,
+      "tableHp": 7.836416,
+      "tableAtk": 1.771561,
+      "hpErrPct": 0.0053,
+      "atkErrPct": 0.0543
+    },
+    {
+      "round": 13,
+      "n": 4,
+      "hp": 9.0117,
+      "atk": 1.95,
+      "tableHp": 9.011879,
+      "tableAtk": 1.948717,
+      "hpErrPct": 0.002,
+      "atkErrPct": -0.0658
+    },
+    {
+      "round": 14,
+      "n": 1,
+      "hp": 10.3636,
+      "atk": 2.1438,
+      "tableHp": 10.363661,
+      "tableAtk": 2.143589,
+      "hpErrPct": 0.0006,
+      "atkErrPct": -0.0098
+    },
+    {
+      "round": 15,
+      "n": 7,
+      "hp": 11.1936,
+      "atk": 2.1429,
+      "tableHp": 11.192754,
+      "tableAtk": 2.143589,
+      "hpErrPct": -0.0076,
+      "atkErrPct": 0.0322
+    }
+  ]
+}

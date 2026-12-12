@@ -1,0 +1,79 @@
+:root {
+  --bg-panel: #1c1f26;
+  --bg-field: #292e38;
+  --bg-hover: #4d5566;
+  --bg-active: #3a4152;
+  --text: #dbe0eb;
+  --text-dim: #808796;
+  --border: #474d5c;
+  --accent: #ebb852;
+  --accent-soft: #ebb852;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: #14161c;
+  color: var(--text);
+  font-family: "Microsoft YaHei", "微软雅黑", "PingFang SC", "Segoe UI", sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+#app {
+  height: 100%;
+}
+
+/* 两个记录板家族窗口 + 覆盖层都是无边框透明窗口：整页背景必须透明，只保留组件自己的内容
+   （HUD 是半透明记录板，窗口本身也要透明才看得见下面的游戏） */
+html[data-window="pet"],
+html[data-window="pet"] body,
+html[data-window="menu"],
+html[data-window="menu"] body,
+html[data-window="hud"],
+html[data-window="hud"] body,
+html[data-window="hud-info"],
+html[data-window="hud-info"] body,
+html[data-window="hud-overlay"],
+html[data-window="hud-overlay"] body {
+  background: transparent;
+}
+
+::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+}
+::-webkit-scrollbar-track {
+  background: rgba(16, 18, 23, 0.6);
+}
+::-webkit-scrollbar-thumb {
+  background: #3d4352;
+  border-radius: 6px;
+  border: 2px solid rgba(16, 18, 23, 0.6);
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #4d5466;
+}
+
+/* 预览专用（`?window=hud` 与 `?window=hud-info`）：真窗口宽度是「实况窗固定 320 / 信息窗用户拖」
+   （ADR-0091 / ADR-0096），窗外就是游戏画面。浏览器里页面有多宽 `.hud` 就多宽，量行距 / 省略号 / 金币列宽时
+   全是假的 —— 所以这里把 #app 钉成两窗各自的默认宽（实况窗 320、信息窗 560），并给一层近黑底当
+   「游戏」。属性由 `src/browserPreview.ts` 在预览里写上（真壳子不写，窗口自己就是那个宽度）。 */
+html[data-preview-hud],
+html[data-preview-hud] body {
+  background: #14161c;
+}
+html[data-preview-hud] #app {
+  width: 320px;
+}
+html[data-preview-hud][data-window="hud-info"] #app {
+  width: 560px;
+}

@@ -1,0 +1,57 @@
+name: ci
+
+# 只跑「不需要游戏、不需要数据包」的那一半（ADR-0189）：
+#   · 结构断言 pnpm verify / pnpm docs:check、类型 pnpm type
+#   · Rust 单测 cargo test --lib（runner 本身是管理员，清单里的 requireAdministrator 才过得去）
+# 发行包（exe + 安装器）**不在日常 CI 里**：数据包 76 MB 不入库、发布 exe 要把它内嵌进去。
+# 它由 `release.yml` 构建 —— 在 `v*` tag 上正式发版、`workflow_dispatch` 干跑，那里下载数据包、
+# 逐文件对锁、跑带数据的全量 verify、出构建来源证明（ADR-0201）。发行版冒烟 `pnpm smoke:release`
+# 仍留在本地发版清单：要交互式桌面与 WebView2 调试口，托管 runner 不可靠。
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: 安装依赖
+        run: pnpm install --frozen-lockfile
+
+      # dist/ 是 Tauri 编译期要内嵌的（tauri.conf 的 frontendDist）；没有它 cargo 连 lib 都编不过
+      - name: 前端构建（生成 dist/）
+        run: pnpm build
+
+      # 干净检出上没有 public/（数据包 76 MB 不入库）：SPH_ALLOW_NO_DATA 只跳过数据包那组断言，
+      # 其余 250+ 条照旧 —— 本地跑 verify 仍然要求数据包已导入。
+      - name: 结构断言
+        env:
+          SPH_ALLOW_NO_DATA: "1"
+        run: pnpm verify
+
+      - name: 文档索引是最新的
+        run: pnpm docs:check
+
+      - name: Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust 缓存
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Rust 单测
+        run: cargo test --lib --manifest-path src-tauri/Cargo.toml

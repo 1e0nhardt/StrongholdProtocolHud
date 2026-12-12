@@ -1,0 +1,40 @@
+name: 功能建议
+description: 想加 / 想改一个行为
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        行为变更要走 ADR 评审，所以这张表先问「场景」而不是「方案」：
+        请描述**你在什么情况下缺什么**，而不是「加一个按钮」。
+
+  - type: textarea
+    id: scene
+    attributes:
+      label: 场景
+      description: 什么时候、做什么的时候、觉得哪里不够用
+      placeholder: 打 R14 首领战的时候，我想同时看到……
+    validations:
+      required: true
+
+  - type: textarea
+    id: idea
+    attributes:
+      label: 你设想的做法（可选）
+      description: 有想法就写，没有也行
+    validations:
+      required: false
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: 涉及哪一块
+      options:
+        - 实况窗（游戏状态 / 盟约 / 悬赏）
+        - 图鉴与记录窗（敌人 / 棋子 / 对局记录）
+        - 路线覆盖层
+        - 自检与诊断
+        - 安装 / 更新
+        - 其他
+    validations:
+      required: true

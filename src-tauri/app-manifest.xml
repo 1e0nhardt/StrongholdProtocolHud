@@ -1,0 +1,27 @@
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <!-- ADR-0182: the app must start elevated (memory read / raw socket / firewall rule all need admin).
+             Windows shows one UAC prompt on launch; if the user declines, the process never starts.
+             main.rs has a startup gate that logs and exits(1) if it somehow runs unelevated.
+             IMPORTANT: keep this file pure ASCII. tauri-winres embeds it as an RC string resource and
+             transcodes non-ASCII to the system ANSI code page (936 here), which makes the manifest
+             invalid UTF-8 -> Windows fails with "side-by-side configuration is incorrect" (2026-12-12). -->
+        <requestedExecutionLevel level="requireAdministrator" uiAccess="false" />
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity
+        type="win32"
+        name="Microsoft.Windows.Common-Controls"
+        version="6.0.0.0"
+        processorArchitecture="*"
+        publicKeyToken="6595b64144ccf1df"
+        language="*"
+      />
+    </dependentAssembly>
+  </dependency>
+</assembly>

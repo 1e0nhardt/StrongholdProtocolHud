@@ -1,0 +1,39 @@
+{
+  "name": "stronghold-protocol-hud",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "卫戍 HUD（StrongholdProtocolHud）：明日方舟「卫戍协议」的独立悬浮记录板",
+  "scripts": {
+    "dev": "vite",
+    "build": "vue-tsc --noEmit && vite build",
+    "type": "vue-tsc --noEmit",
+    "app": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-app.ps1",
+    "app:build": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-app.ps1 -Build",
+    "app:restart": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-app.ps1 -Restart",
+    "app:cdp": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-app.ps1 -Restart -Cdp",
+    "smoke": "node scripts/dev_smoke.mjs",
+    "smoke:release": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/smoke_release.ps1",
+    "collect:enemy-stats": "node scripts/collect_enemy_stats.mjs",
+    "verify:enemy-scale": "node scripts/verify_enemy_scale.mjs",
+    "data": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch_data.ps1",
+    "data:check": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch_data.ps1 -Check",
+    "data:pin": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch_data.ps1 -Pin",
+
+    "checksums": "node scripts/gen_checksums.mjs",
+    "docs:index": "node scripts/gen_docs_index.mjs",
+    "docs:check": "node scripts/gen_docs_index.mjs --check",
+    "verify": "node scripts/verify_hud.mjs"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0",
+    "@vitejs/plugin-vue": "^5.2.1",
+    "typescript": "~5.6.2",
+    "vite": "^6.0.3",
+    "vue-tsc": "^2.1.10"
+  }
+}

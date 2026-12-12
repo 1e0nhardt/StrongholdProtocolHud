@@ -1,0 +1,126 @@
+name: release
+
+# 发行包**只由这里构建**（ADR-0201）：tag 上正式发版，workflow_dispatch 干跑（只构建、不建发布）。
+# 数据包不随仓库走（ADR-0188）：它挂在同一个仓的 `data-<版本>` 发布上，这里按
+# `scripts/release-data.json` 的 tag + asset 拼 URL 下载、先比 sha256 再解包、再逐文件对锁。
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write # 建发布、传资产
+  id-token: write # 来源证明签名
+  attestations: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      # 发布页写 0.1.0、安装器里是 0.0.9 这种事，只能在这里挡（ADR-0201 D5）
+      - name: 版本一致性（tag vs tauri.conf.json）
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if ($tag -notmatch '^v\d+\.\d+\.\d+$') { throw "tag 形状不对：$tag（要 v<major>.<minor>.<patch>）" }
+          $conf = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          if ($tag -ne "v$($conf.version)") {
+            throw "tag $tag 与 tauri.conf.json 的 $($conf.version) 不一致"
+          }
+
+      # key 用锁文件哈希：内容寻址，换包必换 key（ADR-0201 §3）
+      - name: 取数据包（缓存优先）
+        id: data-cache
+        uses: actions/cache@v4
+        with:
+          path: public
+          key: hud-data-${{ hashFiles('scripts/data-package.lock.json') }}
+
+      - name: 下载并校验数据包
+        if: steps.data-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $d = Get-Content scripts/release-data.json -Raw | ConvertFrom-Json
+          if (-not $d.tag -or -not $d.asset -or -not $d.sha256) { throw "scripts/release-data.json 缺字段" }
+          $url = "https://github.com/${{ github.repository }}/releases/download/$($d.tag)/$($d.asset)"
+          Write-Host "下载 $url"
+          curl.exe -fL --retry 3 -o hud-data.zip $url
+          if ($LASTEXITCODE -ne 0) { throw "下载失败：$url（先在 $($d.tag) 发布里上传 $($d.asset)）" }
+          $got = (Get-FileHash hud-data.zip -Algorithm SHA256).Hash.ToLower()
+          if ($got -ne $d.sha256.ToLower()) { throw "数据包 sha256 不符：$got（release-data.json 记的是 $($d.sha256)）" }
+          pnpm data -From hud-data.zip
+
+      # 缓存命中也要跑：缓存可能被污染，而这一步只要几秒
+      - name: 数据包逐文件校验
+        run: pnpm data:check
+
+      - name: 安装依赖
+        run: pnpm install --frozen-lockfile
+
+      # 这里**有**数据包，所以不带 SPH_ALLOW_NO_DATA：数据那一组断言必须真跑
+      - name: 结构断言
+        run: pnpm verify
+      - name: 文档索引是最新的
+        run: pnpm docs:check
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      # 只能走 `pnpm tauri build`：它自己跑 pnpm build 并把 dist/ 内嵌进 exe；
+      # `cargo build --release` 是 12 MB 空壳，装出来是白窗（ADR-0189）
+      - name: 构建发行件
+        run: pnpm tauri build
+        env:
+          SPH_BUILD_COMMIT: ${{ github.sha }}
+
+      # 必须在 tauri build 之后：找不到发行件会直接失败，不生成半份清单
+      - name: 校验和
+        run: pnpm checksums
+
+      - name: 来源证明
+        uses: actions/attest-build-provenance@v1
+        with:
+          subject-path: |
+            src-tauri/target/release/stronghold-hud.exe
+            src-tauri/target/release/bundle/nsis/*-setup.exe
+
+      - name: 上传构建产物（干跑也能取）
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ github.ref_name }}
+          path: |
+            src-tauri/target/release/stronghold-hud.exe
+            src-tauri/target/release/bundle/nsis/*-setup.exe
+            SHA256SUMS.txt
+
+      - name: 建发布并挂资产
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $setup = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          if (-not $setup) { throw "找不到安装器" }
+          gh release create "${{ github.ref_name }}" `
+            "$($setup.FullName)" `
+            "src-tauri/target/release/stronghold-hud.exe" `
+            "SHA256SUMS.txt" `
+            --title "${{ github.ref_name }}" `
+            --generate-notes

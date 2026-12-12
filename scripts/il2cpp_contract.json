@@ -1,0 +1,18 @@
+{
+  "_comment": "HUD 读取链的**构建指纹**：由 `python scripts/il2cpp_dump.py --pin` 从本机客户端抄出、人复核后入库。`src-tauri/src/memrounds.rs` 用 `include_str!` 把整份文件编进 exe，运行时只反序列化 `build` —— 所以这里**只放能自证身份的键**，字段偏移表在 `il2cpp_contract.fields.json`（私有取证仓，不入公开仓）。",
+  "build": {
+    "tag": "261124",
+    "buildDate": "261124",
+    "clientVersion": "2.8.01",
+    "metadataSha256": "b441c2bcee7b8fd309894239156ebff019d36cf76180901f45a8a231e99b0084",
+    "metadataBytes": 47084612,
+    "gameAssemblyBytes": 225162728,
+    "metadataVersion": 29,
+    "classes": 52271,
+    "fields": 384209,
+    "metareg": "0x188008920",
+    "pinnedAt": "2026-12-08T21:22:28+08:00",
+    "actId": "act3autochess",
+    "dataVersion": "26-11-27-15-06-12-14016618"
+  }
+}

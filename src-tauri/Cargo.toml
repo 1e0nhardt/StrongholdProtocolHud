@@ -1,0 +1,50 @@
+[package]
+name = "stronghold-hud"
+version = "0.1.0"
+description = "卫戍 HUD（StrongholdProtocolHud）：明日方舟「卫戍协议」的独立悬浮记录板"
+authors = ["StrongholdProtocolHud authors"]
+edition = "2021"
+
+[lib]
+name = "stronghold_hud_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# `tray-icon`：两个窗口都能藏起来，藏起来之后得有个可见的锚点把它们叫回来（ADR-0099）
+tauri = { version = "2", features = ["tray-icon"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 截图（ADR-0124）：只用来把抓到的位图编成 PNG，关掉默认特性免得拖一堆解码器进来
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.dev]
+# 同根仓：本 crate 的代码用 2（编译时间与运行速度的折中），依赖用 3。
+# 阶段 3 把 memrounds（1 万行、纯内存扫描）搬进来后，这条尤其重要 —— 完全不优化的扫描慢到不可用。
+opt-level = 2
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Memory",
+    "Win32_Networking_WinSock",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_System_IO",
+    "Win32_System_SystemInformation",
+    "Win32_System_Registry",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+] }
