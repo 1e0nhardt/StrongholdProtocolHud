@@ -90,7 +90,7 @@ pnpm checksums                          # 生成 SHA256SUMS.txt
 | 命令 | 管什么 |
 |---|---|
 | `pnpm type` | 前端类型 |
-| `pnpm verify` | 结构断言 285 项：窗口 / 命令对齐 / 单实例 / 热键 / 自检 / 数据包 / 文档引用 / 契约 / 发版流水线 |
+| `pnpm verify` | 结构断言：窗口 / 命令对齐 / 单实例 / 热键 / 自检 / 数据包 / 文档引用 / 契约 / 发版流水线 / Release 正文 |
 | `pnpm docs:check` | 文档索引与文档树一致 |
 | `pnpm data:check` | 数据包两道校验（manifest 逐文件 + 整包锁） |
 | `pnpm smoke` | 走 CDP 的冒烟（debug 实例）：命令表、记录板、数据包、自检 |

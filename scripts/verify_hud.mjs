@@ -3995,6 +3995,20 @@ check(
     "ci.yml 说明改了：发行包改由 tag 上的 release.yml 构建，不再写「不在 CI 里」",
     /release\.yml/.test(ci) && !/不产发行包|发行包（exe \+ 安装器）与发行版冒烟\*\*不在 CI 里\*\*/.test(ci),
   );
+  // Release 正文写给人看：每个版本一份，工作流优先用它（自动生成那份是 commit 标题，玩家读不了）
+  const version = JSON.parse(read("package.json")).version;
+  const notesRel = `.github/release-notes/v${version}.md`;
+  const hasNotes = exists(".github", "release-notes", `v${version}.md`);
+  const notes = hasNotes ? read(".github", "release-notes", `v${version}.md`) : "";
+  check(
+    `Release 正文就绪（${notesRel}）：写了下载哪个、怎么核、风险自担，工作流优先用它`,
+    hasNotes &&
+      /--notes-file/.test(wf) &&
+      /release-notes\/\$\{\{ github\.ref_name \}\}\.md/.test(wf) &&
+      /下哪个/.test(notes) &&
+      /SHA256SUMS\.txt/.test(notes) &&
+      /风险自担/.test(notes),
+  );
 }
 
 // ── 报告 ──

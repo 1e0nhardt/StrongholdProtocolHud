@@ -51,7 +51,7 @@
 | research 取证文档被断言引用 | `verify_hud.mjs`（首领输出的 `bossDamageRatio`） | 改成断言 `memrounds.rs` 里的 `bossDamageRatio@0x54`；「代码引用的 research 都存在」这条在 `docs/research/` 不在时跳过 |
 
 公开仓因此少了三条断言（dumper 一条命令、方法表、字段表自洽），多出三条（契约只剩 `build`、构建指纹的键、
-`include_str!` 指向公开仓那份且文件在），净额 285 项；文档索引 175 篇（私有仓 215 篇）。
+`include_str!` 指向公开仓那份且文件在），净额约 285 项；文档索引 175 篇（私有仓 215 篇）。
 
 ### 2.2 公开仓的已知断链
 
