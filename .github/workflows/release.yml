@@ -21,12 +21,12 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           version: 11
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: pnpm
@@ -46,7 +46,7 @@ jobs:
       # key 用锁文件哈希：内容寻址，换包必换 key（ADR-0201 §3）
       - name: 取数据包（缓存优先）
         id: data-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: public
           key: hud-data-${{ hashFiles('scripts/data-package.lock.json') }}
@@ -95,14 +95,14 @@ jobs:
         run: pnpm checksums
 
       - name: 来源证明
-        uses: actions/attest-build-provenance@v1
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             src-tauri/target/release/stronghold-hud.exe
             src-tauri/target/release/bundle/nsis/*-setup.exe
 
       - name: 上传构建产物（干跑也能取）
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-${{ github.ref_name }}
           path: |
