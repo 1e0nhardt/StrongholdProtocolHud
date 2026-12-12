@@ -21772,8 +21772,17 @@ mod settle_kind_tests {
         }];
         assert!(patch_saved_titles(path.to_str().unwrap(), &titles));
         let after = std::fs::read_to_string(&path).unwrap();
-        assert!(after.contains("\"titles\":[{\"owner\":1,\"uid\":\"u\",\"pic\":\"comment_icon_1_2\"}]"));
+        // 只比**语义**：补写是把 `[]` 换成序列化后的数组，冒号后那个空格属于原文，按设计不被吃掉
+        // （2026-12-13 CI 上第一次真跑这条断言：写死的 `"titles":[{…}]` 少了那个空格，一直是红的）
+        let v: serde_json::Value = serde_json::from_str(&after).unwrap();
+        let got = v["records"]["titles"].as_array().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0]["owner"], 1);
+        assert_eq!(got[0]["uid"], "u");
+        assert_eq!(got[0]["pic"], "comment_icon_1_2");
+        // 其余字节原样：缩进与 `"x": 1` 都没被重排
         assert!(after.contains("\"x\": 1"));
+        assert!(after.starts_with("{\n  \"records\": {\n"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
