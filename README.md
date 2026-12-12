@@ -16,7 +16,7 @@
 
 ## 下载
 
-发布页两个文件，二选一：
+到 **[Releases](https://github.com/1e0nhardt/StrongholdProtocolHud/releases/latest)** 下，两个文件二选一：
 
 | 形态 | 体积 | 说明 |
 |---|---|---|

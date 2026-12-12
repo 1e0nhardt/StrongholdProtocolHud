@@ -6,6 +6,7 @@
 ## 0.1.0 — 2026-12-12
 
 首个对外版本。Windows 10 1809+ / Windows 11（x64），需要管理员权限与 WebView2 运行时。
+下载：[v0.1.0](https://github.com/1e0nhardt/StrongholdProtocolHud/releases/tag/v0.1.0)
 
 ### 它能做什么
 
