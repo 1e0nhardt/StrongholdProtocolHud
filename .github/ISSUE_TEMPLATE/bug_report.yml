@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        先看一遍 [常见问题](https://github.com/OWNER/REPO/blob/main/docs/player/03-常见问题.md)：
+        先看一遍 [常见问题](https://github.com/1e0nhardt/StrongholdProtocolHud/blob/master/docs/player/03-常见问题.md)：
         版本不符、赛季不符、独占全屏、未签名被拦都属于**预期行为**。
 
         这张表需要三样东西：**诊断包 + 游戏版本 + 现象截图**。没有诊断包的问题大概率只能回一句「看自检」。
