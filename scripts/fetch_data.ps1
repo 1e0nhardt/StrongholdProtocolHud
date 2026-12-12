@@ -255,7 +255,13 @@ if (-not (Test-Manifest $outAbs)) { exit 1 }
 # 头像要从老仓的 `dist\avatar`（470 张，全部干员）补进来。只补缺的：已有文件一律不覆盖。
 $avSrc = $AvatarsFrom
 if (-not $avSrc) {
-    foreach ($cand in @((Join-Path (Split-Path -Parent $From) "dist\avatar"), (Join-Path $From "avatar-all"))) {
+    # `-From` 可能只是个文件名（CI 里就是 `hud-data.zip`）：那时 `Split-Path -Parent` 返回空串，
+    # 直接喂给 Join-Path 会报 `Cannot bind argument to parameter 'Path' because it is an empty string`
+    $fromDir = Split-Path -Parent $From
+    $cands = @()
+    if ($fromDir) { $cands += (Join-Path $fromDir "dist\avatar") }
+    $cands += (Join-Path $From "avatar-all")
+    foreach ($cand in $cands) {
         if (Test-Path $cand -PathType Container) { $avSrc = $cand; break }
     }
 }

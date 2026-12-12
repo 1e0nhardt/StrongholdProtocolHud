@@ -15,6 +15,11 @@ import { fileURLToPath } from "node:url";
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const read = (...p) => fs.readFileSync(join(ROOT, ...p), "utf8").replace(/^\uFEFF/, "");
 const exists = (...p) => fs.existsSync(join(ROOT, ...p));
+/**
+ * 数据包里的 JSON（`public/`，不入库）：干净检出上没有它，这里统一返回 `null`，
+ * 由断言自己决定「这一半先不校」——`SPH_ALLOW_NO_DATA=1` 的 CI 不该因为读不到文件就崩。
+ */
+const dataJson = (...p) => (exists("public", ...p) ? JSON.parse(read("public", ...p)) : null);
 
 const notes = [];
 const problems = [];
@@ -600,7 +605,7 @@ check(
 {
   const adr = read("docs/adr", "0170-enemy-card-attack-style.md");
   const kit = read("packages", "sph-kit", "src", "enemyModel.ts");
-  const dex = JSON.parse(read("public", "data", "enemies.json"));
+  const dex = dataJson("data", "enemies.json");
   let kernel = null;
   try {
     kernel = await import(new URL("../packages/sph-kit/src/enemyModel.ts", import.meta.url).href);
@@ -623,6 +628,7 @@ check(
       !/战力 \{\{ fmtPower/.test(hudSrc) &&
       !/function fmtPower\(/.test(hudSrc) &&
       (!kernel ||
+        !dex ||
         (style("enemy_1011_wizard") === "远程(1.8) 法术" &&
           style("enemy_1000_gopro") === "近战 物理" &&
           style("enemy_1008_ghost") === "不攻击 无伤害" &&
@@ -2139,8 +2145,8 @@ check(
 {
   const kit = read("packages", "sph-kit", "src", "bondModel.ts");
   const adr = read("docs/adr", "0167-bond-effect-hover.md");
-  const bondsFile = JSON.parse(read("public", "data", "autochess_bonds.json"));
-  const list = bondsFile.bonds ?? [];
+  const bondsFile = dataJson("data", "autochess_bonds.json");
+  const list = bondsFile?.bonds ?? [];
   // 只用正则去标签、不碰条件段（`<在场6名…>` 这类本身就是要显示的正文）
   const TAG = /<\/>|<\$[^>]*>|<@[^>]*>/g;
   const cleaned = list.map((b) => (b.effectDesc || b.desc || "").replace(/\\n/g, "\n").replace(TAG, ""));
@@ -2159,10 +2165,10 @@ check(
       kit.includes('replace(/\\\\n/g, "\\n")') &&
       kit.includes("<\\/>|<\\$[^>]*>|<@[^>]*>") &&
       hudSrc.includes("bondEffectText, bondGroupOf, bondsInDisplayOrder") &&
-      list.length >= 26 &&
-      list.every((b) => typeof b.effectDesc === "string" && b.effectDesc.length > 0 && /\d/.test(b.effectDesc)) &&
-      list.filter((b) => b.effectDesc !== b.desc).length >= 20 &&
-      cleaned.filter((t) => /<在场|<达到|<每叠加|<首次到达/.test(t)).length >= 10 &&
+      (!bondsFile || list.length >= 26) &&
+      (!bondsFile || list.every((b) => typeof b.effectDesc === "string" && b.effectDesc.length > 0 && /\d/.test(b.effectDesc))) &&
+      (!bondsFile || list.filter((b) => b.effectDesc !== b.desc).length >= 20) &&
+      (!bondsFile || cleaned.filter((t) => /<在场|<达到|<每叠加|<首次到达/.test(t)).length >= 10) &&
       adr.includes("effectDesc") &&
       adr.includes("ADR-0167"),
   );
@@ -2179,6 +2185,7 @@ check(
       !/bondEffectText\(bond: Bond, layers/.test(kit) &&
       !/myBondLayers/.test(hudSrc) &&
       (!kernel ||
+        !bondsFile ||
         (list.every((b) => !kernel.bondEffectText(b).includes("受层数影响")) &&
           list.every((b) => {
             const scaling = (b.descParamBaseList ?? []).filter(
