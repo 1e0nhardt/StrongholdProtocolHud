@@ -16,12 +16,21 @@ const OUT = join(DOCS, "README.md");
 const CHECK = process.argv.includes("--check");
 
 function walk(dir, acc = []) {
-  for (const e of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+  for (const e of fs.readdirSync(dir, { withFileTypes: true }).sort(byCodePoint)) {
     const p = join(dir, e.name);
     if (e.isDirectory()) walk(p, acc);
     else if (e.name.endsWith(".md") && p !== OUT) acc.push(p);
   }
   return acc;
+}
+
+/**
+ * 按码位排序，**不用 `localeCompare`**：后者跟着系统区域走，中文文件名在 zh-CN（拼音）与
+ * en-US（码位）下顺序不同 —— 于是本机生成的索引和 CI 上 `--check` 生成的不是同一份
+ * （2026-12-13 干跑踩到，本地永远绿）。索引是生成产物，排序必须与区域无关。
+ */
+function byCodePoint(a, b) {
+  return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
 }
 
 /** 标题与「一句话」：标题取第一个 `# ` 行；一句话取开头那段 `> **结论／决定**：…`。 */
