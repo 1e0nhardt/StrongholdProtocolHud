@@ -1,6 +1,6 @@
 {
   "name": "@arknights/sph-kit",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "卫戍协议 / 明日方舟的共享领域层：数据加载、地图与盟约模型、敌人与富文本，HUD 与桌面助手共用（源码 alias，不单独构建）"

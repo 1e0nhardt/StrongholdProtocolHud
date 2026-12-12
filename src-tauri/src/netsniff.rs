@@ -489,18 +489,54 @@ fn ensure_firewall_rule() -> Result<(), String> {
         &name,
         "dir=in",
         "action=allow",
-        // 路径带空格时（安装版多半是 `C:\Program Files\…`）不带引号会被 `netsh` 截断
-        &format!("program=\"{exe}\""),
+        // ⚠️ **不要给路径加引号**：这里是 `Command::args` 直接把参数交给 netsh（不经过 cmd），
+        // 一个 argv 里带空格本来就没问题；反过来，带上字面引号会被 netsh 当成路径的一部分，
+        // 报「The application contains invalid characters, or is an invalid length」。
+        // 2026-12-13 装到 `C:\Program Files\…` 才暴露：开发版路径不带空格，本地一直没看出来。
+        &format!("program={exe}"),
         "enable=yes",
         "profile=any",
     ])
     .map_err(|e| format!("跑 netsh 失败：{e}"))?;
     if out.status.success() {
-        Ok(())
-    } else {
-        let msg = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        Err(format!("加防火墙规则失败（{msg}）"))
+        crate::log_boot(&format!("防火墙：入站放行规则已指向 {exe}"));
+        return Ok(());
     }
+    let code = out.status.code().unwrap_or(-1);
+    let mut msg = decode_oem(&out.stdout);
+    let err = decode_oem(&out.stderr);
+    if !err.is_empty() {
+        if !msg.is_empty() {
+            msg.push(' ');
+        }
+        msg.push_str(&err);
+    }
+    let e = format!("netsh 退出码 {code}：{msg}");
+    crate::log_boot(&format!("防火墙：入站放行规则没放上（{e}）"));
+    Err(e)
+}
+
+/// 把子进程输出里的 **OEM 代码页**字节（中文系统 = 936）解成 String。
+///
+/// netsh 是控制台程序，中文环境的报错按 OEM 码页输出；直接 `from_utf8_lossy` 会变成一串 `���`，
+/// 用户报「防火墙没放上」时自检里看到的就是乱码，等于没信息。
+#[cfg(target_os = "windows")]
+fn decode_oem(bytes: &[u8]) -> String {
+    use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP};
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let len = bytes.len() as i32;
+    let n = unsafe { MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0) };
+    if n <= 0 {
+        return String::from_utf8_lossy(bytes).trim().to_string();
+    }
+    let mut buf = vec![0u16; n as usize];
+    let m = unsafe { MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, buf.as_mut_ptr(), n) };
+    if m <= 0 {
+        return String::from_utf8_lossy(bytes).trim().to_string();
+    }
+    String::from_utf16_lossy(&buf[..m as usize]).trim().to_string()
 }
 
 #[cfg(not(target_os = "windows"))]

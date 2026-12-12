@@ -1,6 +1,6 @@
 [package]
 name = "stronghold-hud"
-version = "0.1.0"
+version = "0.1.1"
 description = "卫戍 HUD（StrongholdProtocolHud）：明日方舟「卫戍协议」的独立悬浮记录板"
 authors = ["StrongholdProtocolHud authors"]
 edition = "2021"
@@ -47,4 +47,5 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_Graphics_Gdi",
     "Win32_System_LibraryLoader",
+    "Win32_Globalization",
 ] }

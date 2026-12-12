@@ -2320,6 +2320,21 @@ check(
     // 规则名只在 netsniff.rs 一处定义，钩子里的名字必须和它一致
     read("src-tauri", "src", "netsniff.rs").includes('const FW_RULE: &str = "StrongholdHUD-NetTap";'),
 );
+// `netsh` 的 `program=` 参数**不能带内嵌引号**：argv 里带空格本来就没问题，加了字面引号 netsh 会
+// 报「The application contains invalid characters」→ 规则加不上 → 入站包静默丢弃（ADR-0171）。
+// 开发版路径不带空格，本地看不出问题，只有装到 `C:\Program Files\…` 才必现（0.1.0 的教训）。
+{
+  const ns = read("src-tauri", "src", "netsniff.rs");
+  check(
+    "防火墙规则：program= 不带内嵌引号，成功/失败都写日志并解码 OEM 报错（ADR-0171）",
+    ns.includes('format!("program={exe}")') &&
+      !ns.includes('program=\\"') &&
+      /防火墙：入站放行规则已指向 \{exe\}/.test(ns) &&
+      /防火墙：入站放行规则没放上/.test(ns) &&
+      /fn decode_oem\(/.test(ns) &&
+      /Win32_Globalization/.test(read("src-tauri", "Cargo.toml")),
+  );
+}
 // 只读红线（ADR-0042 §8）：内存线只许 Query + Read，注入 / 挂钩 / 改内存一律不许出现
 const memRs = read("src-tauri", "src", "memrounds.rs");
 check(
