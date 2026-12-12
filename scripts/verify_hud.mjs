@@ -2550,6 +2550,18 @@ check(
       /"data:pin":/.test(read("package.json")) &&
       exists("docs", "guides", "数据包复现.md"),
   );
+  // 这两条是 CI 上才炸、本地复现不出来的环境约束（2026-12-13 第一次干跑就踩了）
+  const ps1Bytes = fs.readFileSync(join(ROOT, "scripts", "fetch_data.ps1"));
+  check(
+    "fetch_data.ps1 带 UTF-8 BOM：Windows PowerShell 5.1 否则按 ANSI 读，中文注释会把解析打断",
+    ps1Bytes[0] === 0xef && ps1Bytes[1] === 0xbb && ps1Bytes[2] === 0xbf,
+  );
+  check(
+    "解包走 ZipArchive，不用 Expand-Archive -Force（那个三重载只有 .NET Core 有，CI 的 5.1 报 argument count 3）",
+    !/^[ \t]*Expand-Archive\b/m.test(fetchPs1) &&
+      /System\.IO\.Compression\.ZipFile/.test(fetchPs1) &&
+      /System\.IO\.Compression\.ZipFileExtensions/.test(fetchPs1),
+  );
 }
 
 // 发行版冒烟 + CI（ADR-0189）：CDP 口默认关，只有设了环境变量才开（发行版也认）

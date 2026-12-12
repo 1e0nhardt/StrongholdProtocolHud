@@ -222,7 +222,28 @@ if (Test-Path $From -PathType Container) {
     Copy-Item (Join-Path $From "*") $outAbs -Recurse -Force
 } elseif (Test-Path $From -PathType Leaf) {
     Write-Host "==> 解包：$From" -ForegroundColor Cyan
-    Expand-Archive -Path $From -DestinationPath $outAbs -Force
+    # 不用 `Expand-Archive -Force`：它在 Windows PowerShell 5.1 上会走
+    # `ZipFile.ExtractToDirectory(path, dst, overwrite)` 这个三重载，而那个只有 .NET Core 以后才有 ——
+    # CI（windows-latest 的 powershell.exe）上就是
+    # `Cannot find an overload for "ExtractToDirectory" and the argument count: "3"`；
+    # 本机 Win11 的 Archive 模块恰好走了另一条分支，所以本地复现不出来。
+    # 这里直接用 .NET Framework 4.5+ 与 .NET 6+ 都有的 ZipArchive，两个版本的行为一致。
+    if ($PSVersionTable.PSVersion.Major -lt 6) { Add-Type -AssemblyName System.IO.Compression.FileSystem }
+    $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $From).Path)
+    try {
+        $n = 0
+        foreach ($e in $zip.Entries) {
+            if (-not $e.Name) { continue }   # 目录项：文件路径会把它建出来
+            $dest = Join-Path $outAbs ($e.FullName.Replace('/', '\'))
+            $dir = Split-Path $dest -Parent
+            if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $dest, $true)
+            $n++
+        }
+        Write-Host ("    解出 {0} 个文件" -f $n) -ForegroundColor DarkGray
+    } finally {
+        $zip.Dispose()
+    }
 } else {
     throw "找不到来源：$From"
 }
