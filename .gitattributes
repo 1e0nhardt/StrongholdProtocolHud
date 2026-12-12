@@ -1,0 +1,17 @@
+# 行尾统一 LF。
+#
+# 不是为了好看：windows-latest 的系统 gitconfig 是 `core.autocrlf=true`，检出会把源码变成 CRLF，
+# 而 `verify_hud.mjs` 里有不少断言按 `\n` 匹配源码（如 `/const chars = kept\n\s*\.map/`）——
+# 那种失败在本机（autocrlf=true 但工作树已是 LF）永远复现不出来，只有在 CI 上才红（2026-12-13 干跑踩到）。
+# `.gitattributes` 优先于 `core.autocrlf`，所以这一行足以让所有平台检出同一份字节。
+* text=auto eol=lf
+
+# 二进制：不做行尾转换（也让 diff 不把它们当文本）
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ico binary
+*.exe binary
+*.zip binary
+*.rlib binary

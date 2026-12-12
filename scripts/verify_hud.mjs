@@ -2569,6 +2569,10 @@ check(
       /System\.IO\.Compression\.ZipFile/.test(fetchPs1) &&
       /System\.IO\.Compression\.ZipFileExtensions/.test(fetchPs1),
   );
+  check(
+    ".gitattributes 把行尾钉成 LF（CI 的 autocrlf=true 否则检出成 CRLF，按 \\n 匹配的断言会失效）",
+    exists(".gitattributes") && /^\* text=auto eol=lf$/m.test(read(".gitattributes")),
+  );
 }
 
 // 发行版冒烟 + CI（ADR-0189）：CDP 口默认关，只有设了环境变量才开（发行版也认）
