@@ -63,8 +63,8 @@ checkout → pnpm install → pnpm build（生成 dist/）→ pnpm verify → pn
 
 ## 5. 边界
 
-- CI 不跑 UI 截图 / 真实对局：那需要游戏与数据包，属于实机体检清单
-  （`docs/guides/卫戍协议HUD实机体检清单.md`）；
+- CI 不跑 UI 截图 / 真实对局：那需要游戏、数据包与交互式桌面，属于本机发版清单里的
+  `pnpm smoke` / `pnpm smoke:release`（`docs/guides/游戏版本更新清单.md` §8）；
 - 发行版冒烟依赖 CDP：如果哪天 WebView2 不再支持调试口，这条冒烟要换成别的手段
   （例如 `--self-test` 子命令）；届时 ADR 另开；
 - 冒烟只证明「命令面与两窗都起得来」，不证明数值正确 —— 数值由 Rust 单测与实机对表管；

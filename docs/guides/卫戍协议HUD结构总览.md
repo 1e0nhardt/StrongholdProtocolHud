@@ -119,13 +119,13 @@
 
 ```
 netsniff::start()                        （lib.rs setup，一次）
-  └─ 写内嵌脚本到 %TEMP%，拉起 python 子进程（scripts/net_capture.py）
+  └─ 进程内一条采集线程（ADR-0171：raw socket 直接在 Rust 里，不再拉 python 子进程）
        ├─ raw socket + SIO_RCVALL（要管理员）收本机 TCP
-       ├─ 断帧 [u32 体长][u32 消息号][体]，认 6101
+       ├─ 断帧 [u32 体长][u32 消息号][体]，认 6100 / 6101
        ├─ 300 AllStateSyncDn  → 解码 → scene.json（+ 300-<unix>.json 存档）
        ├─ 802（匹配）        → 早一步写 scene.json（seed=0，不触发自动开扫）
-       └─ 6101 FIN/长时间无包 → 删 scene.json、写 ended.json
-  └─ Rust 只读这些文件：snapshot() / stats() / ended_at()
+       └─ 对局连接断开 / 长时间无包 → 删 scene.json、写 ended.json
+  └─ 落盘的这几份给自己（含下一进程）读：snapshot() / stats() / ended_at()
        └─ net_state 命令 → HudApp.net（每 2s 轮询）→ netScene
 ```
 
@@ -221,7 +221,7 @@ memrounds::start(force)
 | `Snapshot` | phase / running / elevated / pid / classAddr / scannedMs / rounds / status / scene / bounty / battlefield / records / session / lobbyPlayers / enemyStats* / endedSeq / error / note | `memrounds::poll` 整份替换 → `rounds_state`、`rounds-update`、自动编排 | 全局单例，进程级 |
 | `Cache` | 对象地址 + 类指针 + 静态玩家 + 区段提示 | `scan` → `poll` | 跨拍；换局重扫时替换 |
 | `RecBook` | 每 (回合, 玩家) 最后一拍 + 漏怪流水 + 悬赏归属 + 选卡 + `LiveSession` + `saved_path` + `seed` | `poll` 每拍 `absorb` → `Records` / `session` / 落盘 | 活过收起 HUD；换局重置 |
-| `NetScene` / `NetStats` / `ended_at` | 见 `liveRounds.ts` | Python 写文件、Rust 读 → `net_state`、自动编排、debug | 一局 |
+| `NetScene` / `NetStats` / `ended_at` | 见 `liveRounds.ts` | 采集线程写文件、Rust 读 → `net_state`、自动编排、debug | 一局 |
 | `HudState` | visible / hotkeyToggle | `hud_state` → 自检 | 实时 |
 | `LAST_CONTENT_H` / `INFO_W` / `INFO_H` | 三个 `AtomicU64`（`f64` 位模式） | `resize_hud` / `Resized` → `plan_hud` / `plan_info` | 进程级 |
 | `DONE_SEED` / `AUTO_SEED` / `AUTO_ENDED_AT` | 原子量 | 结算 / 自动编排 → 去重与宽限 | 进程级 |
@@ -279,7 +279,7 @@ lib.rs（setup / commands / events；`log_line` / `win_of` 在这里）
   ├─ memrounds.rs ──→ win.rs（提权 / 进程与读写句柄）、config.rs（落盘时读 hud_run）、
   │                   netsniff.rs（game_alive_within：判「对局连接还活着」）
   ├─ netsniff.rs ───→ memrounds.rs（start / stop / live_state / snapshot_now）；
-  │                   外部：python 子进程 + %APPDATA%/netsniff/*.json
+  │                   外部：%APPDATA%/netsniff/*.json（采集线程写、下一进程接着读）
   ├─ overlay.rs ────→ 游戏窗口几何 + `hud-overlay`（ADR-0071）
   ├─ instance.rs ───→ 单实例心跳（instance.<mode>.json）与唤醒
   └─ config.rs / win.rs / main.rs
@@ -332,7 +332,7 @@ Rust 侧不用动：`hud.rs` 只认窗口，不认块。窗口数量也不动（
 
 ### 5.3 边界与结构性约束
 
-- 抓包依赖 **管理员 + python**；起不来时内存那条仍在（退化路径），但开局常量会是空的。独占全屏游戏会盖住 HUD（Windows 呈现链），窗口化 / 无边框才可见。
+- 抓包依赖 **管理员**（raw socket + `SIO_RCVALL`，ADR-0171）；起不来时内存那条仍在（退化路径），但开局常量会是空的。独占全屏游戏会盖住 HUD（Windows 呈现链），窗口化 / 无边框才可见。
 - 三个窗口都挂 Vue：任何「挂载就干活」的逻辑都会 ×3（抓包 / 扫描开关都在 Rust 且幂等）；新增此类逻辑前先问「两个窗口同时跑会怎样」。`hud-overlay` 挂 `StageOverlay`，它只收 `route-overlay` 事件、不读静态数据包。
 - `HudApp.vue` 约 6400 行，视图与接线在一个文件里，再加一块之前先看能不能落成内核函数。
 
