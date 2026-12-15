@@ -2032,7 +2032,7 @@ check(
 // 每回合掉血（用户 2026-12-01：「第 7 回合全员掉血，但没有漏怪明细」）：以服务端那份
 // 按人按回合的表 `status+0x68`（`[uid, cost]`）为准；没有才退回生命首末相减。
 check(
-  "每回合全员掉血：生命首末相减 → 卡上只画 `❤ −N`（不画 `29→22`；服务端表晚一拍不用）",
+  "每回合全员掉血：生命首末相减，回合表漏格写 `漏(-掉血)`（ADR-0218）",
   /hp_lost: match \(\*hp_start, \*hp_end\)/.test(read("src-tauri", "src", "memrounds.rs")) &&
     !/fn read_hp_cost\(/.test(read("src-tauri", "src", "memrounds.rs")) &&
     !/fn note_hp_cost\(/.test(read("src-tauri", "src", "memrounds.rs")) &&
@@ -2041,11 +2041,31 @@ check(
     /pub hp_end: Option<i32>/.test(read("src-tauri", "src", "memrounds.rs")) &&
     /hpLost:/.test(recKernel) &&
     /r\.hpStart - r\.hpEnd/.test(recKernel) &&
-    /class="c-n" :class="\{ lost: r\.hpLost \}"/.test(hudSrc) &&
-    /r\.hpLost \? `−\$\{r\.hpLost\}` : "—"/.test(hudSrc) &&
+    /leakCellText\(recLeakOfRound\(p, r\.round\), r\.hpLost\)/.test(hudSrc) &&
+    /:class="\{ lost: recLeakOfRound\(p, r\.round\) > 0 \|\| r\.hpLost \}"/.test(hudSrc) &&
     !/hpEnd !== r\.hpStart/.test(hudSrc) &&
     /hpLost\?: number/.test(read("src", "liveRounds.ts")),
 );
+
+// 记录表「兜」列（ADR-0218）：实际兜(参与兜)；参与兜 = 这一场联防的漏怪池 − 联防再漏，
+// 记给这一回合所有没漏的玩家（含没被选进联防的那位）；漏了的玩家不给。
+{
+  const mem = read("src-tauri", "src", "memrounds.rs");
+  const live = read("src", "liveRounds.ts");
+  check(
+    "记录表「兜」列：实际兜(参与兜)；参与兜 = 联防漏怪池 − 联防再漏，记给所有没漏的人（ADR-0218）",
+    /<th class="c-n wide"[^>]*>兜<\/th>/.test(hudSrc) &&
+      /coverCellText\(r\.cover\)/.test(hudSrc) &&
+      /helpBattles\?: RecHelpBattle\[\]/.test(live) &&
+      /export interface RecHelpBattle/.test(live) &&
+      /pub help_battles: Vec<RecHelpBattle>/.test(mem) &&
+      mem.includes("b.absorb_help(h, center, st.round, st.state)") &&
+      mem.includes("ev.id != 369") &&
+      recKernel.includes("r.cover = { actual: hit?.count ?? 0, part }") &&
+      recKernel.includes("if ((leaks?.get(r.round) ?? 0) > 0) continue;") &&
+      recKernel.includes("const part = Math.max(0, pool - (hb.escaped ?? 0))"),
+  );
+}
 
 // 漏怪里的**召唤物**（用户 2026-12-01：「漏怪中的召唤物没有统计」）：客户端条目没有敌人名字、
 // 归属也认不出（`0x18` 不是 `enemy_*` 字符串），以前 `read_str` 失败就丢；现在按 `337` 的
@@ -3081,7 +3101,8 @@ check(
     !/\.ia-table (th|td)\.c-n \{[^}]*text-align: right;/.test(hudSrc) &&
     /<th class="c-r">回合<\/th>/.test(hudSrc) &&
     /<th class="c-n">商店<\/th>/.test(hudSrc) &&
-    /<th class="c-n wide">掉血<\/th>/.test(hudSrc),
+    /<th class="c-n wide">漏<\/th>/.test(hudSrc) &&
+    /<th class="c-n wide"[^>]*>兜<\/th>/.test(hudSrc),
 );
 // 用户 2026-12-06：「棋子头像可以大一点，每个棋子有两个装备栏，放在头像下方（大丑 6 个）」
 check(
@@ -3546,6 +3567,8 @@ check(
     groupEscapes,
     mergeLeakRows,
     leakCountOf,
+    coverCellText,
+    leakCellText,
     splitChess,
     fieldGroupsOf,
     equipSlotsOf,
@@ -3658,6 +3681,98 @@ check(
   check(
     "记录视图·漏怪下界：掉血封顶回合只写 N+，没有记录时也能给空态（ADR-0157）",
     capped.top === true && capped.shown === 10 && capped.rounds === 1 && leakBounty.length === 1,
+  );
+
+  // 兜（ADR-0218）：参与兜 = 漏怪池 − 联防再漏，给所有没漏的人（含没被选进联防的那位）；
+  // 实际兜 = 联防逐杀表里的击杀数；漏了的人没有这一格；老存档没有 helpBattles → 全 —
+  const coverRecords = {
+    selfIndex: 1,
+    players: [
+      {
+        index: 1,
+        name: "P1",
+        band: null,
+        hp: 10,
+        shopLv: 1,
+        chess: [],
+        bonds: [],
+        rounds: [
+          { round: 4, chess: [], bonds: [] },
+          { round: 9, chess: [], bonds: [] },
+        ],
+        escaped: [escape(9, "enemy_x")],
+      },
+      {
+        index: 2,
+        name: "P2",
+        band: null,
+        hp: 10,
+        shopLv: 1,
+        chess: [],
+        bonds: [],
+        rounds: [
+          { round: 4, chess: [], bonds: [] },
+          { round: 9, chess: [], bonds: [] },
+        ],
+        escaped: [escape(4, "enemy_a", { count: 7 }), escape(9, "enemy_a", { count: 3 })],
+      },
+      {
+        index: 3,
+        name: "P3",
+        band: null,
+        hp: 10,
+        shopLv: 1,
+        chess: [],
+        bonds: [],
+        rounds: [
+          { round: 4, chess: [], bonds: [] },
+          { round: 9, chess: [], bonds: [] },
+        ],
+        escaped: [],
+      },
+      {
+        index: 4,
+        name: "P4",
+        band: null,
+        hp: 10,
+        shopLv: 1,
+        chess: [],
+        bonds: [],
+        rounds: [
+          { round: 4, chess: [], bonds: [] },
+          { round: 9, chess: [], bonds: [] },
+        ],
+        escaped: [],
+      },
+    ],
+    escapes: [],
+    helpBattles: [
+      { round: 4, pool: 7, escaped: 0, kills: [{ player: 4, count: 7 }] },
+      { round: 9, pool: 4, escaped: 1, kills: [{ player: 3, count: 3 }] },
+    ],
+  };
+  const coverViews = playerViewsOf(coverRecords, resolver, look, 1);
+  const coverOf = (p, r) => coverViews.find((v) => v.index === p)?.rounds.find((x) => x.round === r)?.cover;
+  check(
+    "记录视图·兜：参与兜给所有没漏者、扣掉联防再漏；漏了的人没有（ADR-0218）",
+    coverOf(1, 4)?.actual === 0 &&
+      coverOf(1, 4)?.part === 7 &&
+      coverOf(2, 4) === undefined &&
+      coverOf(3, 4)?.actual === 0 &&
+      coverOf(3, 4)?.part === 7 &&
+      coverOf(4, 4)?.actual === 7 &&
+      coverOf(4, 4)?.part === 7 &&
+      coverOf(1, 9) === undefined &&
+      coverOf(2, 9) === undefined &&
+      coverOf(3, 9)?.actual === 3 &&
+      coverOf(3, 9)?.part === 3 &&
+      coverOf(4, 9)?.actual === 0 &&
+      coverOf(4, 9)?.part === 3 &&
+      leakCellText(12, 3) === "12(-3)" &&
+      leakCellText(12, 0) === "12" &&
+      leakCellText(0, 0) === "—" &&
+      coverCellText({ actual: 0, part: 12 }) === "0(12)" &&
+      coverCellText(undefined) === "—",
   );
 
   // 盟约：激活只看人数（chars > 0），不读客户端旧 active 布尔；排序激活在前、层数降序

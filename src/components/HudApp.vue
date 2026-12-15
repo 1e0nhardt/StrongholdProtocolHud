@@ -98,7 +98,9 @@ import {
   collapsedOf,
   bandAtRoundOf,
   bandTrailOf,
+  coverCellText,
   fieldGroupsOf,
+  leakCellText,
   playerViewsOf,
   recordsOf,
   recordsSummaryOf,
@@ -1233,6 +1235,18 @@ function recLeakOfRound(p: RecPlayerView, round: number): number {
     .reduce((n, e) => n + (e.missing ?? e.count), 0);
   const lost = p.rounds.find((r) => r.round === round)?.hpLost ?? 0;
   return Math.max(detail, lost);
+}
+
+/** 回合表「漏」格的悬停：漏多少只 / 掉了多少血（「现在」那一行不写） */
+function recLeakTip(p: RecPlayerView, r: RecRoundView): string {
+  if (!r.round) return "";
+  const leak = recLeakOfRound(p, r.round);
+  return `第 ${r.round} 回合漏 ${leak} 只${r.hpLost ? `，掉血 ${r.hpLost} 点` : ""}`;
+}
+
+/** 回合表「兜」格的悬停：实际兜 / 参与兜（ADR-0218） */
+function recCoverTip(r: RecRoundView): string {
+  return r.cover ? `第 ${r.round} 回合实际兜 ${r.cover.actual} 只，参与兜 ${r.cover.part} 只` : "";
 }
 
 /** 展开着的回合（表里点一行展开布阵） */
@@ -6211,19 +6225,20 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
                     <col class="c-r" />
                     <col />
                     <col class="c-n" />
-                    <col class="c-n" />
+                    <col class="c-n wide" />
                     <col class="c-n wide" />
                   </colgroup>
                   <thead>
                     <!-- 表头与单元格**同一套对齐**（用户 2026-12-06：「标题和内容要对齐一点」）：
-                         回合左、盟约左、商店 / 漏 / 掉血右 —— 所以 th 也挂 `c-r` / `c-n`，
-                         不再靠 `th:last-child` 单独补。 -->
+                         回合左、盟约左、商店 / 漏 / 兜右 —— 所以 th 也挂 `c-r` / `c-n`，
+                         不再靠 `th:last-child` 单独补。
+                         `漏` = 漏几只(-掉血)，没掉血省略括号；`兜` = 实际兜(参与兜)（ADR-0218）。 -->
                     <tr>
                       <th class="c-r">回合</th>
                       <th>盟约</th>
                       <th class="c-n">商店</th>
-                      <th class="c-n">漏</th>
-                      <th class="c-n wide">掉血</th>
+                      <th class="c-n wide">漏</th>
+                      <th class="c-n wide" title="实际兜(参与兜)">兜</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -6265,11 +6280,15 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
                           </span>
                         </td>
                         <td class="c-n">{{ r.shopLv ?? "—" }}</td>
-                        <td class="c-n" :class="{ lost: recLeakOfRound(p, r.round) > 0 }">
-                          {{ recLeakOfRound(p, r.round) || "—" }}
+                        <td
+                          class="c-n"
+                          :class="{ lost: recLeakOfRound(p, r.round) > 0 || r.hpLost }"
+                          :title="recLeakTip(p, r) || undefined"
+                        >
+                          {{ leakCellText(recLeakOfRound(p, r.round), r.hpLost) }}
                         </td>
-                        <td class="c-n" :class="{ lost: r.hpLost }" :title="r.hpLost ? `第 ${r.round} 回合掉血 ${r.hpLost} 点` : undefined">
-                          {{ r.hpLost ? `−${r.hpLost}` : "—" }}
+                        <td class="c-n" :title="recCoverTip(r) || undefined">
+                          {{ coverCellText(r.cover) }}
                         </td>
                       </tr>
                       <tr v-if="recOpenRound === r.round" class="ia-texp">
@@ -10078,7 +10097,7 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
   text-align: left;
   white-space: nowrap;
 }
-/* 除盟约列外一律**居中**（用户 2026-12-06：「列内容除了盟约都居中」）：回合 / 商店 / 漏 / 掉血
+/* 除盟约列外一律**居中**（用户 2026-12-06：「列内容除了盟约都居中」）：回合 / 商店 / 漏 / 兜
    的表头与单元格共用同一个类，所以只改这一处就两边一起居中了；盟约列保持左对齐（内容最长）。 */
 .ia-table th.c-r,
 .ia-table td.c-r,
@@ -10094,7 +10113,7 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
   width: 40px;
 }
 .ia-table .c-n.wide {
-  width: 48px;
+  width: 52px;
 }
 .ia-table td {
   padding: 6px 4px;

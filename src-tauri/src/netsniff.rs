@@ -79,6 +79,13 @@ const ID_SP_PICK: u32 = 332;
 const ID_SELF_ESCAPE: u32 = 337;
 /// `369` 联防漏怪
 const ID_COOP_ESCAPE: u32 = 369;
+/// `367 HelpBattleKillEnemyUp`（联防击杀）
+const ID_COOP_KILL: u32 = 367;
+
+/// 这几种上行帧都追加进 `leaks.jsonl`：`337` 自战漏怪 / `369` 联防漏怪 / `367` 联防击杀。
+fn is_leak_frame(id: u32) -> bool {
+    matches!(id, ID_SELF_ESCAPE | ID_COOP_ESCAPE | ID_COOP_KILL)
+}
 /// `802` 本局全量同步（选策略屏就发，比 `300` 早几分钟；在**匹配服**上）
 const ID_MATCH_SYNC: u32 = 802;
 
@@ -399,12 +406,12 @@ pub fn ids_raw() -> std::collections::BTreeMap<String, u64> {
     map.iter().filter_map(|(k, n)| n.as_u64().map(|n| (k.clone(), n))).collect()
 }
 
-/// 一条漏怪上行事件（采集端 `leaks.jsonl`：`337` 自己作战 / `369` 联防）。
+/// 一条漏怪 / 联防击杀上行事件（采集端 `leaks.jsonl`：`337` 自己作战 / `369` 联防漏怪 / `367` 联防击杀）。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NetLeak {
     /// 采集端写的毫秒时间（用它判「这一局开始之后才收到的」）
     pub ms: u64,
-    /// 协议号（`337` / `369`）
+    /// 协议号（`337` / `369` / `367`）
     pub id: i32,
     /// 正文 hex（`337` 是 5 字节：`enemyInstId` + 是否召唤物）
     pub hex: String,
@@ -944,7 +951,7 @@ fn thread_main(ip: Ipv4Addr) -> Result<(), String> {
                         on_302(&frame.1);
                     } else if frame.0 == ID_SP_PICK {
                         on_332(&frame.1);
-                    } else if frame.0 == ID_SELF_ESCAPE || frame.0 == ID_COOP_ESCAPE {
+                    } else if is_leak_frame(frame.0) {
                         append_leak(frame.0, &frame.1);
                     } else if frame.0 == ID_MATCH_SYNC {
                         on_802(&frame.1);
@@ -2470,7 +2477,7 @@ fn log_match_frame(key: StreamKey, id: u32, body: &[u8]) {
     }
 }
 
-/// 漏怪事件（`337` 自己作战 / `369` 联防）追加一行到 `leaks.jsonl`。
+/// 漏怪 / 联防击杀事件（`337` 自己作战 / `369` 联防漏怪 / `367` 联防击杀）追加一行到 `leaks.jsonl`。
 ///
 /// 为什么用毫秒：秒级时间戳分不开「同一回合里连发的几只」，毫秒才能把它们和内存那一拍的
 /// 回合对上（`leaks_raw()` 按 `ms` 取本局下界）。正文只留前 128 字节的 hex。
@@ -2707,6 +2714,16 @@ mod tests {
         assert_eq!(fs[1].0, 310);
         assert_eq!(fs[2].0, 300);
         assert_eq!(fs[2].1.len(), 100);
+    }
+
+    /// `leaks.jsonl` 现在还要收联防击杀上行（367），老的两条不能丢。
+    #[test]
+    fn 联防击杀帧也记进_leaks() {
+        assert!(is_leak_frame(337));
+        assert!(is_leak_frame(369));
+        assert!(is_leak_frame(367));
+        assert!(!is_leak_frame(300));
+        assert!(!is_leak_frame(302));
     }
 
     // ---- 自动编排（ADR-0060）：`decide` 是纯函数，这里把每条规矩钉住 ----

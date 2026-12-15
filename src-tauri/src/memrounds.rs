@@ -1074,6 +1074,10 @@ pub struct Records {
     ///
     /// 与 `bossDamage` 互补：榜单只有前三名，这份是**所有出过力的干员**，口径是「打所有敌人」。
     pub char_output: Vec<RecCharOutput>,
+    /// **每回合联防**（ADR-0218）：漏怪池 / 联防中再次漏掉 / 每位玩家实际兜掉的只数。
+    ///
+    /// 老存档没有这一格 → 记录页「兜」列显示 —。
+    pub help_battles: Vec<RecHelpBattle>,
     /// **本局获得的奖杯**（按对局结束状态查表推断，ADR-0206）；`None` = 没读到 / 推不出来。
     pub trophy: Option<i32>,
     /// **本局怎么结束的**（ADR-0174）：结算那一拍的 `settleState` + 逐首领死活；`None` = 没读到 / 中途退出。
@@ -1083,6 +1087,29 @@ pub struct Records {
     ///
     /// 存的是客户端图标 id（`comment_icon_1_0`），中文名 / 维度 / 档位由前端 `titleCatalog.ts` 翻。
     pub titles: Vec<RecTitle>,
+}
+
+/// 一场联防（`Records.helpBattles` 的元素，ADR-0218）。
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecHelpBattle {
+    /// 第几回合
+    pub round: i32,
+    /// 这一场联防的**漏怪池**总数（`HelpBattleRoundStatus.enemyCntInTotal`；0 = 没读到）
+    pub pool: i32,
+    /// 联防中**再次漏掉**的只数（上行 `369`）
+    pub escaped: i32,
+    /// **实际兜掉**的只数，按击杀玩家聚合（`killedByPlayer`）
+    pub kills: Vec<RecHelpKill>,
+}
+
+/// 联防里一位玩家实际兜掉的只数（`RecHelpBattle.kills` 的元素）。
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecHelpKill {
+    /// 玩家序号（1~4）
+    pub player: i32,
+    pub count: i32,
 }
 
 /// 一位玩家的一条结算称号（`Records.titles` 的元素，ADR-0192）。
@@ -3452,6 +3479,8 @@ fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> P
         }
         // 这一拍的阶段：循环尾的「结算轻探」要用，而 `status` 下面会被 move 进快照（ADR-0174）
         let poll_state = status.as_ref().map(|s| s.state);
+        // 这一拍用的 DataCenter（含「缓存缺失时沿用上一份」的兜底）—— 记录本吸收联防数据时复用。
+        let mut center_now_saved: Option<usize> = None;
         // **首领回合的干员输出**（ADR-0116）：`AutoChessDataCenter.battleStatus.bossDamageList`
         // 只在领袖战里非空（`ClearBossDamageList` 会在换回合时清表），所以这里每拍顺手读一次 ——
         // 几个点读，和 `battleStatus` 同一个模型，不额外扫堆。
@@ -3483,6 +3512,7 @@ fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> P
                 );
             }
             if let Some(center) = center_now {
+                center_now_saved = Some(center);
                 if let Some((rows, hp)) = read_boss_damage(h, center) {
                     st.boss_total = rows.iter().map(|r| r.damage).sum();
                     // `bossHp` 是**当前剩余**（只减不增）：面板的百分比分母是**总生命**，
@@ -3616,6 +3646,8 @@ fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> P
                     }
                 }
                 log_match_probe(app, st.round, &match_probe(h, center));
+                // 联防逐杀探针（ADR-0217）：只写日志，给「谁帮谁兜了多少」先实机验证取数。
+                probe_help_kills(app, h, center, st.round, st.state);
             }
         }
         // 相机档位由独立线程读（ADR-0082），这里不再触发探针
@@ -3976,6 +4008,11 @@ fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> P
             let mut guard = record_book(key, book_seed);
             let book = match guard.as_mut() {
                 Some(b) => {
+                    // **联防逐杀 / 再漏**（ADR-0218）：在下面的 `leaks` 处理前先吸收，
+                    // 让 `369` 能归到最近一场联防的回合（`last_help_round`）。
+                    if let (Some(st), Some(center)) = (status.as_ref(), center_now_saved) {
+                        b.absorb_help(h, center, st.round, st.state);
+                    }
                     // 本局基线：第一次进 poll 时把「赛季 → 总奖杯」拍一张；结算后再拍一张，差值就是本局获得。
                     if let Some(stt) = status.as_ref() {
                         let started = b.absorb_phase(stt.round, stt.state, battle_clock);
@@ -4162,7 +4199,7 @@ fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> P
                         let has_wire = !events.is_empty();
                         if has_wire {
                             let cutoff = LEAK_CUTOFF_MS.load(Ordering::Relaxed);
-                            for ev in events {
+                            for ev in &events {
                                 if ev.id != 337 || ev.ms < cutoff {
                                     continue;
                                 }
@@ -4246,6 +4283,27 @@ fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> P
                                             ),
                                         );
                                     }
+                                }
+                            }
+                        }
+                        // 联防中再次漏掉（`369 HelpBattleEnemyEscapeUp`，每帧一只）。它没有
+                        // 敌人 id / 归属，只用来从「参与兜」里减掉 —— 归到最近一场联防的回合。
+                        if has_wire {
+                            let cutoff = LEAK_CUTOFF_MS.load(Ordering::Relaxed);
+                            for ev in &events {
+                                if ev.id != 369 || ev.ms < cutoff {
+                                    continue;
+                                }
+                                {
+                                    let mut seen =
+                                        seen_leaks().lock().unwrap_or_else(|e| e.into_inner());
+                                    if !seen.insert((ev.ms, ev.hex.clone())) {
+                                        continue;
+                                    }
+                                }
+                                let help_round = b.last_help_round.unwrap_or(cur_round);
+                                if (1..=15).contains(&help_round) {
+                                    *b.help_escaped.entry(help_round).or_insert(0) += 1;
                                 }
                             }
                         }
@@ -8854,13 +8912,49 @@ fn read_self_chain(h: w::Handle, center: usize) -> Option<(i32, i32, i32)> {
     None
 }
 
-/// **联防计数**（同一份模型里的 `helpBattleStatus@0x38`）：
-/// `enemyCntInTotal@0x10` / `enemyKilledCnt@0x30` / `enemyEscapedCnt@0x34`。
-/// 现在只给临时诊断用（HUD 的「漏 N」仍读 `helpBattleInfo.escapedEnemies`）。
+/// 联防逐杀记录（`HelpBattleRoundStatus.killInfos` 的一条）。
+///
+/// `killed_by_player` 是游戏自己算的「哪个玩家击杀」；`owner` 是被击杀敌人的归属
+/// （`enemyInfo.uidIndex`）；`damage_src` 3 = 游戏解不出攻击来源（无来源），此时
+/// `killed_by_player` 可能退回敌人所在阵地的玩家。
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Debug, Default, PartialEq)]
+struct HelpKill {
+    killed_by_player: i32,
+    owner: i32,
+    enemy_inst: i32,
+    enemy_id: String,
+    token: bool,
+    attacker_inst: i32,
+    damage_src: i32,
+}
+
+/// 联防击杀探针的一行文本（纯格式化，离线对表用）。
+#[cfg(any(target_os = "windows", test))]
+fn help_kill_line(round: i32, k: &HelpKill) -> String {
+    format!(
+        "[helpkill] R{round} killedByPlayer=P{} attackerInst={} damageSrc={} | owner=P{} enemyInst={} enemy={}{}",
+        k.killed_by_player,
+        k.attacker_inst,
+        k.damage_src,
+        k.owner,
+        k.enemy_inst,
+        if k.enemy_id.is_empty() { "（未识别）" } else { k.enemy_id.as_str() },
+        if k.token { " 召唤" } else { "" },
+    )
+}
+
+/// 去重键：同一只怪只算一条。实例号没读到（≤0）时退回列表下标，宁可多记也不并错。
+#[cfg(any(target_os = "windows", test))]
+fn help_kill_key(idx: usize, k: &HelpKill) -> (i32, i32, i32, i32) {
+    let id = if k.enemy_inst > 0 { k.enemy_inst } else { -(idx as i32) - 1 };
+    (id, k.attacker_inst, k.killed_by_player, k.damage_src)
+}
+
+/// 联防状态对象（`AutoChessBattleStatusDataModel.helpBattleStatus`）。
 #[cfg(target_os = "windows")]
-fn read_help_chain(h: w::Handle, center: usize) -> Option<(i32, i32, i32)> {
+fn help_battle_status_of(h: w::Handle, center: usize) -> Option<usize> {
     let model = battle_status_model(h, center)?;
-    let mut st = 0usize;
     for off in [0x38usize, 0x18, 0x40, 0x30] {
         let cand = w::rd_u64(h, model + off).unwrap_or(0) as usize;
         if cand == 0 {
@@ -8868,21 +8962,173 @@ fn read_help_chain(h: w::Handle, center: usize) -> Option<(i32, i32, i32)> {
         }
         if let Some(name) = w::rd_u64(h, cand).and_then(|k| w::class_name(h, k)) {
             if name.contains("HelpBattleRoundStatus") {
-                st = cand;
-                break;
+                return Some(cand);
             }
         }
     }
-    if st == 0 {
-        return None;
-    }
+    None
+}
+
+/// **联防计数**（`helpBattleStatus`）：
+/// `enemyCntInTotal@0x10` / `selfEnemyEscapedRemaining@0x14` /
+/// `selfEnemyEscapedCntInHelpBattleState@0x18`。
+///
+/// 注意这三个不是自战那三个（自战在 `SelfBattleRoundStatus`），以前这里误用了 0x30 / 0x34。
+/// 现在只给转储诊断用（HUD 的「漏 N」仍读 `helpBattleInfo.escapedEnemies`）。
+#[cfg(target_os = "windows")]
+fn read_help_chain(h: w::Handle, center: usize) -> Option<(i32, i32, i32)> {
+    let st = help_battle_status_of(h, center)?;
     let total = w::rd_i32(h, st + 0x10)?;
-    let killed = w::rd_i32(h, st + 0x30)?;
-    let escaped = w::rd_i32(h, st + 0x34)?;
-    if !(0..=3000).contains(&total) || !(0..=3000).contains(&killed) || !(0..=3000).contains(&escaped) {
+    let rem = w::rd_i32(h, st + 0x14)?;
+    let again = w::rd_i32(h, st + 0x18)?;
+    if !(0..=3000).contains(&total) || !(0..=3000).contains(&rem) || !(0..=3000).contains(&again) {
         return None;
     }
-    Some((total, killed, escaped))
+    Some((total, rem, again))
+}
+
+/// 读 `killInfos@0x20` 的条数（列表 `_size@0x18`）。
+#[cfg(target_os = "windows")]
+fn help_kill_list_len(h: w::Handle, help_st: usize) -> usize {
+    let lp = w::rd_u64(h, help_st + 0x20).unwrap_or(0) as usize;
+    if lp == 0 {
+        return 0;
+    }
+    w::rd_i32(h, lp + 0x18).unwrap_or(0).clamp(0, 8192) as usize
+}
+
+/// 读 `killInfos@0x20` 的 `[from, to)` 条。
+///
+/// 元素是 0x20 字节的内联结构体（不是对象引用）：
+/// `killedByPlayer@0x00 · enemyInfo@0x08 · enemyInstId@0x10 · attackerInstId@0x14 · damageSrc@0x18`。
+#[cfg(target_os = "windows")]
+fn read_help_kills(h: w::Handle, help_st: usize, from: usize, to: usize) -> Vec<HelpKill> {
+    let mut out = Vec::new();
+    let lp = w::rd_u64(h, help_st + 0x20).unwrap_or(0) as usize;
+    if lp == 0 {
+        return out;
+    }
+    let items = w::rd_u64(h, lp + 0x10).unwrap_or(0) as usize;
+    let size = w::rd_i32(h, lp + 0x18).unwrap_or(0).clamp(0, 8192) as usize;
+    if items == 0 {
+        return out;
+    }
+    let to = to.min(size);
+    if from >= to {
+        return out;
+    }
+    for i in from..to {
+        let e = items + 0x20 + i * 0x20;
+        let enemy_info = w::rd_u64(h, e + 0x08).unwrap_or(0) as usize;
+        let (owner, enemy_id, token) = if enemy_info != 0 {
+            (
+                w::rd_i32(h, enemy_info + 0x28).unwrap_or(0),
+                w::rd_u64(h, enemy_info + 0x18)
+                    .and_then(|p| read_str(h, p))
+                    .unwrap_or_default(),
+                w::rd_i32(h, enemy_info + 0x2C).unwrap_or(0) != 0,
+            )
+        } else {
+            (0, String::new(), false)
+        };
+        out.push(HelpKill {
+            killed_by_player: w::rd_i32(h, e).unwrap_or(0),
+            owner,
+            enemy_inst: w::rd_i32(h, e + 0x10).unwrap_or(0),
+            enemy_id,
+            token,
+            attacker_inst: w::rd_i32(h, e + 0x14).unwrap_or(0),
+            damage_src: w::rd_i32(h, e + 0x18).unwrap_or(0),
+        });
+    }
+    out
+}
+
+/// 联防击杀探针的上一拍状态（ADR-0217）。
+#[cfg(target_os = "windows")]
+struct HelpKillProbe {
+    round: i32,
+    help_st: usize,
+    seen: usize,
+    keys: std::collections::BTreeSet<(i32, i32, i32, i32)>,
+    last_counts: (i32, i32, i32, i32),
+    last_state: i32,
+}
+
+#[cfg(target_os = "windows")]
+impl Default for HelpKillProbe {
+    fn default() -> Self {
+        Self {
+            round: 0,
+            help_st: 0,
+            seen: 0,
+            keys: std::collections::BTreeSet::new(),
+            last_counts: (-1, -1, -1, -1),
+            last_state: -1,
+        }
+    }
+}
+
+/// **联防击杀只读探针**（ADR-0217）：把 `helpBattleStatus` 的计数与 `killInfos` 逐条写进 `app.log`。
+///
+/// 只在内容变化时写：列表一长就只读新增的那几条；每拍都读的只有 3 个计数和列表长度。
+/// 不改界面、不改对局记录；`killInfos` 是本地累计表，等实机确认后再决定怎么落档。
+#[cfg(target_os = "windows")]
+fn probe_help_kills(app: &tauri::AppHandle, h: w::Handle, center: usize, round: i32, state: i32) {
+    static LAST: Mutex<Option<HelpKillProbe>> = Mutex::new(None);
+    if !(1..=15).contains(&round) {
+        return;
+    }
+    let Some(help_st) = help_battle_status_of(h, center) else {
+        return;
+    };
+    let total = w::rd_i32(h, help_st + 0x10).unwrap_or(-1);
+    let rem = w::rd_i32(h, help_st + 0x14).unwrap_or(-1);
+    let again = w::rd_i32(h, help_st + 0x18).unwrap_or(-1);
+    if !(0..=3000).contains(&total) || !(0..=3000).contains(&rem) || !(0..=3000).contains(&again) {
+        return;
+    }
+    let len = help_kill_list_len(h, help_st);
+    let mut lines: Vec<String> = Vec::new();
+    {
+        let mut g = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let p = g.get_or_insert_with(HelpKillProbe::default);
+        // 新的联防（进入 state=5）/ 换对象 / 列表被清空重填：从头看。
+        // 只换回合、旧数据还挂着时不清 —— 否则会把上一场最后一份清单按新回合重发一遍。
+        let entering = state == 5 && p.last_state != 5;
+        if p.help_st != help_st || len < p.seen || entering {
+            p.help_st = help_st;
+            p.seen = 0;
+            p.keys.clear();
+            p.last_counts = (-1, -1, -1, -1);
+        }
+        p.round = round;
+        let counts = (total, rem, again, len as i32);
+        if p.last_counts != counts {
+            lines.push(format!(
+                "[helpkill] R{round} state={state} pool={total} selfRem={rem} selfAgain={again} kills={len}"
+            ));
+            p.last_counts = counts;
+        }
+        if len > p.seen {
+            let new = read_help_kills(h, help_st, p.seen, len);
+            for (i, k) in (p.seen..len).zip(new.into_iter()) {
+                if p.keys.insert(help_kill_key(i, &k)) {
+                    lines.push(help_kill_line(round, &k));
+                }
+            }
+            p.seen = len;
+        }
+        if p.last_state == 5 && state != 5 && (len > 0 || total > 0) {
+            lines.push(format!(
+                "[helpkill] R{round} 结束 state={state} pool={total} selfRem={rem} selfAgain={again} kills={len}"
+            ));
+        }
+        p.last_state = state;
+    }
+    for line in lines {
+        crate::log_line(app, &line);
+    }
 }
 
 /// **服务端这一拍出怪批次的权威行**：服务端 `AutoChessBattleSceneStatus.roundEnemies@0x30`
@@ -12144,6 +12390,20 @@ struct RecBook {
         i32,
         std::collections::BTreeMap<String, (f64, Vec<f32>, f64, f64)>,
     >,
+    /// **联防逐杀**（ADR-0218）：回合 → 玩家 → 实际兜掉的只数（`killedByPlayer`）。
+    help_kills: std::collections::BTreeMap<i32, std::collections::BTreeMap<i32, i32>>,
+    /// **联防中再次漏掉**（`369`）：回合 → 只数。
+    help_escaped: std::collections::BTreeMap<i32, i32>,
+    /// **这场联防的漏怪池总数**（`enemyCntInTotal`）：回合 → 只数。
+    help_pool: std::collections::BTreeMap<i32, i32>,
+    /// 见过 `state=5` 的回合（保证这一回合有一条兜的数据，哪怕没杀也没漏）。
+    help_rounds: std::collections::BTreeSet<i32>,
+    /// 最近一场联防的回合（`369` 归到哪一回合）。
+    last_help_round: Option<i32>,
+    /// 正在读的这一场联防：`(回合, killInfos 已读到第几条)`。
+    help_active: Option<(i32, usize)>,
+    /// 已计入的联防击杀（按敌人实例去重；上一场的残留不会重记）。
+    help_kill_seen: std::collections::BTreeSet<(i32, i32, i32, i32)>,
     /// **回合 → 自战漏掉的只数**（老采集端没有 `337` 正文时只有这个数，拿计数增量填）。
     /// 用户 2026-11-30：「我要的是自己漏的怪的」—— 联防那份不含自己作战漏的。
     self_leaks: std::collections::BTreeMap<i32, i32>,
@@ -12242,6 +12502,65 @@ impl RecBook {
             if band.is_some() && !self.net_bands.contains_key(&index) {
                 e.1 = band;
             }
+        }
+    }
+
+    /// **吸收这一拍读到的联防数据**（ADR-0218）。
+    ///
+    /// - `state=5` 才算联防；`help_rounds` 记下这一回合，保证记录里有一行（哪怕没杀也没漏）；
+    /// - 只从 `killInfos` **被 Reset 清空**（长度 0）时开始认这一场 —— 上一场的列表会残留到
+    ///   新回合，按长度从 0 开始读，旧条目就不会被当成这一场的击杀；
+    /// - 离开 `state=5` 后再补读一次列表尾部（最后几只可能落在阶段切换那一拍）；
+    /// - `help_pool` 取这一场见过的最大的 `enemyCntInTotal`（池子只填一次，先到 0 后到位）。
+    #[cfg(target_os = "windows")]
+    fn absorb_help(&mut self, h: w::Handle, center: usize, round: i32, state: i32) {
+        let Some(help_st) = help_battle_status_of(h, center) else {
+            if state != 5 {
+                self.help_active = None;
+            }
+            return;
+        };
+        let len = help_kill_list_len(h, help_st);
+        if state == 5 && (1..=15).contains(&round) {
+            self.help_rounds.insert(round);
+            self.last_help_round = Some(round);
+            if self.help_active.map(|(r, _)| r) != Some(round) {
+                // 上一场的半截不能再往新回合里读；等这一场的列表被 Reset 清空再开始。
+                self.help_active = None;
+                if len == 0 {
+                    self.help_active = Some((round, 0));
+                }
+            }
+        }
+        if let Some((active_round, mut seen)) = self.help_active {
+            if len < seen {
+                seen = 0;
+            }
+            if state == 5 {
+                let pool = w::rd_i32(h, help_st + 0x10).unwrap_or(0).max(0);
+                let slot = self.help_pool.entry(active_round).or_insert(0);
+                if pool > *slot {
+                    *slot = pool;
+                }
+            }
+            if len > seen {
+                let new = read_help_kills(h, help_st, seen, len);
+                for (i, k) in (seen..len).zip(new.into_iter()) {
+                    if !self.help_kill_seen.insert(help_kill_key(i, &k)) {
+                        continue;
+                    }
+                    if (1..=4).contains(&k.killed_by_player) {
+                        *self
+                            .help_kills
+                            .entry(active_round)
+                            .or_default()
+                            .entry(k.killed_by_player)
+                            .or_insert(0) += 1;
+                    }
+                }
+                seen = len;
+            }
+            self.help_active = if state == 5 { Some((active_round, seen)) } else { None };
         }
     }
 
@@ -13181,6 +13500,32 @@ impl RecBook {
         char_output.sort_by(|a, b| {
             a.round.cmp(&b.round).then_with(|| b.damage.partial_cmp(&a.damage).unwrap_or(std::cmp::Ordering::Equal))
         });
+        // **联防兜怪**（ADR-0218）：每回合一行（见过 state=5 的回合 ∪ 有击杀 / 再漏 / 池子的回合）。
+        let mut help_rounds: std::collections::BTreeSet<i32> = self.help_rounds.clone();
+        help_rounds.extend(self.help_kills.keys().copied());
+        help_rounds.extend(self.help_escaped.keys().copied());
+        help_rounds.extend(self.help_pool.keys().copied());
+        let help_battles: Vec<RecHelpBattle> = help_rounds
+            .into_iter()
+            .map(|round| {
+                let mut kills: Vec<RecHelpKill> = self
+                    .help_kills
+                    .get(&round)
+                    .map(|m| {
+                        m.iter()
+                            .map(|(player, count)| RecHelpKill { player: *player, count: *count })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                kills.sort_by_key(|k| k.player);
+                RecHelpBattle {
+                    round,
+                    pool: self.help_pool.get(&round).copied().unwrap_or(0),
+                    escaped: self.help_escaped.get(&round).copied().unwrap_or(0),
+                    kills,
+                }
+            })
+            .collect();
         Records {
             self_index,
             players,
@@ -13194,6 +13539,7 @@ impl RecBook {
             boss_players,
             damage_pairs,
             char_output,
+            help_battles,
             trophy: self.trophy,
             settle: self.settle.clone(),
             // 称号由结算探针落盘后补写（ADR-0192），快照这一刻还没有
@@ -21427,5 +21773,67 @@ mod settle_kind_tests {
         assert!(after.contains("\"x\": 1"));
         assert!(after.starts_with("{\n  \"records\": {\n"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod help_kill_tests {
+    use super::{help_kill_key, help_kill_line, HelpKill};
+
+    fn sample() -> HelpKill {
+        HelpKill {
+            killed_by_player: 3,
+            owner: 2,
+            enemy_inst: 123,
+            enemy_id: "enemy_1116_liprr".into(),
+            token: false,
+            attacker_inst: 456,
+            damage_src: 1,
+        }
+    }
+
+    /// 探针日志一行要能直接对出：谁杀的 / 哪只棋子 / 伤害源 / 怪归谁 / 哪只怪。
+    #[test]
+    fn 联防击杀行写出击杀者归属与棋子() {
+        let line = help_kill_line(12, &sample());
+        assert!(line.starts_with("[helpkill] R12 "), "{line}");
+        assert!(line.contains("killedByPlayer=P3"), "{line}");
+        assert!(line.contains("attackerInst=456"), "{line}");
+        assert!(line.contains("damageSrc=1"), "{line}");
+        assert!(line.contains("owner=P2"), "{line}");
+        assert!(line.contains("enemyInst=123"), "{line}");
+        assert!(line.contains("enemy=enemy_1116_liprr"), "{line}");
+    }
+
+    /// 同一只怪只记一次；实例号缺失时才退回下标（免得把两个「0 号」并成一条）。
+    #[test]
+    fn 联防击杀去重按敌人实例() {
+        let a = sample();
+        assert_eq!(help_kill_key(0, &a), help_kill_key(1, &a));
+        let mut no_inst = sample();
+        no_inst.enemy_inst = 0;
+        assert_ne!(help_kill_key(0, &no_inst), help_kill_key(1, &no_inst));
+        assert_ne!(help_kill_key(0, &no_inst), help_kill_key(0, &a));
+    }
+
+    /// 落盘的键名是前端 `Records.helpBattles` 一起认的契约（ADR-0218）。
+    #[test]
+    fn 联防兜怪的_json_键名() {
+        use super::{RecHelpBattle, RecHelpKill, Records};
+        let r = Records {
+            help_battles: vec![RecHelpBattle {
+                round: 4,
+                pool: 7,
+                escaped: 1,
+                kills: vec![RecHelpKill { player: 4, count: 6 }],
+            }],
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["helpBattles"][0]["round"], 4);
+        assert_eq!(v["helpBattles"][0]["pool"], 7);
+        assert_eq!(v["helpBattles"][0]["escaped"], 1);
+        assert_eq!(v["helpBattles"][0]["kills"][0]["player"], 4);
+        assert_eq!(v["helpBattles"][0]["kills"][0]["count"], 6);
     }
 }

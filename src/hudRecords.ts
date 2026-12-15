@@ -20,6 +20,7 @@ import type {
   RecBondLayer,
   RecChess,
   RecEscape,
+  RecHelpBattle,
   Records,
 } from "./liveRounds";
 import type { ChessResolver } from "./chessIdentity";
@@ -97,6 +98,12 @@ export interface RecBondView {
   members: string[];
 }
 
+/** 一回合的兜（ADR-0218）：实际兜 / 参与兜。 */
+export interface RecCoverView {
+  actual: number;
+  part: number;
+}
+
 /**
  * 一回合的布阵 + 盟约（ADR-0047 §3.3 的「三行」就是按这几格画的）。
  *
@@ -121,6 +128,14 @@ export interface RecRoundView {
   hpEnd?: number;
   /** 这一回合**掉了几点血**（Rust `RecRound.hpLost`，服务端按人按回合给；老存档没有） */
   hpLost?: number;
+  /**
+   * 这一回合的「兜」（ADR-0218）：实际兜 / 参与兜。
+   *
+   * `actual` = 该玩家在联防逐杀表里实际击杀的只数；`part` = 参与兜数量
+   * （这一场联防的漏怪池 − 联防中再次漏掉的只数，记给**所有没漏的玩家**）。
+   * 漏了的玩家、没发生联防的回合、老存档没有这一格 → `undefined`（界面显示 —）。
+   */
+  cover?: RecCoverView;
   /** 这一回合**实际战斗时长**（秒；Rust `RecRound.battleSecs`，老存档没有；ADR-0159） */
   battleSecs?: number;
   /** 这一回合**游戏内时长**（秒；Rust `RecRound.gameSecs`，老存档没有；ADR-0163） */
@@ -758,6 +773,20 @@ export function leakCountOf(
 }
 
 /**
+ * 记录页回合表「漏」格的显示（ADR-0218）：`漏(-掉血)`；没掉血就省掉括号。
+ * 两个都没有画 —。`leak` 传的是 `recLeakOfRound`（已按掉血补足）。
+ */
+export function leakCellText(leak: number, lost?: number): string {
+  if (!leak && !lost) return "—";
+  return `${leak || 0}${lost ? `(-${lost})` : ""}`;
+}
+
+/** 记录页回合表「兜」格的显示（ADR-0218）：`实际兜(参与兜)`；没有这一场联防 → —。 */
+export function coverCellText(cover?: RecCoverView): string {
+  return cover ? `${cover.actual}(${cover.part})` : "—";
+}
+
+/**
  * 策略 / 指令的变化点 → 界面行（`RecBandPoint`）。
  *
  * **生效策略** = `skillId` 指向的那条策略（`aceffect_band_*` → `band_*`），没有 `skillId` 时用
@@ -868,6 +897,9 @@ export function playerViewsOf(
 ): RecPlayerView[] {
   if (!records) return [];
   const self = selfIndex > 0 ? selfIndex : records.selfIndex;
+  // 每位玩家每回合的显示漏怪数（= 回合表「漏」格的第一个 #）—— 兜的「是否漏了」与
+  // 池子缺失时的兜底都靠它。
+  const perPlayerRoundLeaks = new Map<number, Map<number, number>>();
   const rows = records.players
     .filter((p) => p.index > 0)
     .map<RecPlayerView>((p) => {
@@ -988,6 +1020,11 @@ export function playerViewsOf(
         }
       }
       const leakCount = leakCountOf(recByRound, lostByRound);
+      const perRoundLeak = new Map<number, number>();
+      for (const r of new Set<number>([...recByRound.keys(), ...lostByRound.keys()])) {
+        perRoundLeak.set(r, Math.max(recByRound.get(r) ?? 0, lostByRound.get(r) ?? 0));
+      }
+      perPlayerRoundLeaks.set(p.index, perRoundLeak);
       // **只拿到数量的回合**（掉血比明细多 / `337` 有计数没明细）：补一行「另有 N 只（未识别）」，
       // 让「漏 N」的摘要和下面每一行加起来对得上。
       const missRows: RecEscapeView[] = [];
@@ -1069,6 +1106,30 @@ export function playerViewsOf(
     if (a.self !== b.self) return a.self ? -1 : 1;
     return a.index - b.index;
   });
+  // **兜**（ADR-0218）：每回合联防的「实际兜（参与兜）」。
+  //   · 实际兜 = 该玩家在联防逐杀表里的击杀数（`killedByPlayer`）；
+  //   · 参与兜 = 这一场联防的漏怪池 − 联防中再次漏掉的只数（`369`）；
+  //   · 参与兜记给这一回合**所有没漏的玩家**（含没被选进联防的那位），漏了的玩家没有；
+  //   · 老存档 / 没发生联防 → 没有 `cover`，界面画 —。
+  const helpByRound = new Map<number, RecHelpBattle>();
+  for (const hb of records.helpBattles ?? []) helpByRound.set(hb.round, hb);
+  const roundLeakTotals = new Map<number, number>();
+  for (const m of perPlayerRoundLeaks.values()) {
+    for (const [round, n] of m) roundLeakTotals.set(round, (roundLeakTotals.get(round) ?? 0) + n);
+  }
+  for (const v of rows) {
+    const leaks = perPlayerRoundLeaks.get(v.index);
+    for (const r of v.rounds) {
+      const hb = helpByRound.get(r.round);
+      if (!hb) continue;
+      // 这一回合漏了的人不参与兜（示例：P1/P2 漏，P3/P4 才有参与兜）。
+      if ((leaks?.get(r.round) ?? 0) > 0) continue;
+      const pool = hb.pool > 0 ? hb.pool : (roundLeakTotals.get(r.round) ?? 0);
+      const part = Math.max(0, pool - (hb.escaped ?? 0));
+      const hit = (hb.kills ?? []).find((k) => k.player === v.index);
+      r.cover = { actual: hit?.count ?? 0, part };
+    }
+  }
   return rows;
 }
 

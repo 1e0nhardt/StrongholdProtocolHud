@@ -804,6 +804,25 @@ export interface RecEscape {
   token: boolean;
 }
 
+/** 一场联防（`Records.helpBattles` 的元素，ADR-0218）。 */
+export interface RecHelpBattle {
+  /** 第几回合 */
+  round: number;
+  /** 这一场联防的漏怪池总数（`enemyCntInTotal`；0 = 没读到） */
+  pool: number;
+  /** 联防中再次漏掉的只数（`369`） */
+  escaped: number;
+  /** 实际兜掉的只数，按击杀玩家聚合（`killedByPlayer`） */
+  kills: RecHelpKill[];
+}
+
+/** 联防里一位玩家实际兜掉的只数。 */
+export interface RecHelpKill {
+  /** 玩家序号（1~4） */
+  player: number;
+  count: number;
+}
+
 /** 一位玩家的一整局记录（`RecPlayer`）。 */
 export interface RecPlayer {
   index: number;
@@ -873,6 +892,11 @@ export interface Records {
   settle?: MatchSettle | null;
   players: RecPlayer[];
   escapes: RecEscape[];
+  /**
+   * **每回合联防**（Rust `Records.helpBattles`，ADR-0218）：漏怪池 / 联防中再次漏掉 /
+   * 每位玩家实际兜掉的只数。老存档没有这一格 → `undefined`，记录页「兜」列显示 —。
+   */
+  helpBattles?: RecHelpBattle[];
   /**
    * 整局的**悬赏归属**流水（Rust `RecBook.bounties` 攒的，按回合升序）。
    *

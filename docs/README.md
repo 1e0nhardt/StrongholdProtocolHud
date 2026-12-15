@@ -197,6 +197,8 @@
 | [`adr/0214-settlement-module.md`](./adr/0214-settlement-module.md) | ADR-0214：结算决定与对局文件收进 `settlement.rs` | 新建 `src-tauri/src/settlement.rs`，由它拥有「这一局要不要落盘、落成什么」： |
 | [`adr/0215-verify-hud-kernel-fixtures.md`](./adr/0215-verify-hud-kernel-fixtures.md) | ADR-0215：verify_hud 用 fixture 穿过纯内核接口 | `verify_hud.mjs` 顶部 `register` 一个验证侧 TS 解析器 |
 | [`adr/0216-live-output-own-only.md`](./adr/0216-live-output-own-only.md) | ADR-0216：实况输出卡只画自己的干员，首领回合不在备战期降级 | 实况输出卡在 `hudOutput.live()` 里过滤掉「在队友场上、不在自己场上」的行， |
+| [`adr/0217-help-battle-kill-probe.md`](./adr/0217-help-battle-kill-probe.md) | ADR-0217：联防逐杀探针（先只写日志） | 加一条只读探针，在联防阶段每拍读游戏自己的联防逐杀列表（`HelpBattleRoundStatus.killInfos`）， |
+| [`adr/0218-record-leak-and-cover-column.md`](./adr/0218-record-leak-and-cover-column.md) | ADR-0218：记录页回合表合并「漏」与掉血，并新增「兜」列 | 对局记录每位玩家的回合表把「漏」与「掉血」两列合成一列，标题写「漏」，值写 |
 
 
 ## guides —— 操作手册

@@ -151,6 +151,7 @@ pub(crate) fn observe(input: DecisionInput<'_>) -> Verdict {
 /// 空记录不落盘（ADR-0050）：只有漏怪流水，或某位玩家有回合 / 漏怪明细才算有数据。
 fn has_data(rec: &Records) -> bool {
     !rec.escapes.is_empty()
+        || !rec.help_battles.is_empty()
         || rec
             .players
             .iter()
