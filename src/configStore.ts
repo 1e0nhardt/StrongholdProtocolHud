@@ -36,6 +36,8 @@ const DEFAULTS: Config = {
   hotkeys: null,
   act3StageCalibrations: null,
   chessBonus: null,
+  // 记录页我方输出：默认「对领袖」（ADR-0204 §17）
+  recordOutputTotal: false,
 };
 
 export const config: Config = (S.config ??= reactive<Config>({ ...DEFAULTS }));

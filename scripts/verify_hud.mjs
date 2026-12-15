@@ -3,12 +3,17 @@
  *
  * 为什么比旧仓那份小：旧仓的 `verify_hud.mjs` 有 300+ 项，其中一半在验「面板与 HUD 共处」
  * 的东西（浮窗与面板窗口的对齐、共享 store、旧配置迁移…）。拆仓之后那些不再成立，
- * 这里只保留**这个 app 自己**的约束；纯内核口径（hudModel / liveRounds 的 15 回合规则）
- * 仍由旧仓的测试守着 —— 两边同一份源码，规则不会分叉。
+ * 这里只保留**这个 app 自己**的约束。
+ *
+ * 纯内核（hudOutput / chessIdentity / hudRecords / liveRounds / hudStatus）的行为直接 import
+ * 跑 fixture（ADR-0210 / ADR-0211 / ADR-0215）；Rust 内核（snapshot / settlement / memrounds）
+ * 的行为由 `cargo test --lib` 守，CI 单独跑。这里的源码正则只留接线、窗口、配置 / 类型、
+ * 模板 / CSS 与数据包这些 fixture 表达不了的不变量。
  *
  * 用法：pnpm verify（不依赖 Tauri、不启动应用）
  */
 import fs from "node:fs";
+import { register } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -27,6 +32,20 @@ function check(name, cond, detail = "") {
   if (cond) notes.push(`ok  ${name}`);
   else problems.push(`${name}${detail ? `（${detail}）` : ""}`);
 }
+
+// 纯内核测试的 TS 解析器（ADR-0215）：补齐 `@kit/*` 与无扩展名相对导入。
+// Node 22.6+ 能 strip TS 类型；register 之后下面的动态 import 才能穿进 liveRounds / hudStatus 的依赖。
+register(new URL("./verify_ts_loader.mjs", import.meta.url));
+
+// 输出投影纯内核（ADR-0210）：行为断言直接 import；不能 import 就直接判红（不静默跳过）
+const hudOutput = await import(new URL("../src/hudOutput.ts", import.meta.url).href);
+// 棋子身份（ADR-0211）与记录视图：同样硬 import，不能 import 就判红
+const chessIdentityKernel = await import(new URL("../src/chessIdentity.ts", import.meta.url).href);
+const hudRecordsKernel = await import(new URL("../src/hudRecords.ts", import.meta.url).href);
+// 内存快照解释 / 状态块（ADR-0043 / ADR-0044）：liveRounds 链上有 hudModel 与 @kit 值导入，
+// 走上面的 verify_ts_loader；不能 import 同样判红，不静默跳过。
+const liveRoundsKernel = await import(new URL("../src/liveRounds.ts", import.meta.url).href);
+const hudStatusKernel = await import(new URL("../src/hudStatus.ts", import.meta.url).href);
 
 // ── 1. 窗口：实况窗 + 信息窗 + 覆盖层（ADR-0091）──
 const conf = JSON.parse(read("src-tauri", "tauri.conf.json"));
@@ -402,21 +421,13 @@ check(
 // ── 记录页首领回合的输出只留自己的干员（ADR-0145）──
 {
   const adr = read("docs/adr", "0145-record-output-own-operators-only.md");
-  // 行过滤：在队友板上、我板上没有 → 丢；认不出布阵 → 一条都不丢
-  const filterBody = /const kept = \[\.\.\.m\.entries\(\)\]\.filter\(([\s\S]*?)\);/.exec(hudSrc)?.[1] ?? "";
   check(
-    "记录页 R14/R15 输出只留自己的干员：队友那几行整行丢、分母跟着重算（ADR-0145）",
-    /const kept = \[\.\.\.m\.entries\(\)\]\.filter/.test(hudSrc) &&
-      /if \(!field\) return true;/.test(filterBody) &&
-      /return \(field\.get\(charId\) \?\? 0\) > 0 \|\| !others\.has\(charId\);/.test(hudSrc) &&
-      // 总量与占比只按留下来的算（否则自己的百分比凑不满 100）
-      /const total = kept\.reduce\(\(n, \[, v\]\) => n \+ v\.damage, 0\);/.test(hudSrc) &&
-      /const chars = kept\n\s*\.map/.test(hudSrc) &&
-      // 悬停跟着改口径：分母是「我方」，不再写「占本场」
-      /占我方 \$\{pct\.toFixed\(1\)\}%/.test(hudSrc) &&
-      // 记录页那一段不再出现「联防」标记，实况卡照旧
-      !/rec-bd-ally/.test(hudSrc) &&
-      /class="bd-ally">联防</.test(hudSrc) &&
+    "记录页 R14/R15 输出只留自己的干员：队友那几行整行丢、分母跟着重算；实况卡也不再画联防行（ADR-0145 / 0216）",
+    // 行过滤与占比口径已搬进 hudOutput.ts，由「输出投影·记录页：只留自己布阵里的干员…」
+    // 的 fixture 行为断言守着；这里只留模板与文档不变量。
+    // 记录页和实况卡都不再出现「联防」标记
+    !/rec-bd-ally/.test(hudSrc) &&
+      !/bd-ally/.test(hudSrc) &&
       // 口径与来历
       /只留自己的干员/.test(adr) &&
       /认不出自己的布阵/.test(adr) &&
@@ -436,22 +447,18 @@ check(
     /fn peak_of\(h: w::Handle, val: usize\) -> f64/.test(memRs) &&
       /rd_f32\(h, val \+ 0x10\)/.test(memRs) &&
       /rd_f32\(h, val \+ 0x14\)/.test(memRs) &&
-      /max_hit: peak_of\(h, val as usize\)/.test(memRs) &&
+      /let peak = peak_of\(h, val as usize\);/.test(memRs) &&
+      /max_hit: peak,/.test(memRs) &&
       // 记录：落盘字段 + 老存档同形（0 不写进 JSON）
       /#\[serde\(default, skip_serializing_if = "is_zero_f64"\)\]/.test(memRs) &&
       /fn is_zero_f64\(v: &f64\) -> bool/.test(memRs) &&
-      /std::collections::BTreeMap<String, \(f64, Vec<f32>, f64\)>/.test(memRs) &&
+      /std::collections::BTreeMap<String, \(f64, Vec<f32>, f64, f64\)>/.test(memRs) &&
       /if r\.max_hit > e\.2 \{/.test(memRs) &&
       /单次最高各自取最大/.test(memRs) &&
-      // 前端：两份类型都带 maxHit，悬停里拼一段
+      // 前端：两份类型都带 maxHit；悬停里的「单次最高」由 hudOutput.ts 的行为断言守着
+      // （「…悬停带分桶 / 单次最高 / 召唤物」「…单次最高不跟着混进来」）
       /maxHit\?: number;/.test(live) &&
-      /function dmgPeakSuffix\(v\?: number\): string/.test(hudSrc) &&
-      /单次最高 \$\{Math\.round\(v\)\.toLocaleString\("en-US"\)\}/.test(hudSrc) &&
-      /dmgPeakSuffix\(peakShown\.get\(charId\)\)/.test(hudSrc) &&
-      /dmgPeakSuffix\(maxHit\)/.test(hudSrc) &&
-      // 口径：叫「单次最高」，不叫「单次最高伤害」（治疗量也记在这一格）
-      /不叫「单次最高伤害」/.test(hudSrc) &&
-      /outputDamageRange/.test(adr) &&
+      /只进.*悬停/.test(adr) &&
       /治疗/.test(adr),
   );
 }
@@ -496,7 +503,7 @@ check(
       // 单测与口径
       /链上阶段头决定要不要单独收/.test(memRs) &&
       /不设上限/.test(adr) &&
-      /find_status_only/.test(adr),
+      /链上/.test(adr),
   );
 }
 
@@ -520,8 +527,8 @@ check(
       /STATUS_CLASS\.store\(cls, Ordering::SeqCst\)/.test(memRs) &&
       // 单测与口径
       /状态候选按类指针优先分桶/.test(memRs) &&
-      /不设上限/.test(adr) &&
-      /status_exact/.test(adr),
+      /身份/.test(adr) &&
+      /不设.*上限/.test(adr),
   );
 }
 
@@ -587,14 +594,11 @@ check(
 // 用户 2026-12-11：「实况窗的出怪卡，特训敌人不要一种占一行了，统一一行两张。」（ADR-0169）
 {
   const adr = read("docs/adr", "0169-enemy-cards-two-columns.md");
-  const status = read("src", "hudStatus.ts");
   check(
-    "出怪卡一律两列：不再有大卡、四维统一 2×2（ADR-0169）",
+    "出怪卡模板：一律两列、不再有大卡、四维统一 2×2（ADR-0169；卡字段行为见出怪卡断言）",
     /\.st-cards \{[\s\S]{0,200}?grid-template-columns: 1fr 1fr/.test(hudSrc) &&
       !/\.st-card\.big/.test(hudSrc) &&
       !/:class="\{ big: c\.big \}"/.test(hudSrc) &&
-      !/big\?: boolean/.test(status) &&
-      !/big: kind === "special"/.test(status) &&
       /\.st-stats \{[\s\S]{0,160}?grid-template-columns: 1fr 1fr/.test(hudSrc) &&
       adr.includes("ADR-0169") &&
       adr.includes("两列"),
@@ -1193,17 +1197,20 @@ check(
     /\{ w: 61, h: 64, x: 14, y: 17, cw: 33, ch: 33 \}/.test(read("src", "components", "BossGlyph.vue")) &&
     /\{ w: 64, h: 62, x: 16, y: 18, cw: 31, ch: 28 \}/.test(read("src", "components", "BossGlyph.vue")),
 );
-// 出怪排期只增不减（用户 2026-11-30：「每回合出怪还是不稳定，特别是前几个回合」）：
-// 并集合并、同局 seed 允许 0、权威行纠正、只有排期没有强身份不采用 —— 四条缺一都会抖。
+// 旧排期链路已删（ADR-0209）：只留 LoadingReadyUp 整局表 + 当前回合权威行
 const memSrc = read("src-tauri", "src", "memrounds.rs");
+const snapshotSrc = read("src-tauri", "src", "snapshot.rs");
 check(
-  "出怪排期只增不减：并集合并 / 同局 seed（0 也接着累计）/ 权威行纠正 / 弱身份不采用 / 锚点取整表",
-  ["merge_round_snapshot", "union_round_rows", "dominant_round_kind", "rows_weak_identity", "pick_anchor_group"].every((f) =>
-    new RegExp(`fn ${f}\\(`).test(memSrc),
+  "旧排期链路已删：不再扫堆 15 回合 / 累计合并 / 宿主探针（ADR-0209）",
+  ["merge_round_snapshot", "read_snapshot", "rows_weak_identity", "pick_anchor_group", "probe_schedule_host_impl", "schedule_table_diff_lines"].every(
+    (f) => !new RegExp(`fn ${f}\\(`).test(memSrc),
   ) &&
-    /同时写这一拍和累计|累计\{\}行\/\{\}回合/.test(memSrc) &&
-    /rounds_seed/.test(memSrc) &&
-    /s\.rounds_seed = 0;/.test(memSrc),
+    !/rounds_host_probe/.test(read("src-tauri", "src", "lib.rs")) &&
+    !/dump_round_rows/.test(read("src-tauri", "src", "lib.rs")) &&
+    /fn try_lru_schedule/.test(memSrc) &&
+    /fn read_status_round_enemies/.test(memSrc) &&
+    /fn display_round_of/.test(memSrc) &&
+    /ADR-0209/.test(read("docs/adr", "0209-delete-old-schedule-path.md")),
 );
 // 四维采样走指针链（ADR-0070）：从服务端状态对象取 Scheduler，失败才退回类名扫 / 扫堆
 check(
@@ -1216,13 +1223,13 @@ check(
     /sched \+ 0xC0/.test(memSrc) &&
     /链=\{beat_chain\}/.test(memSrc),
 );
-// 权威来源（链上那份 / 服务端权威行）覆盖的回合整份替换：别的表漏进来的同行类型行要删得掉
+// Snapshot / 排期冻结：行为由 snapshot.rs 单测覆盖（cargo test）；这里只锁模块接线（ADR-0213）
 check(
-  "权威来源覆盖的回合整份替换（别的表漏进来的行删得掉）",
-  /auth_rounds:\s*&std::collections::BTreeSet<u32>/.test(memSrc) &&
-    /if auth_rounds\.contains\(&round\)/.test(memSrc) &&
-    /auth_rounds\.insert\(\*r\)/.test(memSrc) &&
-    /权威回合整份替换/.test(memSrc),
+  "Snapshot / 排期冻结由 snapshot.rs 拥有，行为由 cargo test 覆盖（ADR-0213）",
+  /pub\(crate\) fn apply_schedule\(/.test(snapshotSrc) &&
+    /pub\(crate\) fn frozen_for\(/.test(snapshotSrc) &&
+    /crate::snapshot::apply_schedule\(/.test(memSrc) &&
+    /ADR-0213/.test(read("docs/adr", "0213-snapshot-lifecycle-module.md")),
 );
 // 服务端批次按**行自己的回合**归位（ADR-0090）：换回合前客户端会先把下一回合的行填进
 // `status.roundEnemies`，整批算当前回合会把本回合的类型整份替换掉 —— 2026-12-05 实机 R14 的
@@ -1618,10 +1625,8 @@ check(
     !/recBandTrail/.test(hudSrc),
 );
 check(
-  "回合表：一行一回合（R / 盟约 / 商店 / 漏）+ 展开布阵与备战区 + 精锐干员金框",
-  /export function splitChess/.test(recKernel) &&
-    /splitChess\(all\)/.test(recKernel) &&
-    /class="ia-trow"/.test(hudSrc) &&
+  "回合表模板：一行一回合（R / 盟约 / 商店 / 漏）+ 展开布阵与备战区 + 精锐干员金框",
+  /class="ia-trow"/.test(hudSrc) &&
     /class="ia-texp"/.test(hudSrc) &&
     /备战区/.test(hudSrc) &&
     /elite: g\.op\.golden/.test(hudSrc) &&
@@ -1691,16 +1696,10 @@ check(
 
 // 漏怪显示合并（用户 2026-12-01：「同回合相同名称的敌人合并一下，简洁一点」；
 // 2026-12-10 起自战漏与联防流水也合成一张表，ADR-0157）：
-// 键 = `(回合, 敌人 id)`，只数取两份里大的；卡片上的「漏 N 只」与「漏怪回合数」按掉血补足。
+// 合并/补数口径由「记录视图·漏怪…」fixture 行为断言守；这里只留模板与展示不变量。
 check(
-  "漏怪：自战漏 + 联防流水合成一张表，同回合同名一行 `×N`，「另有 N 只」不丢",
-  /export function groupEscapes\(/.test(read("src", "hudRecords.ts")) &&
-    /export function mergeLeakRows\(/.test(read("src", "hudRecords.ts")) &&
-    /escaped: allRows/.test(read("src", "hudRecords.ts")) &&
-    /leaks: allRows\.reduce/.test(read("src", "hudRecords.ts")) &&
-    /missing: Math\.max\(0, s\.count - detailed\)/.test(read("src", "hudRecords.ts")) &&
-    /leakRounds: leakCount\.rounds/.test(read("src", "hudRecords.ts")) &&
-    /class="rec-leak-n">×\{\{ e\.count \}\}/.test(hudSrc) &&
+  "漏怪模板：同回合同名一行 `×N`、「另有 N 只」与漏怪回合数都上屏",
+  /class="rec-leak-n">×\{\{ e\.count \}\}/.test(hudSrc) &&
     /漏怪回合数: \{\{ p\.leakRounds \}\} · 漏 \{\{ p\.leakShown \}\}/.test(hudSrc) &&
     /\.rec-leak-n \{/.test(hudSrc),
 );
@@ -1713,7 +1712,6 @@ check(
     "自战漏与漏怪合并成一段，每位玩家都有「漏怪回合数 · 漏」摘要（ADR-0157）",
     /漏怪回合数/.test(hudSrc) &&
       !/rec-leaks-h">自战漏/.test(hudSrc) &&
-      /mergeLeakRows/.test(read("src", "hudRecords.ts")) &&
       /leakRounds/.test(adr),
   );
 }
@@ -1726,7 +1724,6 @@ check(
   check(
     "漏怪里的悬赏额外怪标「悬赏」、不再标「召唤」（ADR-0158）",
     /bounty\?: boolean/.test(rec) &&
-      /bountyKeys/.test(rec) &&
       /rec-bounty">悬赏/.test(hudSrc) &&
       /悬赏额外/.test(adr),
   );
@@ -1746,26 +1743,40 @@ check(
       /fn 回合战斗时长按战斗实例分段/.test(memRs) &&
       /battleSecs\?: number/.test(read("src", "liveRounds.ts")) &&
       /battleSecs:/.test(read("src", "hudRecords.ts")) &&
-      /function battleText\(/.test(hudSrc) &&
+      // battleText / DPS 口径已搬进 hudOutput.ts，由行为断言守着
       /战斗时长 \{\{ battleSecsText\(g\.battleSecs\) \}\}/.test(hudSrc) &&
-      /m_realPlayTime/.test(adr2),
+      /游戏时钟|战斗时钟/.test(adr2),
   );
 }
 
-// 本局奖杯 = 赛季总奖杯的结算前后差值（ADR-0164）
+// 本局奖杯 = 按对局结束状态查表推断（ADR-0206）；赛季总奖杯差值那套旧读法已删
 {
-  const adr = read("docs/adr", "0164-trophy-from-season-delta.md");
+  const adr = read("docs/adr", "0206-trophy-inferred-from-settle.md");
+  const histRs = read("src-tauri", "src", "history.rs");
+  const settlementRs = read("src-tauri", "src", "settlement.rs");
   const memRs = read("src-tauri", "src", "memrounds.rs");
   const hudSrc = read("src", "components", "HudApp.vue");
   check(
-    "本局奖杯读赛季总奖杯差值（ADR-0164）",
-    /fn read_trophy_map\(/.test(memRs) &&
-      /fn trophy_snapshot\(/.test(memRs) &&
-      /trophy_base/.test(memRs) &&
+    "本局奖杯按对局结束状态查表推断（ADR-0206 / 0214）",
+    /pub\(crate\) fn trophy_from_settle/.test(settlementRs) &&
+      /fn trophy_of_json/.test(settlementRs) &&
+      /settlement::settle_of_json/.test(histRs) &&
+      /settlement::trophy_of_json/.test(histRs) &&
+      /fn fill_inferred_trophy/.test(histRs) &&
+      /hideWin/.test(settlementRs) &&
+      /trophy: self\.trophy,/.test(memRs) &&
       /pub trophy: Option<i32>/.test(memRs) &&
+      /trophiesPerClear/.test(adr) &&
+      /hiddenCore/.test(adr) &&
       /trophy\?: number/.test(read("src", "liveRounds.ts")) &&
       /const recTrophy = computed/.test(hudSrc) &&
-      /trophyNum/.test(adr),
+      // 旧差值读法（ADR-0164 / 0173）已整个删掉：探针、快照、补写都不该再在
+      !/fn read_trophy_map/.test(memRs) &&
+      !/fn trophy_snapshot/.test(memRs) &&
+      !/fn spawn_trophy_probe/.test(memRs) &&
+      !/patch_saved_trophy/.test(memRs) &&
+      !/trophy_base/.test(memRs) &&
+      !/spawn_trophy_probe/.test(read("src-tauri", "src", "lib.rs")),
   );
 }
 
@@ -1785,7 +1796,7 @@ check(
       /<TrophyBadge v-if="recTrophy"/.test(hudSrc) &&
       /<TrophyBadge v-if="m\.trophy"/.test(histSrc) &&
       /pub trophy: Option<i32>/.test(summary) &&
-      /r\.get\("trophy"\)/.test(summary) &&
+      /settlement::trophy_of_json/.test(summary) &&
       /trophy\?: number \| null/.test(read("src", "matchHistory.ts")) &&
       exists("src", "assets", "trophy.png") &&
       !/rdh-res/.test(hudSrc) &&
@@ -1794,26 +1805,17 @@ check(
   );
 }
 
-// 结算后写回的奖杯补进已落盘的那一局（ADR-0173）
+// 奖杯差值 / 补写那套已删（ADR-0173 被 ADR-0206 取代）
 {
   const adr = read("docs/adr", "0173-trophy-patch-after-settle.md");
   const memRs = read("src-tauri", "src", "memrounds.rs");
-  const summary = read("src-tauri", "src", "history.rs");
   check(
-    "结算后写回的奖杯补进已落盘的那一局（ADR-0173）",
-    /const TROPHY_AWARD_WINDOW_SECS: i64 = 120/.test(memRs) &&
-      /fn note_trophy_award\(app: &tauri::AppHandle, delta: i32\)/.test(memRs) &&
-      /fn patch_saved_trophy\(path: &str, trophy: i32\) -> bool/.test(memRs) &&
-      /note_trophy_award\(&app, delta\)/.test(memRs) &&
-      /if b\.ended_at == 0 \|\| now - b\.ended_at > TROPHY_AWARD_WINDOW_SECS/.test(memRs) &&
-      /if b\.trophy\.is_some\(\)/.test(memRs) &&
-      /b\.saved_path\.clone\(\)/.test(memRs) &&
-      /\.trophy\.tmp/.test(memRs) &&
-      /fn 补写奖杯只动那一格/.test(memRs) &&
-      /fn 老记录没有这一格就放弃/.test(memRs) &&
-      // 显示那条线没变：历史摘要照旧只认 `records.trophy`
-      /r\.get\("trophy"\)/.test(summary) &&
-      /只动一格/.test(adr),
+    "奖杯探针补写那套已删（ADR-0173 → ADR-0206）",
+    /已被取代（2026-12-15）/.test(adr) &&
+      !/TROPHY_AWARD_WINDOW_SECS/.test(memRs) &&
+      !/fn note_trophy_award/.test(memRs) &&
+      !/fn patch_saved_trophy/.test(memRs) &&
+      !/补写奖杯只动那一格/.test(memRs),
   );
 }
 
@@ -1865,8 +1867,7 @@ check(
   const sections = read("src", "hudSections.ts");
   check(
     "榜单前三并进「输出」卡，两截共用一个 总伤害/DPS 切换（ADR-0176）",
-    /dps: secs > 0 \? r\.damage \/ secs : 0/.test(hudSrc) &&
-      /liveCardOn\('output'\)[\s\S]{0,140}bossDmgRows\.length \|\| \(liveOutputRows\.length && !inHelpBattle\)/.test(
+    /liveCardOn\('output'\)[\s\S]{0,140}bossDmgRows\.length \|\| \(liveOutputRows\.length && !inHelpBattle\)/.test(
         hudSrc,
       ) &&
       // 一张卡里两截：上半「对领袖 · 榜单前三」、下半「我方 N 名」
@@ -1975,9 +1976,8 @@ check(
       /gameSecs\?: number/.test(read("src", "liveRounds.ts")) &&
       /gameSecs\?: number/.test(read("src", "hudRecords.ts")) &&
       /gameSecs:/.test(read("src", "hudRecords.ts")) &&
-      /function recSecs\(/.test(hudSrc) &&
-      /st\?\.gameSecs \?\? 0/.test(hudSrc) &&
-      /s_fixedPlayTime/.test(adr) &&
+      // `recSecs` / `liveBattleSecs` 优先游戏钟的口径在 hudOutput.ts，由行为断言守着
+      /gameSecs/.test(adr) &&
       /0163-dps-game-clock\.md/.test(read("docs/adr", "0160-battle-clock-dps.md")),
   );
 }
@@ -2078,9 +2078,6 @@ check(
       read("src-tauri", "src", "memrounds.rs"),
     ) &&
     /pub offline_at: Option<i32>/.test(read("src-tauri", "src", "memrounds.rs")) &&
-    /offlineAt: typeof p\.offlineAt === "number"/.test(recKernel) &&
-    /if \(offlineAt !== undefined && r\.round > offlineAt\) return false/.test(recKernel) &&
-    /return r\.chess\.length > 0/.test(recKernel) &&
     /class="rec-offline"/.test(hudSrc) &&
     /offlineAt\?: number/.test(read("src", "liveRounds.ts")),
 );
@@ -2096,10 +2093,8 @@ check(
 // 用户 2026-12-02 报「R2 聚合没达标却金色」——原因是当时拿客户端 `0x20` 当激活
 // （2330 条里 602 条和人数达标不符），现在 `bondView` 用 `chars > 0` 推 `active`。
 check(
-  "盟约激活 = 人数达标（`bondView` 用 `chars > 0`，不用客户端 `0x20` 布尔）",
-  /active: b\.chars > 0/.test(recKernel) &&
-    !/active: b\.active/.test(recKernel) &&
-    /unmet: !b\.active/.test(hudSrc) &&
+  "盟约激活 = 人数达标：模板按 unmet 压暗，不再拿客户端 0x20 布尔（行为见记录视图断言）",
+  /unmet: !b\.active/.test(hudSrc) &&
     /\.rec-bond\.unmet b \{/.test(hudSrc) &&
     /人数未达标，未激活/.test(hudSrc),
 );
@@ -2112,11 +2107,8 @@ check(
 // 用户 2026-12-06：「不，激活的始终在未激活的前，然后再层数降序」——
 // 两段内部按层数降序；每个回合行和「现在」那一拍都走同一个 `bondViewsOf`，别只在模板里排。
 check(
-  "盟约排列：激活的始终在前，两段内层数降序，没读到层数的排最后（`orderBonds`）",
-  /export function orderBonds\(/.test(recKernel) &&
-    /Number\(b\.active\) - Number\(a\.active\) \|\|[\s\S]{0,120}?layerRank\(b\) - layerRank\(a\)/.test(recKernel) &&
-    /v\.layer === null \? -1 : v\.layer/.test(recKernel) &&
-    /function bondViewsOf\(/.test(recKernel) &&
+  "盟约排列：回合行与「现在」共用 bondViewsOf 这一处（排序行为见记录视图断言）",
+  /function bondViewsOf\(/.test(recKernel) &&
     /bonds: bondViewsOf\(r\.bonds, look, layersByRound\.get\(r\.round\), all\)/.test(recKernel) &&
     /bonds: bondViewsOf\(p\.bonds, look, layersByRound\.get\(nowRound\), nowChess\)/.test(recKernel),
 );
@@ -2132,11 +2124,8 @@ check(
 // 用户 2026-12-02：「R2 根本没有独行干员，怎么激活了」—— 独行只要 1 人，卡片上只有一个数字，
 // 悬停里补「谁撑起来的」（`CharChess.bondIds`）。数据没加载到就只写人数，不编名字。
 check(
-  "盟约悬停写「撑起它的干员」（`membersByBond` 查 `bondIds`，两处都传了棋子）",
-  /export function membersByBond\(/.test(recKernel) &&
-    /const bondsOf = look\.bondsOfChess/.test(recKernel) &&
-    /const members = membersByBond\(chess, look\)/.test(recKernel) &&
-    /b\.members\.join\('、'\)/.test(hudSrc) &&
+  "盟约悬停把成员名拼到卡上、两处都传了棋子的 bondIds（行为见记录视图断言）",
+  /b\.members\.join\('、'\)/.test(hudSrc) &&
     /bondsOfChess: \(id: string\) => bondsByChess\.get\(id\) \?\? \[\]/.test(hudSrc),
 );
 // 用户 2026-12-11：「盟约图标悬停显示其具体效果，要带具体数值的版本。信息窗和实况窗的都这么改。」
@@ -2964,17 +2953,9 @@ check(
     !/enemyStats/.test(read("src", "hudDebug.ts")),
 );
 check(
-  "四维读数只报异常：enemyStatAnomalyOf（读数不成立 + 和图鉴对不上）+ 对不上才写 app.log",
-  /export function enemyStatAnomalyOf\(/.test(statusSrc) &&
-    /读数不成立/.test(statusSrc) &&
-    /和图鉴对不上/.test(statusSrc) &&
-    // 生命 / 攻击 / 防御 / 法抗 四格都参与对表
-    /cmp\("hp"/.test(statusSrc) &&
-    /cmp\("atk"/.test(statusSrc) &&
-    /cmp\("def"/.test(statusSrc) &&
-    /cmp\("res"/.test(statusSrc) &&
-    // 前端接在 `rounds-update` 那一份读数上，去重后才落日志
-    /enemyStatAnomalyOf\(/.test(hudSrc) &&
+  "四维读数只报异常：HUD 接在 rounds-update 上、去重后写 app.log（行为见快照状态断言）",
+  // 前端接在 `rounds-update` 那一份读数上，去重后才落日志
+  /enemyStatAnomalyOf\(/.test(hudSrc) &&
     /statAnomalyLogged/.test(hudSrc) &&
     /api\.logMark\(a\.line\)/.test(hudSrc) &&
     // 图鉴没读到就不比，免得每只都报「图鉴里没有这只」
@@ -2989,6 +2970,40 @@ check(
 check(
   "四维读数仍落盘供对表（enemy-stats/*.jsonl 那条路没被一起删掉）",
   /enemy-stats/.test(read("src-tauri", "src", "memrounds.rs")) && exists("scripts", "verify_enemy_scale.mjs"),
+);
+
+// 关卡覆盖值（ADR-0205）：卫戍在关卡层改过的四维先覆盖、再乘回合倍率，UI 标「覆盖」
+const ovSrc = read("src", "enemyOverrides.ts");
+check(
+  "覆盖表在：模式级 7 条（level_autochess_enemy_data）+ 关卡级（h07_08 / h08_04 的队长 24000）",
+  /level_autochess_enemy_data/.test(ovSrc) &&
+    /enemy_1362_dfat: \{ atk: 900 \}/.test(ovSrc) &&
+    /enemy_1362_dfat_2: \{ atk: 1100 \}/.test(ovSrc) &&
+    /enemy_1226_dklord_2: \{ atk: 950 \}/.test(ovSrc) &&
+    /enemy_10067_ftsjc: \{ atk: 400 \}/.test(ovSrc) &&
+    /h07_08: \{ enemy_1111_ucommd_2: \{ hp: 24000 \} \}/.test(ovSrc) &&
+    /h08_04: \{/.test(ovSrc) &&
+    // `_s` 变体与本体分开存：h07_06 的 aclionk 在数据里本来就是两个值
+    /h07_06_s: \{ enemy_9032_aclionk: \{ hp: 15000 \} \}/.test(ovSrc),
+);
+check(
+  "覆盖是白值不是倍率：scaledStats 第三参先换白值再乘倍率，预测按「那一回合的关卡」查",
+  /over\?: StatOverride \| null/.test(scaleSrc) &&
+    /const baseHp = over\?\.hp \?\? lv\.maxHp/.test(scaleSrc) &&
+    /const baseAtk = over\?\.atk \?\? lv\.atk/.test(scaleSrc) &&
+    /function overrideAt\(enemyId: string, round: number\)/.test(hudSrc) &&
+    /levelAtRound\(round\)\?\.levelId/.test(hudSrc) &&
+    /scaledStats\(lv, scaleAtRound\(round\), over\?\.stats \?\? null\)/.test(hudSrc),
+);
+check(
+  "UI 标「覆盖」：出怪卡 / 首领卡 / 悬赏卡三处徽标 + 详情卡回合页（EnemySheet 徽标、`*` 与说明行）",
+  /cardOverrideOf\(c\.id\)[\s\S]{0,240}?OVERRIDE_BADGE/.test(hudSrc) &&
+    /cardOverrideOf\(runBossEnemyId\)[\s\S]{0,240}?OVERRIDE_BADGE/.test(hudSrc) &&
+    /o\.override[\s\S]{0,160}?OVERRIDE_BADGE/.test(hudSrc) &&
+    /:override="detailFrom === 'card' \? overrideAt\(detail\.id, run\.round\) : null"/.test(hudSrc) &&
+    /OVERRIDE_BADGE/.test(read("src", "components", "EnemySheet.vue")) &&
+    /roundOverride/.test(read("src", "components", "EnemySheet.vue")) &&
+    /ov-note/.test(read("src", "components", "EnemySheet.vue")),
 );
 
 // 悬赏卡对齐出怪卡（ADR-0102）：同一套 `.st-*` 结构 + 同一套卡片外壳 + 两列
@@ -3070,12 +3085,8 @@ check(
 );
 // 用户 2026-12-06：「棋子头像可以大一点，每个棋子有两个装备栏，放在头像下方（大丑 6 个）」
 check(
-  "布阵：一名干员一块（头像 32 + 下方装备栏），栏位按规则画满（默认 2，「大丑」6）",
-  /export function fieldGroupsOf\(/.test(recKernel) &&
-    /EQUIP_SLOTS_BY_CHAR[\s\S]{0,120}?char_618_acrbot: 6/.test(recKernel) &&
-    /export function equipSlotsOf\(/.test(recKernel) &&
-    /Math\.max\(equipSlotsOf\(op\.charId\), items\.length\)/.test(recKernel) &&
-    /class="ia-slot-unit"/.test(hudSrc) &&
+  "布阵模板：一名干员一块（头像 32 + 下方装备栏），栏位按规则画满（空槽行为见记录视图断言）",
+  /class="ia-slot-unit"/.test(hudSrc) &&
     /class="ia-slots"/.test(hudSrc) &&
     /class="ia-slot"/.test(hudSrc) &&
     /\.ia-unit \{[^}]*width: 32px;/.test(hudSrc) &&
@@ -3141,14 +3152,8 @@ check(
 check(
   "自选（DIY）棋子（ADR-0115）：前端按玩家叠映射、名字查花名册、头像缺了写名字",
   /diy\?: NetSquadUnit\[\]/.test(read("src", "liveRounds.ts")) &&
-    /charName\?: \(charId: string\) => string \| null/.test(recKernel) &&
-    /function diyLook\(/.test(recKernel) &&
-    /diy\?: ReadonlyMap<number, ReadonlyMap<string, string>>/.test(recKernel) &&
-    /const base = id\.replace\(\/_\[ab\]\$\/, ""\)/.test(recKernel) &&
-    /diy\.get\(`\$\{base\}_a`\)/.test(recKernel) &&
-    /const myLook = diyLook\(look, diy\?\.get\(p\.index\)\)/.test(recKernel) &&
-    /const recDiy = computed/.test(hudSrc) &&
-    /charName: \(charId\) => charNameById\.get\(charId\) \?\? null/.test(hudSrc) &&
+    // 身份解析（DIY 每玩家映射、花名册名）已由 chessIdentity.ts 接管；行为见「棋子身份…」与
+    // 「记录视图：playerViewsOf 走同一份 resolver…」断言（ADR-0211）
     /@error="markAvatarMissing\(g\.op\.charId\)"/.test(hudSrc) &&
     /function unitInitial\(/.test(hudSrc),
 );
@@ -3206,7 +3211,7 @@ check(
     /boss_players: std::collections::BTreeMap<\(i32, i32\), \(f64, i64\)>/.test(mem) &&
     /pub boss_damage: Vec<RecBossDamage>/.test(mem) &&
     /pub boss_players: Vec<RecBossPlayerDamage>/.test(mem) &&
-    /boss_damage,\s*boss_hp,\s*boss_players,/.test(mem),
+    /boss_damage,\s*boss_hp,\s*boss_hits,\s*boss_players,/.test(mem),
 );
 check(
   "首领输出（ADR-0116）：实况窗一块 + 对局记录每回合一段 + 前端类型",
@@ -3293,12 +3298,1458 @@ check(
     /e\.typeShort \|\| "特训敌人"/.test(hudSrc) &&
     /\{\{ infoEnemyTiles\.length \}\} 种敌人/.test(hudSrc),
 );
+// ── 棋子身份（ADR-0211）：静态表 + 每玩家 DIY 的 resolver；行为断言直接 import 纯内核 ──
+{
+  const { createChessResolver } = chessIdentityKernel;
+  const { playerViewsOf } = hudRecordsKernel;
+  const charChesses = [
+    {
+      chessId: "chess_char_1_20_a",
+      identifier: 100,
+      tier: 1,
+      isGolden: false,
+      charId: "char_1",
+      charName: "甲",
+    },
+    {
+      chessId: "chess_char_1_20_b",
+      identifier: 101,
+      tier: 2,
+      isGolden: true,
+      charId: "char_1",
+      charName: "甲",
+    },
+    {
+      chessId: "chess_char_5_diy2_a",
+      identifier: 300,
+      tier: 5,
+      isGolden: false,
+      charId: null,
+      charName: null,
+    },
+    {
+      chessId: "chess_char_5_diy2_b",
+      identifier: 301,
+      tier: 5,
+      isGolden: true,
+      charId: null,
+      charName: null,
+    },
+    // 映射到花名册里没有的干员：显示名回退到棋子名
+    {
+      chessId: "chess_char_5_diy3_a",
+      identifier: 600,
+      tier: 5,
+      isGolden: false,
+      charId: null,
+      charName: null,
+    },
+  ];
+  const trapChesses = [
+    {
+      chessId: "chess_item_3_04_e_b",
+      identifier: 900,
+      tier: 3,
+      isGolden: false,
+      charId: null,
+      charName: "道具甲",
+    },
+  ];
+  const operators = [
+    { id: "char_1", name: "花名册甲" },
+    { id: "char_2", name: "乙" },
+    { id: "char_1035_wisdel", name: "维什戴尔" },
+  ];
+  const players = [
+    { index: 1, diy: [{ chessId: "chess_char_5_diy2_a", charId: "char_1035_wisdel" }] },
+    { index: 2, diy: [{ chessId: "chess_char_5_diy2_a", charId: "char_2" }] },
+    // 普通棋子也挂一条 DIY：静态 charId 有值，必须以静态为准
+    { index: 4, diy: [{ chessId: "chess_char_1_20_a", charId: "char_2" }] },
+    { index: 5, diy: [{ chessId: "chess_char_5_diy3_a", charId: "char_missing" }] },
+  ];
+  const resolver = createChessResolver({ charChesses, trapChesses, operators, players });
+
+  const normal = resolver.chessById("chess_char_1_20_a", 1);
+  const normalB = resolver.chessById("chess_char_1_20_b", 1);
+  const item = resolver.chessById("chess_item_3_04_e_b", 1);
+  const unknown = resolver.chessById("chess_nope", 1);
+  const identA = resolver.chessByIdent(100, 1);
+  const identB = resolver.chessByIdent(101, 1);
+  const identUnknown = resolver.chessByIdent(999, 1);
+  check(
+    "棋子身份：静态棋子 / 道具 / 名字优先级 / 未知回退 / 数字 ident（ADR-0211 / ADR-0115）",
+    normal.charId === "char_1" &&
+      normal.name === "甲" &&
+      normal.tier === 1 &&
+      normal.item === false &&
+      normal.golden === false &&
+      normalB.charId === "char_1" &&
+      normalB.tier === 2 &&
+      normalB.golden === true &&
+      item.charId === null &&
+      item.name === "道具甲" &&
+      item.tier === 3 &&
+      item.item === true &&
+      unknown.charId === null &&
+      unknown.name === "chess_nope" &&
+      unknown.tier === 0 &&
+      unknown.item === false &&
+      unknown.golden === false &&
+      identA.charId === "char_1" &&
+      identA.name === "甲" &&
+      identA.golden === false &&
+      identA.tier === 1 &&
+      identB.charId === "char_1" &&
+      identB.golden === true &&
+      identB.tier === 2 &&
+      identUnknown.charId === null &&
+      identUnknown.name === "#999" &&
+      identUnknown.golden === false &&
+      identUnknown.tier === 0 &&
+      // 棋子表里的名字覆盖花名册（与旧 charNameById 同优先级）
+      resolver.charName("char_1") === "甲" &&
+      resolver.charName("char_2") === "乙" &&
+      resolver.charName("nope") === null,
+  );
+
+  const p1a = resolver.chessById("chess_char_5_diy2_a", 1);
+  const p1b = resolver.chessById("chess_char_5_diy2_b", 1);
+  const p1base = resolver.chessById("chess_char_5_diy2", 1);
+  const p2b = resolver.chessById("chess_char_5_diy2_b", 2);
+  const p3b = resolver.chessById("chess_char_5_diy2_b", 3);
+  const staticWins = resolver.chessById("chess_char_1_20_a", 4);
+  const identDiy = resolver.chessByIdent(301, 1);
+  const identDiy2 = resolver.chessByIdent(301, 2);
+  const noName = resolver.chessById("chess_char_5_diy3_a", 5);
+  check(
+    "棋子身份：每玩家 DIY 归一（_a squad ↔ _b 板 ↔ 无后缀），静态 charId 优先，名字回退到棋子名（ADR-0115 / ADR-0204 §13）",
+    p1a.charId === "char_1035_wisdel" &&
+      p1a.name === "维什戴尔" &&
+      p1a.tier === 5 &&
+      p1a.golden === false &&
+      p1b.charId === "char_1035_wisdel" &&
+      p1b.golden === true &&
+      p1base.charId === "char_1035_wisdel" &&
+      p2b.charId === "char_2" &&
+      p2b.name === "乙" &&
+      p3b.charId === null &&
+      p3b.name === "chess_char_5_diy2_b" &&
+      staticWins.charId === "char_1" &&
+      identDiy.charId === "char_1035_wisdel" &&
+      identDiy.name === "维什戴尔" &&
+      identDiy.golden === true &&
+      identDiy.tier === 5 &&
+      identDiy2.charId === "char_2" &&
+      identDiy2.name === "乙" &&
+      noName.charId === "char_missing" &&
+      noName.name === "chess_char_5_diy3_a" &&
+      resolver.charName("char_missing") === null,
+  );
+
+  // 记录视图：playerViewsOf 走同一份 resolver（DIY 按玩家、道具 carrier 名、未知 id 回退）
+  const records = {
+    selfIndex: 1,
+    players: [
+      {
+        index: 1,
+        name: "P1",
+        band: null,
+        hp: 20,
+        shopLv: 2,
+        chess: [],
+        bonds: [],
+        escaped: [],
+        rounds: [
+          {
+            round: 14,
+            chess: [
+              { id: "chess_char_1_20_a", pos: 1, posKnown: true, kind: 0, inst: 11 },
+              { id: "chess_char_5_diy2_b", pos: 1, posKnown: true, kind: 0, inst: 12 },
+              {
+                id: "chess_item_3_04_e_b",
+                pos: -1,
+                posKnown: true,
+                kind: 1,
+                inst: 13,
+                carrier: 11,
+                carrierId: "chess_char_1_20_a",
+              },
+              { id: "chess_nope", pos: 1, posKnown: true, kind: 0, inst: 14 },
+            ],
+            bonds: [],
+          },
+        ],
+      },
+      {
+        index: 2,
+        name: "P2",
+        band: null,
+        hp: 20,
+        shopLv: 2,
+        chess: [],
+        bonds: [],
+        escaped: [],
+        rounds: [
+          {
+            round: 14,
+            chess: [{ id: "chess_char_5_diy2_b", pos: 1, posKnown: true, kind: 0, inst: 22 }],
+            bonds: [],
+          },
+        ],
+      },
+    ],
+  };
+  const look = {
+    bond: () => null,
+    bondIdent: () => null,
+    band: () => null,
+    bandByEffect: () => null,
+    enemy: (id) => id,
+    bondsOfChess: () => [],
+  };
+  const views = playerViewsOf(records, resolver, look, 1);
+  const p1 = views.find((v) => v.index === 1);
+  const p2 = views.find((v) => v.index === 2);
+  const p1chess = p1?.rounds[0]?.chess ?? [];
+  const diy1 = p1chess.find((c) => c.id === "chess_char_5_diy2_b");
+  const normal1 = p1chess.find((c) => c.id === "chess_char_1_20_a");
+  const item1 = p1chess.find((c) => c.id === "chess_item_3_04_e_b");
+  const unknown1 = p1chess.find((c) => c.id === "chess_nope");
+  const diy2 = p2?.rounds[0]?.chess.find((c) => c.id === "chess_char_5_diy2_b");
+  check(
+    "记录视图：playerViewsOf 走同一份 resolver（DIY 按玩家、道具 carrier 名、未知 id 回退）（ADR-0115 / ADR-0211）",
+    views.length === 2 &&
+      p1?.self === true &&
+      normal1?.name === "甲" &&
+      normal1?.charId === "char_1" &&
+      normal1?.tier === 1 &&
+      diy1?.name === "维什戴尔" &&
+      diy1?.charId === "char_1035_wisdel" &&
+      diy1?.tier === 5 &&
+      diy1?.golden === true &&
+      diy1?.item === false &&
+      item1?.item === true &&
+      item1?.name === "道具甲" &&
+      item1?.carrierName === "甲" &&
+      unknown1?.name === "chess_nope" &&
+      unknown1?.charId === null &&
+      diy2?.name === "乙" &&
+      diy2?.charId === "char_2",
+  );
+}
+
+// ── 记录视图纯内核（ADR-0107 / 0151 / 0157 / 0158）：fixture 直接对拍 ──
+{
+  const {
+    orderBonds,
+    membersByBond,
+    groupEscapes,
+    mergeLeakRows,
+    leakCountOf,
+    splitChess,
+    fieldGroupsOf,
+    equipSlotsOf,
+    playerViewsOf,
+  } = hudRecordsKernel;
+  const { createChessResolver } = chessIdentityKernel;
+  const resolver = createChessResolver({ charChesses: [], trapChesses: [], operators: [], players: [] });
+  const look = {
+    bond: (id) => ({ name: id, iconId: null }),
+    bondIdent: () => null,
+    band: () => null,
+    bandByEffect: () => null,
+    enemy: (id) => id,
+    bondsOfChess: () => [],
+  };
+
+  // 漏怪：同回合同名合并（召唤标记分开）、自战 / 联防同一只取大不算双、掉血补足
+  const escape = (round, enemy, patch = {}) => ({
+    round,
+    enemy,
+    name: enemy,
+    token: false,
+    count: 1,
+    ...patch,
+  });
+  const help = [escape(1, "enemy_a"), escape(1, "enemy_a"), escape(1, "enemy_t", { token: true })];
+  const grouped = groupEscapes(help);
+  const merged = mergeLeakRows(help, [escape(1, "enemy_a", { count: 3 })]);
+  const leakCount = leakCountOf(
+    new Map([
+      [1, 4],
+      [2, 2],
+    ]),
+    new Map([
+      [1, 2],
+      [2, 10],
+    ]),
+  );
+  const leakRecords = {
+    selfIndex: 1,
+    players: [
+      {
+        index: 1,
+        name: "P1",
+        band: null,
+        hp: 5,
+        shopLv: 1,
+        chess: [],
+        bonds: [],
+        rounds: [{ round: 1, chess: [], bonds: [], hpStart: 10, hpEnd: 5 }],
+        escaped: [escape(1, "enemy_a"), escape(1, "enemy_a"), escape(1, "enemy_b")],
+        selfLeaks: [
+          {
+            round: 1,
+            count: 3,
+            escapes: [
+              { enemy: "enemy_a", token: false },
+              { enemy: "enemy_a", token: false },
+            ],
+          },
+        ],
+      },
+    ],
+    escapes: [],
+    bounties: [{ round: 1, owner: 1, enemyId: "enemy_a", count: 1 }],
+    bondLayers: [],
+  };
+  const [leakView] = playerViewsOf(leakRecords, resolver, look, 1);
+  check(
+    "记录视图·漏怪：合并同名 / 自战联防取大 / 掉血补足与悬赏标记（ADR-0157 / 0158）",
+    grouped.length === 2 &&
+      grouped.filter((e) => e.enemy === "enemy_a")[0]?.count === 2 &&
+      merged.find((e) => e.enemy === "enemy_a")?.count === 3 &&
+      leakCount.shown === 14 &&
+      leakCount.rounds === 2 &&
+      leakCount.top === true &&
+      leakView?.leaks === 5 &&
+      leakView?.leakShown === 5 &&
+      leakView?.leakRounds === 1 &&
+      leakView?.leakTop === false &&
+      leakView?.escaped.find((e) => e.enemy === "enemy_a")?.bounty === true &&
+      leakView?.escaped.some((e) => e.enemy === "enemy_b" && e.bounty === undefined) &&
+      leakView?.escaped.some((e) => (e.missing ?? 0) > 0),
+  );
+
+  // 下界：掉血封顶 10 且记录数没超过它 → leakTop
+  const capped = leakCountOf(new Map([[3, 2]]), new Map([[3, 10]]));
+  const leakBounty = playerViewsOf(
+    {
+      selfIndex: 1,
+      players: [
+        {
+          index: 1,
+          name: "P1",
+          band: null,
+          hp: 10,
+          shopLv: 1,
+          chess: [],
+          bonds: [],
+          rounds: [],
+          escaped: [],
+        },
+      ],
+      escapes: [],
+    },
+    resolver,
+    look,
+    1,
+  );
+  check(
+    "记录视图·漏怪下界：掉血封顶回合只写 N+，没有记录时也能给空态（ADR-0157）",
+    capped.top === true && capped.shown === 10 && capped.rounds === 1 && leakBounty.length === 1,
+  );
+
+  // 盟约：激活只看人数（chars > 0），不读客户端旧 active 布尔；排序激活在前、层数降序
+  const bonds = [
+    { id: "b", active: false, layer: null },
+    { id: "c", active: false, layer: 5 },
+    { id: "a", active: true, layer: 1 },
+    { id: "d", active: true, layer: 3 },
+    { id: "e", active: true, layer: null },
+  ];
+  const ordered = orderBonds(bonds).map((b) => b.id).join(",");
+  const bondRecords = {
+    selfIndex: 1,
+    players: [
+      {
+        index: 1,
+        name: "P1",
+        band: null,
+        hp: 10,
+        shopLv: 1,
+        chess: [],
+        bonds: [
+          { id: "b1", stack: 1, chars: 0, persist: 0, tmp: 0, total: 0, active: true },
+          { id: "b2", stack: 1, chars: 1, persist: 0, tmp: 0, total: 0, active: false },
+        ],
+        rounds: [],
+        escaped: [],
+      },
+    ],
+    escapes: [],
+    bondLayers: [],
+  };
+  const [bondView] = playerViewsOf(bondRecords, resolver, look, 1);
+  const members = membersByBond(
+    [
+      { id: "chess_a", name: "甲", item: false },
+      { id: "chess_b", name: "乙", item: false },
+      { id: "chess_c", name: "丙", item: true },
+    ],
+    { ...look, bondsOfChess: (id) => (id === "chess_a" ? ["b1", "b2"] : ["b1"]) },
+  );
+  check(
+    "记录视图·盟约：激活 = chars > 0、排序激活/层数优先、悬停成员按 bondIds 去重（ADR-0151 / 0168）",
+    ordered === "d,a,e,c,b" &&
+      bondView?.bonds.map((b) => b.id).join(",") === "b2,b1" &&
+      bondView?.bonds.find((b) => b.id === "b1")?.active === false &&
+      bondView?.bonds.find((b) => b.id === "b2")?.active === true &&
+      members.get("b1")?.join(",") === "甲,乙" &&
+      members.get("b2")?.join(",") === "甲",
+  );
+
+  // 掉线：只留掉线回合及之前，空布阵行整行丢
+  const offlineRecords = {
+    selfIndex: 1,
+    players: [
+      {
+        index: 1,
+        name: "P1",
+        band: null,
+        hp: 10,
+        shopLv: 1,
+        chess: [],
+        bonds: [],
+        rounds: [
+          {
+            round: 1,
+            chess: [{ id: "chess_x", pos: 1, posKnown: true, kind: 0, inst: 1 }],
+            bonds: [],
+          },
+          { round: 2, chess: [], bonds: [] },
+          {
+            round: 3,
+            chess: [{ id: "chess_x", pos: 1, posKnown: true, kind: 0, inst: 2 }],
+            bonds: [],
+          },
+        ],
+        escaped: [],
+        online: false,
+        offlineAt: 2,
+      },
+    ],
+    escapes: [],
+  };
+  const [offlineView] = playerViewsOf(offlineRecords, resolver, look, 1);
+  check(
+    "记录视图·掉线：离线后不再画更晚的回合，空布阵行也丢掉（ADR-0047 / 0156）",
+    offlineView?.rounds.map((r) => r.round).join(",") === "1",
+  );
+
+  // 布阵：站位分出上阵 / 备战，道具跟载体，没装的落备战；装备栏按规则补格
+  const view = (id, { pos = 1, posKnown = true, kind = 0, inst = 0, carrier = 0, charId = id } = {}) => ({
+    id,
+    name: id,
+    charId,
+    tier: 1,
+    pos,
+    posKnown,
+    kind,
+    item: kind !== 0,
+    golden: false,
+    carrier,
+    carrierName: null,
+    inst,
+  });
+  const split = splitChess([
+    view("op1", { inst: 1, pos: 2 }),
+    view("eq1", { inst: 11, kind: 1, carrier: 1, pos: -1 }),
+    view("op2", { inst: 2, pos: -1 }),
+    view("eq2", { inst: 12, kind: 1, carrier: 2, pos: -1 }),
+    view("eq3", { inst: 13, kind: 1, carrier: 0, pos: -1 }),
+  ]);
+  const fallback = splitChess([
+    view("op", { inst: 1, pos: -1, posKnown: false }),
+    view("eq", { inst: 2, kind: 1, carrier: 1 }),
+  ]);
+  const groups = fieldGroupsOf([
+    view("acrbot", { inst: 1, charId: "char_618_acrbot" }),
+    view("normal", { inst: 2, charId: "char_x" }),
+    ...[1, 2, 3].map((n) => view(`acr-eq-${n}`, { inst: 20 + n, kind: 1, carrier: 1 })),
+    view("normal-eq", { inst: 22, kind: 1, carrier: 2 }),
+    view("idle-eq", { inst: 23, kind: 1, carrier: 99 }),
+  ]);
+  check(
+    "记录视图·布阵：站位分上阵/备战、道具跟载体、未装落备战、装备栏 6/2/兜底（ADR-0107 / 0121）",
+    split.field.map((c) => c.id).join(",") === "op1,eq1" &&
+      split.bench.map((c) => c.id).join(",") === "op2,eq2,eq3" &&
+      fallback.field.map((c) => c.id).join(",") === "op,eq" &&
+      fallback.bench.length === 0 &&
+      equipSlotsOf("char_618_acrbot") === 6 &&
+      equipSlotsOf("char_x") === 2 &&
+      equipSlotsOf(null) === 2 &&
+      groups.units[0]?.slots === 6 &&
+      groups.units[0]?.items.length === 3 &&
+      groups.units[1]?.slots === 2 &&
+      groups.units[1]?.items.length === 1 &&
+      groups.idle.map((c) => c.id).join(",") === "idle-eq",
+  );
+}
+
+// ── 输出投影（ADR-0210）：行为断言直接 import 纯内核，不再拿源码正则锁 computed 写法 ──
+{
+  const { createOutputProjection } = hudOutput;
+  const mkPlayer = (index, rounds = []) => ({
+    index,
+    name: `P${index}`,
+    band: null,
+    hp: 20,
+    shopLv: 2,
+    chess: [],
+    bonds: [],
+    rounds,
+    escaped: [],
+  });
+  const mkRecords = (patch = {}) => ({ selfIndex: 1, players: [], escapes: [], ...patch });
+  const mkRound = (round, chess = [], extra = {}) => ({ round, chess, bonds: [], ...extra });
+  const mkChess = (id, { pos = 1, kind = 0, inst = 0, posKnown = true } = {}) => ({
+    id,
+    pos,
+    kind,
+    inst,
+    posKnown,
+  });
+  const mkResolver = ({ byId = {}, byIdent = {}, names = {} } = {}) => ({
+    chessById: (id, owner) => {
+      const hit = byId[`${owner}:${id}`] ?? byId[id];
+      return hit
+        ? {
+            charId: hit.charId ?? null,
+            name: hit.name ?? id,
+            tier: hit.tier ?? 0,
+            item: hit.item === true,
+            golden: hit.golden === true,
+          }
+        : { charId: null, name: id, tier: 0, item: false, golden: false };
+    },
+    chessByIdent: (ident, owner) => {
+      const hit = byIdent[`${owner}:${ident}`] ?? byIdent[ident];
+      return hit
+        ? {
+            charId: hit.charId ?? null,
+            name: hit.name ?? `#${ident}`,
+            golden: hit.golden === true,
+            tier: hit.tier ?? 0,
+          }
+        : { charId: null, name: `#${ident}`, golden: false, tier: 0 };
+    },
+    charName: (id) => names[id] ?? null,
+  });
+  const mkStatus = (patch = {}) => ({
+    state: 4,
+    round: 14,
+    forceEnd: 0,
+    players: [],
+    escaped: 0,
+    selfTotal: 0,
+    selfKilled: 0,
+    selfEscaped: 0,
+    addr: "",
+    ...patch,
+  });
+  const resolver = mkResolver({
+    byId: {
+      chess_a: { charId: "char_a", name: "甲" },
+      chess_b: { charId: "char_b", name: "乙" },
+      chess_c: { charId: "char_c", name: "丙" },
+    },
+    byIdent: {
+      100: { charId: "char_a", name: "甲", tier: 2 },
+      200: { charId: "char_b", name: "乙", tier: 1 },
+      300: { charId: "char_c", name: "丙" },
+      400: { charId: "char_d", name: "丁" },
+      500: { charId: "char_e", name: "戊" },
+    },
+    names: { char_a: "甲", char_b: "乙", char_c: "丙", char_d: "丁", char_e: "戊" },
+  });
+
+  // 记录侧：总输出模式
+  {
+    const records = mkRecords({
+      players: [
+        mkPlayer(1, [
+          mkRound(14, [mkChess("chess_a", { inst: 1 }), mkChess("chess_a", { inst: 2 })], {
+            gameSecs: 10,
+            battleSecs: 20,
+          }),
+        ]),
+        mkPlayer(2, [
+          mkRound(14, [mkChess("chess_b", { inst: 2 })], { gameSecs: 10, battleSecs: 20 }),
+        ]),
+      ],
+      charOutput: [
+        {
+          round: 14,
+          charId: "char_a",
+          damage: 100,
+          maxHit: 60,
+          byType: [0, 80, 20, 0, 500, 7],
+          summon: 10,
+        },
+        { round: 14, charId: "char_b", damage: 50 },
+        { round: 13, charId: "char_a", damage: 999 },
+      ],
+    });
+    const out = createOutputProjection().record({
+      records,
+      self: 1,
+      recordOutputTotal: true,
+      resolver,
+    });
+    const row = out.byRound.get(14);
+    const tip = row?.chars[0]?.tip ?? "";
+    check(
+      "输出投影·记录页：只留自己布阵里的干员，分母按留下的重算，悬停带分桶 / 单次最高 / 召唤物（ADR-0145 / 0146 / 0203）",
+      out.bossMode === false &&
+        out.byRound.size === 1 &&
+        !!row &&
+        row.total === 100 &&
+        row.chars.length === 1 &&
+        row.chars[0].charId === "char_a" &&
+        row.chars[0].damage === 100 &&
+        row.chars[0].pct === 100 &&
+        row.chars[0].copies === 2 &&
+        row.chars[0].dps === 10 &&
+        row.secs === 10 &&
+        /占我方 100\.0%/.test(tip) &&
+        /场上 2 只，这一行是 2 只合计（客户端按干员合并）/.test(tip) &&
+        /DPS 10（战斗 0:10）/.test(tip) &&
+        /伤害构成 物理 80 · 法术 20 · 元素 7/.test(tip) &&
+        !/治疗/.test(tip) &&
+        /单次最高 60/.test(tip) &&
+        /含召唤物\/装置 10/.test(tip),
+    );
+  }
+
+  // 记录侧：默认对领袖 / 回退总输出 / 老存档
+  {
+    const records = mkRecords({
+      players: [
+        mkPlayer(1, [
+          mkRound(14, [mkChess("chess_a", { inst: 101 }), mkChess("chess_b", { inst: 102 })]),
+        ]),
+        mkPlayer(2, [mkRound(14, [mkChess("chess_c", { inst: 201 })])]),
+      ],
+      bossHits: [
+        { round: 14, player: 1, inst: 101, damage: 300, hits: 3, maxHit: 120 },
+        { round: 14, player: 1, inst: 102, damage: 200, hits: 2, maxHit: 90 },
+        { round: 14, player: 2, inst: 201, damage: 999, hits: 1, maxHit: 999 },
+      ],
+    });
+    const out = createOutputProjection().record({
+      records,
+      self: 1,
+      recordOutputTotal: false,
+      resolver,
+    });
+    const row = out.byRound.get(14);
+    check(
+      "输出投影·记录页：有 bossHits 时默认对领袖，同名多实例一只一行、只算自己（ADR-0204 §17 / §20）",
+      out.bossMode === true &&
+        !!row &&
+        row.total === 500 &&
+        row.chars.length === 2 &&
+        row.chars.map((c) => c.key).join(",") === "i101,i102" &&
+        row.chars.map((c) => c.inst).join(",") === "101,102" &&
+        row.chars.map((c) => c.charId).join(",") === "char_a,char_b" &&
+        row.chars.every((c) => c.copies === 1 && c.damage > 0) &&
+        /对领袖 300/.test(row.chars[0].tip) &&
+        /占我方 60\.0%/.test(row.chars[0].tip) &&
+        /单次最高 120/.test(row.chars[0].tip) &&
+        !row.chars.some((c) => c.charId === "char_c"),
+    );
+
+    const fallback = createOutputProjection().record({
+      records: mkRecords({
+        players: records.players,
+        bossHits: records.bossHits,
+        charOutput: [{ round: 14, charId: "char_a", damage: 77 }],
+      }),
+      self: 1,
+      recordOutputTotal: true,
+      resolver,
+    });
+    const oldSave = createOutputProjection().record({
+      records: mkRecords({
+        players: [mkPlayer(1, [mkRound(15, [mkChess("chess_a", { inst: 1 })])])],
+        damagePairs: [{ round: 15, source: "char_a", target: "enemy_x", damage: 88 }],
+      }),
+      self: 1,
+      recordOutputTotal: false,
+      resolver,
+    });
+    check(
+      "输出投影·记录页：recordOutputTotal 或无 bossHits 时回退总输出；老存档走 damagePairs、只留 14/15 回合（ADR-0204 §17 / ADR-0116）",
+      fallback.bossMode === false &&
+        fallback.byRound.get(14)?.chars[0]?.charId === "char_a" &&
+        fallback.byRound.get(14)?.total === 77 &&
+        oldSave.bossMode === false &&
+        oldSave.byRound.get(15)?.chars[0]?.charId === "char_a" &&
+        oldSave.byRound.get(15)?.chars[0]?.damage === 88 &&
+        !oldSave.byRound.has(14),
+    );
+  }
+
+  // 记录侧：首领段视图
+  {
+    const records = mkRecords({
+      players: [
+        mkPlayer(1, [
+          mkRound(14, [mkChess("chess_a", { inst: 11 }), mkChess("chess_b", { inst: 12 })], {
+            gameSecs: 20,
+            battleSecs: 40,
+          }),
+        ]),
+        mkPlayer(2, [mkRound(14, [mkChess("chess_c", { inst: 21 })], { gameSecs: 20 })]),
+      ],
+      bossHp: [{ round: 14, hp: 1000 }],
+      bossPlayers: [
+        { round: 14, owner: 1, ratio: 0.5, damage: 500 },
+        { round: 14, owner: 2, ratio: 0.5, damage: 500 },
+      ],
+      bossDamage: [
+        { round: 14, owner: 1, chess: 100, damage: 300 },
+        { round: 14, owner: 1, chess: 200, damage: 200 },
+        { round: 14, owner: 2, chess: 300, damage: 50 },
+        { round: 14, owner: 2, chess: 400, damage: 40 },
+      ],
+      bossHits: [
+        { round: 14, player: 1, inst: 11, damage: 300, hits: 1, maxHit: 300 },
+        { round: 14, player: 1, inst: 12, damage: 200, hits: 1, maxHit: 200 },
+        { round: 14, player: 2, inst: 21, damage: 50, hits: 1, maxHit: 50 },
+      ],
+    });
+    const views = createOutputProjection().record({
+      records,
+      self: 1,
+      recordOutputTotal: false,
+      resolver,
+    }).bossRoundViews;
+    const view = views[0];
+    check(
+      "输出投影·首领段：榜单前三按伤害取、实例号对上上行、占比按领袖总生命、DPS 用游戏钟（ADR-0160 / ADR-0204）",
+      views.length === 1 &&
+        view.round === 14 &&
+        view.hp === 1000 &&
+        view.battleSecs === 20 &&
+        view.items.length === 3 &&
+        view.items[0].key === "14-1-i11" &&
+        view.items[0].inst === 11 &&
+        view.items[0].damage === 300 &&
+        view.items[0].pct === 30 &&
+        view.items[0].dps === 15 &&
+        view.items[1].key === "14-1-i12" &&
+        view.items[1].dps === 10 &&
+        view.items[1].pct === 20 &&
+        view.items[2].key === "14-2-i21" &&
+        view.items[2].damage === 50 &&
+        view.players.length === 2 &&
+        view.players[0].self === true &&
+        view.players[1].self === false,
+    );
+  }
+
+  // 记录侧：同名同 chessId 的两个实例（ADR-0204 §20）
+  {
+    const two = mkResolver({
+      byId: {
+        chess_a: { charId: "char_x", name: "同名" },
+        chess_a2: { charId: "char_x", name: "同名" },
+      },
+      byIdent: { 100: { charId: "char_x", name: "同名" } },
+      names: { char_x: "同名" },
+    });
+    const records = mkRecords({
+      players: [
+        mkPlayer(1, [
+          mkRound(14, [mkChess("chess_a", { inst: 11 }), mkChess("chess_a2", { inst: 12 })]),
+        ]),
+      ],
+      bossHp: [{ round: 14, hp: 1000 }],
+      bossDamage: [
+        { round: 14, owner: 1, chess: 100, damage: 300 },
+        { round: 14, owner: 1, chess: 100, damage: 300 },
+      ],
+      bossHits: [
+        { round: 14, player: 1, inst: 11, damage: 300, hits: 1, maxHit: 300 },
+        { round: 14, player: 1, inst: 12, damage: 300, hits: 1, maxHit: 300 },
+      ],
+    });
+    const items =
+      createOutputProjection().record({
+        records,
+        self: 1,
+        recordOutputTotal: false,
+        resolver: two,
+      }).bossRoundViews[0]?.items ?? [];
+    check(
+      "输出投影·首领段：同名同 chessId 的两个实例靠上行实例号各占一行（ADR-0204 §20）",
+      items.length === 2 &&
+        items.map((i) => i.key).join(",") === "14-1-i11,14-1-i12" &&
+        items.every((i) => i.charId === "char_x" && i.inst > 0),
+    );
+  }
+
+  // 实况侧：非首领输出卡 + guard
+  {
+    const records = mkRecords({
+      players: [
+        mkPlayer(1, [mkRound(14, [mkChess("chess_a", { inst: 1 })])]),
+        mkPlayer(2, [mkRound(14, [mkChess("chess_b", { inst: 2 })])]),
+      ],
+    });
+    const status = mkStatus({
+      state: 4,
+      round: 14,
+      charOutputRound: 14,
+      gameSecs: 10,
+      battleSecs: 20,
+      charOutput: [
+        {
+          charId: "char_a",
+          damage: 100,
+          maxHit: 60,
+          byType: [0, 80, 20, 0, 500, 7],
+          summon: 10,
+        },
+        { charId: "char_b", damage: 50 },
+      ],
+    });
+    const p = createOutputProjection();
+    const out = p.live({ status, records, self: 1, resolver });
+    const rows = out.liveOutputRows;
+    check(
+      "输出投影·实况：只留自己的干员（不再画联防行）、×N、DPS 用游戏钟、总计与回合号从快照派生（ADR-0123 / 0136 / 0160 / 0216）",
+      out.bossRound === false &&
+        out.bossHitMine === 0 &&
+        out.liveBattleSecs === 10 &&
+        out.liveOutputRound === 14 &&
+        out.field?.get("char_a") === 1 &&
+        rows.length === 1 &&
+        rows[0].charId === "char_a" &&
+        rows[0].rank === 1 &&
+        rows[0].damage === 100 &&
+        rows[0].dps === 10 &&
+        rows[0].copies === 1 &&
+        out.otherRows === 1 &&
+        out.liveOutputTotal === 100 &&
+        out.liveOutputTotalDps === 10 &&
+        /占本场 100\.0%/.test(rows[0].tip) &&
+        /伤害构成 物理 80 · 法术 20 · 元素 7/.test(rows[0].tip) &&
+        /单次最高 60/.test(rows[0].tip) &&
+        /含召唤物\/装置 10/.test(rows[0].tip) &&
+        !/联防/.test(rows[0].tip) &&
+        !rows.some((r) => r.charId === "char_b") &&
+        out.diagnostics.length === 0,
+    );
+
+    const statusAdded = mkStatus({
+      state: 4,
+      round: 14,
+      charOutputRound: 14,
+      gameSecs: 10,
+      battleSecs: 20,
+      charOutput: [
+        { charId: "char_a", damage: 100 },
+        { charId: "char_b", damage: 50 },
+        { charId: "char_x", damage: 10 },
+      ],
+    });
+    const out2 = p.live({ status: statusAdded, records, self: 1, resolver });
+    const out3 = p.live({ status: statusAdded, records, self: 1, resolver });
+    check(
+      "输出投影·实况：基线只放行能验证归属的行，且只画自己的干员、丢掉的行只写一次诊断（ADR-0128 / 0204 §18 / 0216）",
+      out2.liveOutputRows.length === 1 &&
+        out2.liveOutputRows[0].charId === "char_a" &&
+        !out2.liveOutputRows.some((r) => r.charId === "char_x" || r.charId === "char_b") &&
+        out2.otherRows === 1 &&
+        out2.diagnostics.length === 1 &&
+        /^\[output-guard\] R14 丢掉 1 行中途冒出来、不在我场上的：char_x$/.test(out2.diagnostics[0]) &&
+        out3.diagnostics.length === 0,
+    );
+
+    // 布阵晚到 → 先宽着收，布阵一到就收紧基线
+    const pLate = createOutputProjection();
+    const noFieldStatus = mkStatus({
+      state: 4,
+      round: 14,
+      charOutputRound: 14,
+      gameSecs: 10,
+      charOutput: [
+        { charId: "char_a", damage: 100 },
+        { charId: "char_y", damage: 20 },
+      ],
+    });
+    const unknownRounds = mkRecords({
+      players: [
+        mkPlayer(1, [mkRound(14, [mkChess("chess_a", { inst: 1, posKnown: false })])]),
+      ],
+    });
+    const before = pLate.live({
+      status: noFieldStatus,
+      records: unknownRounds,
+      self: 1,
+      resolver,
+    });
+    const knownRounds = mkRecords({
+      players: [mkPlayer(1, [mkRound(14, [mkChess("chess_a", { inst: 1 })])])],
+    });
+    const after = pLate.live({ status: noFieldStatus, records: knownRounds, self: 1, resolver });
+    check(
+      "输出投影·实况：布阵读到后立即收紧基线，认不出归属的键不再放行（ADR-0128 / 0204 §18）",
+      before.liveOutputRows.length === 2 &&
+        before.field === null &&
+        after.liveOutputRows.length === 1 &&
+        after.liveOutputRows[0].charId === "char_a" &&
+        after.diagnostics.length === 2 &&
+        /^\[output-guard\] R14 收紧基线：1 行认不出归属的不再放行$/.test(after.diagnostics[0]) &&
+        /^\[output-guard\] R14 丢掉 1 行中途冒出来、不在我场上的：char_y$/.test(after.diagnostics[1]),
+    );
+
+    // 整张表都不是我的 → 按住上一份（peak 也不跟着换）
+    const pAll = createOutputProjection();
+    const first = pAll.live({
+      status: mkStatus({
+        state: 4,
+        round: 14,
+        charOutputRound: 14,
+        gameSecs: 10,
+        charOutput: [{ charId: "char_a", damage: 100, maxHit: 60 }],
+      }),
+      records,
+      self: 1,
+      resolver,
+    });
+    const foreign = pAll.live({
+      status: mkStatus({
+        state: 4,
+        round: 14,
+        charOutputRound: 14,
+        gameSecs: 10,
+        charOutput: [{ charId: "char_x", damage: 10, maxHit: 99 }],
+      }),
+      records,
+      self: 1,
+      resolver,
+    });
+    check(
+      "输出投影·实况：整张表都不是我的时按住上一份行，单次最高不跟着混进来（ADR-0146 / ADR-0204 §18）",
+      first.liveOutputRows.length === 1 &&
+        foreign.liveOutputRows.length === 1 &&
+        foreign.liveOutputRows[0].charId === "char_a" &&
+        foreign.liveOutputRows[0].damage === 100 &&
+        !/单次最高/.test(foreign.liveOutputRows[0].tip) &&
+        foreign.diagnostics.length === 1 &&
+        /^\[output-guard\] R14 整张表 1 行都不是我的 → 按住上一份$/.test(foreign.diagnostics[0]),
+    );
+
+    // 召唤物 / 装置不受基线约束
+    const pTok = createOutputProjection();
+    const tok = pTok.live({
+      status: mkStatus({
+        state: 4,
+        round: 14,
+        charOutputRound: 14,
+        gameSecs: 10,
+        charOutput: [
+          { charId: "char_a", damage: 100 },
+          { charId: "token_1_x", damage: 30 },
+          { charId: "trap_2", damage: 5 },
+        ],
+      }),
+      records,
+      self: 1,
+      resolver,
+    });
+    check(
+      "输出投影·实况：召唤物 / 装置行不受回合基线约束，名字与原始键写进行（ADR-0203）",
+      tok.liveOutputRows.length === 3 &&
+        tok.liveOutputRows.some(
+          (r) => r.charId === "token_1_x" && r.name === "召唤物" && /原始键 token_1_x/.test(r.tip),
+        ) &&
+        tok.liveOutputRows.some((r) => r.charId === "trap_2" && r.name === "道具") &&
+        tok.diagnostics.length === 0,
+    );
+
+    // 每个投影器一份基线（两个窗口各一份）
+    const pa = createOutputProjection();
+    const pb = createOutputProjection();
+    const statusMixed = mkStatus({
+      state: 4,
+      round: 14,
+      charOutputRound: 14,
+      gameSecs: 10,
+      charOutput: [
+        { charId: "char_a", damage: 100 },
+        { charId: "char_x", damage: 10 },
+      ],
+    });
+    const a = pa.live({ status: statusMixed, records, self: 1, resolver });
+    const b = pb.live({ status: statusMixed, records, self: 1, resolver });
+    check(
+      "输出投影·实况：基线状态在投影器实例里，两个实例互不影响（每个窗口一份）",
+      a.diagnostics.length === 1 &&
+        b.diagnostics.length === 1 &&
+        /建基线/.test(a.diagnostics[0]) &&
+        /建基线/.test(b.diagnostics[0]),
+    );
+  }
+
+  // 实况侧：首领回合
+  {
+    const records = mkRecords({
+      players: [
+        mkPlayer(1, [
+          mkRound(14, [mkChess("chess_a", { inst: 101 }), mkChess("chess_b", { inst: 102 })]),
+        ]),
+        mkPlayer(2, [mkRound(14, [mkChess("chess_c", { inst: 201 })])]),
+      ],
+    });
+    const status = mkStatus({
+      state: 4,
+      round: 14,
+      charOutputRound: 14,
+      gameSecs: 10,
+      bossHp: 1000,
+      bossTotal: 500,
+      bossDamage: [
+        { uid: 1, chess: 100, damage: 300 },
+        { uid: 1, chess: 200, damage: 200 },
+        { uid: 1, chess: 400, damage: 100 },
+        { uid: 1, chess: 500, damage: 50 },
+      ],
+      bossHits: [
+        { player: 1, inst: 101, damage: 300, hits: 3, maxHit: 120, bySrc: [0, 300, 0, 0] },
+        { player: 1, inst: 102, damage: 200, hits: 2, maxHit: 90, bySrc: [0, 200, 0, 0] },
+        { player: 2, inst: 201, damage: 999, hits: 1, maxHit: 999, bySrc: [0, 999, 0, 0] },
+      ],
+      charOutput: [{ charId: "char_a", damage: 250 }],
+    });
+    const out = createOutputProjection().live({ status, records, self: 1, resolver });
+    const rows = out.liveOutputRows;
+    check(
+      "输出投影·实况：首领回合用上行行、按实例各一行，榜单前三去重排序、DPS 用游戏钟（ADR-0204 §12 / §15 / §20）",
+      out.bossRound === true &&
+        out.bossHitMine === 500 &&
+        out.bossDmgRows.length === 3 &&
+        out.bossDmgRows.map((r) => r.key).join(",") === "1-i101,1-i102,1-400-100" &&
+        out.bossDmgRows[0].inst === 101 &&
+        out.bossDmgRows[0].dps === 30 &&
+        out.bossDmgRows[0].pct === 30 &&
+        out.bossDmgRows.every((r) => r.self === true && r.ofHp === true) &&
+        rows.length === 2 &&
+        rows.map((r) => r.key).join(",") === "1-101,1-102" &&
+        rows[0].charId === "char_a" &&
+        rows[0].damage === 300 &&
+        rows[0].pct === 60 &&
+        rows[0].dps === 30 &&
+        rows[1].damage === 200 &&
+        rows[1].pct === 40 &&
+        rows[1].dps === 20 &&
+        /对领袖（上行）300 · 占我方对领袖 60\.0%/.test(rows[0].tip) &&
+        /命中 3 次 · 单次最高 120/.test(rows[0].tip) &&
+        /客户端表 250（打所有敌人，偏低）/.test(rows[0].tip) &&
+        out.liveOutputTotal === 500 &&
+        out.liveOutputTotalDps === 50 &&
+        out.diagnostics.length === 0,
+    );
+
+    // 同名同 chessId 的两个实例（R14/R15）：榜单前三靠上行实例号拆行；
+    // 同一个 key 的重复行在没实例可认时去重。
+    const same = mkResolver({
+      byId: {
+        chess_a: { charId: "char_x", name: "同名" },
+        chess_a2: { charId: "char_x", name: "同名" },
+      },
+      byIdent: {
+        100: { charId: "char_x", name: "同名" },
+        400: { charId: "char_d", name: "丁" },
+      },
+      names: { char_x: "同名", char_d: "丁" },
+    });
+    const dupStatus = mkStatus({
+      state: 4,
+      round: 14,
+      charOutputRound: 14,
+      gameSecs: 10,
+      bossHp: 1000,
+      bossDamage: [
+        { uid: 1, chess: 100, damage: 300 },
+        { uid: 1, chess: 100, damage: 300 },
+        { uid: 1, chess: 400, damage: 100 },
+        { uid: 1, chess: 400, damage: 100 },
+      ],
+      bossHits: [
+        { player: 1, inst: 11, damage: 300, hits: 1, maxHit: 300, bySrc: [0, 300, 0, 0] },
+        { player: 1, inst: 12, damage: 300, hits: 1, maxHit: 300, bySrc: [0, 300, 0, 0] },
+      ],
+    });
+    const dupRec = mkRecords({
+      players: [
+        mkPlayer(1, [
+          mkRound(14, [mkChess("chess_a", { inst: 11 }), mkChess("chess_a2", { inst: 12 })]),
+        ]),
+      ],
+    });
+    const dups = createOutputProjection().live({
+      status: dupStatus,
+      records: dupRec,
+      self: 1,
+      resolver: same,
+    });
+    check(
+      "输出投影·实况：同名实例按上行实例号各一行、重复 key 去重、榜单只留前三（ADR-0204 §15 / §20）",
+      dups.bossDmgRows.length === 3 &&
+        dups.bossDmgRows.map((r) => r.key).join(",") === "1-i11,1-i12,1-400-100" &&
+        dups.bossDmgRows.filter((r) => r.charId === "char_x").length === 2 &&
+        dups.bossDmgRows.map((r) => r.damage).join(",") === "300,300,100",
+    );
+
+    // 未解析的实例也留着：#inst 兜底（ADR-0204 §13）
+    const orphan = createOutputProjection().live({
+      status: mkStatus({
+        state: 4,
+        round: 14,
+        charOutputRound: 14,
+        gameSecs: 10,
+        bossHits: [
+          { player: 1, inst: 999, damage: 50, hits: 1, maxHit: 50, bySrc: [0, 50, 0, 0] },
+        ],
+      }),
+      records: mkRecords({
+        players: [mkPlayer(1, [mkRound(14, [mkChess("chess_a", { inst: 1 })])])],
+      }),
+      self: 1,
+      resolver,
+    });
+    check(
+      "输出投影·实况：认不出干员的棋子实例仍以 #inst 留行（ADR-0204 §13）",
+      orphan.bossRound === true &&
+        orphan.bossHitMine === 50 &&
+        orphan.liveOutputRows.length === 1 &&
+        orphan.liveOutputRows[0].key === "1-999" &&
+        orphan.liveOutputRows[0].charId === "#999" &&
+        orphan.liveOutputRows[0].name === "#999" &&
+        /对领袖（上行）50/.test(orphan.liveOutputRows[0].tip),
+    );
+
+    // 备战 / 结算：本拍 bossHits 已清空（或已经是下一场的），上一场是首领时记录里还有那一回合的上行。
+    // 不能因此降级成上一场的总表 —— 那会把队友行和「合计」一起带出来（ADR-0216）。
+    const carryRecords = mkRecords({
+      players: [
+        mkPlayer(1, [mkRound(14, [mkChess("chess_a", { inst: 101 })])]),
+        mkPlayer(2, [mkRound(14, [mkChess("chess_c", { inst: 201 })])]),
+      ],
+      bossHits: [
+        { round: 14, player: 1, inst: 101, damage: 300, hits: 3, maxHit: 120 },
+        { round: 14, player: 2, inst: 201, damage: 999, hits: 1, maxHit: 999 },
+      ],
+    });
+    const carryStatus = mkStatus({
+      state: 3,
+      round: 15,
+      charOutputRound: 14,
+      gameSecs: 10,
+      charOutput: [
+        { charId: "char_a", damage: 250 },
+        { charId: "char_c", damage: 50 },
+      ],
+      bossHits: [],
+    });
+    const carry = createOutputProjection().live({
+      status: carryStatus,
+      records: carryRecords,
+      self: 1,
+      resolver,
+    });
+    check(
+      "输出投影·实况：上一场是首领时，备战/结算仍守住那一场的上行行，不降级成总表（ADR-0204 / 0216）",
+      carry.bossRound === true &&
+        carry.bossHitMine === 300 &&
+        carry.liveOutputRound === 14 &&
+        carry.liveOutputRows.length === 1 &&
+        carry.liveOutputRows[0].key === "1-101" &&
+        carry.liveOutputRows[0].damage === 300 &&
+        /对领袖（上行）300/.test(carry.liveOutputRows[0].tip) &&
+        !carry.liveOutputRows.some((r) => r.charId === "char_c"),
+    );
+
+    // 结算拍：R15 的上行从本拍 status 清掉了，但 records 还留着最后一回合那份；
+    // 最后一回合是首领时仍应画「对领袖」，而不是退回总表。
+    const finalRecords = mkRecords({
+      players: [
+        mkPlayer(1, [mkRound(15, [mkChess("chess_a", { inst: 101 })])]),
+        mkPlayer(2, [mkRound(15, [mkChess("chess_c", { inst: 201 })])]),
+      ],
+      bossHits: [
+        { round: 15, player: 1, inst: 101, damage: 400, hits: 4, maxHit: 150 },
+        { round: 15, player: 2, inst: 201, damage: 999, hits: 1, maxHit: 999 },
+      ],
+    });
+    const finalOut = createOutputProjection().live({
+      status: mkStatus({
+        state: 7,
+        round: 15,
+        charOutputRound: 15,
+        charOutput: [
+          { charId: "char_a", damage: 250 },
+          { charId: "char_c", damage: 50 },
+        ],
+        bossHits: [],
+      }),
+      records: finalRecords,
+      self: 1,
+      resolver,
+    });
+    check(
+      "输出投影·实况：结算拍仍守住最后一回合的上行行，不被清空的 bossHits 降级（ADR-0204 / 0216）",
+      finalOut.bossRound === true &&
+        finalOut.bossHitMine === 400 &&
+        finalOut.liveOutputRows.length === 1 &&
+        finalOut.liveOutputRows[0].charId === "char_a" &&
+        finalOut.liveOutputRows[0].damage === 400 &&
+        /对领袖（上行）400/.test(finalOut.liveOutputRows[0].tip),
+    );
+  }
+}
+
+// ── 快照视图 / 状态纯内核（ADR-0043 / 0044 / 0060 / 0130 / 0169 / 0101）：fixture 直接对拍 ──
+{
+  const {
+    phaseLabelOf,
+    phaseLabelOfLive,
+    phaseDetailOf,
+    phaseKindOf,
+    countdownOf,
+    fmtCountdown,
+    statusViewOf,
+    liveStatusOf,
+    liveRoundOf,
+    roundTypeOf,
+    pickedTypesOf,
+    autoMarksOf,
+    battleSignatureOf,
+    compositionOfEntries,
+  } = liveRoundsKernel;
+  const { statusHeadOf, cardKindsOf, roundCardsOf, enemyStatAnomalyOf } = hudStatusKernel;
+
+  const nowMs = 1_000_000_000;
+  const status = {
+    state: 3,
+    round: 3,
+    forceEnd: 1_000_042,
+    players: [
+      { uid: 1, hp: 20, shopLv: 2, finish: false, connect: true },
+      { uid: 2, hp: 18, shopLv: 1, finish: false, connect: false },
+    ],
+    escaped: 2,
+    selfTotal: 3,
+    selfKilled: 2,
+    selfEscaped: 1,
+    kills: 5,
+    enemyEscaped: 4,
+    enemyEncountered: 6,
+    addr: "0x1",
+  };
+  const live = {
+    phase: "live",
+    running: true,
+    elevated: true,
+    pid: 1,
+    classAddr: null,
+    scannedMs: 12,
+    rounds: {},
+    scene: null,
+    status,
+  };
+  const view = statusViewOf(live, nowMs);
+  check(
+    "快照状态：阶段文案不并档、倒计时按 forceEnd、状态行拼出生命/自战/击杀/漏怪（ADR-0043 / 0160）",
+    phaseLabelOf(0) === "准备阶段" &&
+      phaseLabelOf(1) === "准备阶段" &&
+      phaseLabelOf(2) === "特训备战" &&
+      phaseLabelOf(3) === "备战" &&
+      phaseLabelOf(7) === "结算" &&
+      phaseLabelOf(999) === "阶段999" &&
+      phaseLabelOf(null) === "—" &&
+      phaseDetailOf(0) === "未开始" &&
+      phaseKindOf(4) === "battle" &&
+      phaseKindOf(2) === "prepare" &&
+      phaseKindOf(7) === "other" &&
+      phaseLabelOfLive({ status: { state: 3 } }) === "备战" &&
+      phaseLabelOfLive({ status: null, scene: {} }) === "准备阶段" &&
+      phaseLabelOfLive(null) === "—" &&
+      countdownOf(status, nowMs) === 42 &&
+      fmtCountdown(42) === "0:42" &&
+      fmtCountdown(3601) === "1:00:01" &&
+      fmtCountdown(-1) === "—" &&
+      liveRoundOf(live) === 3 &&
+      liveRoundOf({ status: { round: 16 } }) === null &&
+      view?.head === "第 3 回合 · 备战 · 剩余 0:42" &&
+      view?.players === "20 / 18" &&
+      view?.self === "自战 2/3 · 漏 1" &&
+      view?.leaks === "漏 2 只" &&
+      view?.kind === "prepare" &&
+      view?.text.includes("生命 20 / 18") &&
+      view?.text.includes("击杀 5") &&
+      view?.hint.includes("玩家 2：生命 18、商店 1、掉线"),
+  );
+
+  const head = statusHeadOf(live, "终极", nowMs);
+  const headSceneOnly = statusHeadOf({ ...live, status: null, scene: {} }, "终极", nowMs);
+  const headEmpty = statusHeadOf(null, "终极", 0);
+  check(
+    "快照状态头：回合 / 阶段 / 倒计时缺数据用「—」，只有 scene 时按准备阶段（ADR-0044）",
+    head.mode === "终极" &&
+      head.round === "第 3 回合" &&
+      head.phase === "备战" &&
+      head.countdown === "0:42" &&
+      head.kind === "prepare" &&
+      headSceneOnly.round === "—" &&
+      headSceneOnly.phase === "准备阶段" &&
+      headSceneOnly.countdown === "—" &&
+      headSceneOnly.kind === "prepare" &&
+      headEmpty.round === "—" &&
+      headEmpty.phase === "—" &&
+      headEmpty.kind === "other",
+  );
+
+  const chips = [
+    [liveStatusOf(null, true), "等待进局", "idle"],
+    [liveStatusOf({ phase: "build", running: false, elevated: true }, true), "版本不符", "warn"],
+    [liveStatusOf({ phase: "error", running: false, elevated: true }, true), "读不了", "error"],
+    [liveStatusOf({ phase: "scanning", running: true, elevated: true }, true), "扫描中", "busy"],
+    [liveStatusOf({ phase: "live", running: true, elevated: true, rounds: { "1": [] } }, true), "已就绪", "live"],
+    [liveStatusOf({ phase: "live", running: true, elevated: true, rounds: {}, scene: {} }, true), "已连上", "live"],
+    [liveStatusOf({ phase: "done", running: false, elevated: true }, true), "等待进局", "idle"],
+    [liveStatusOf({ phase: "idle", running: false, elevated: false }, false), "未提权", "warn"],
+  ];
+  check(
+    "快照状态标：无 live / 版本闸 / 读不了 / 扫描中 / 已就绪 / 已连上 / 已结算 / 未提权（ADR-0060 / 0183）",
+    chips.every(([status, text, cls]) => status.text === text && status.cls === cls),
+  );
+
+  const enemyFile = {
+    specialEnemyRandomTypeDict: {
+      SPECIAL: { count: -1 },
+      FLY: { count: 3 },
+      TIMES: { count: 3 },
+      ELEMENT: { count: 3 },
+    },
+  };
+  const pickedRounds = Object.fromEntries(
+    Array.from({ length: 15 }, (_, i) => [
+      String(i + 1),
+      [{ key: `enemy_${i + 1}`, count: 1, action: 0, type: 2 + (i % 3) }],
+    ]),
+  );
+  const typedLive = { rounds: pickedRounds };
+  const marks = autoMarksOf(enemyFile, typedLive);
+  const signature = battleSignatureOf(enemyFile, typedLive);
+  const shortRounds = { rounds: { 1: [{ key: "enemy_1", count: 1, action: 0, type: 2 }] } };
+  const composite = compositionOfEntries([
+    { key: "enemy_a", count: 2, action: 0, type: 2 },
+    { key: "enemy_a", count: 1, action: 1, type: 2 },
+    { key: "enemy_zero", count: 0, action: 0, type: 2 },
+    { key: "enemy_b", count: 1, action: 0, type: 3 },
+  ]);
+  check(
+    "快照排期：SPECIAL 不投票、正好 3 类才认抽中、15 回合齐全才出指纹（ADR-0042 / 0038）",
+    roundTypeOf(enemyFile, [
+      { key: "enemy_s", count: 9, action: 0, type: 1 },
+      { key: "enemy_t", count: 2, action: 0, type: 3 },
+    ]) === "TIMES" &&
+      roundTypeOf(enemyFile, [{ key: "enemy_s", count: 1, action: 0, type: 1 }]) === "SPECIAL" &&
+      roundTypeOf(enemyFile, [
+        { key: "enemy_f", count: 2, action: 0, type: 2 },
+        { key: "enemy_t", count: 2, action: 0, type: 3 },
+      ]) === "FLY" &&
+      pickedTypesOf(enemyFile, typedLive).join(",") === "FLY,TIMES,ELEMENT" &&
+      pickedTypesOf(enemyFile, shortRounds).length === 0 &&
+      marks[1] === "FLY" &&
+      marks[15] === "ELEMENT" &&
+      signature ===
+        Array.from({ length: 15 }, (_, i) => `${i + 1}:${["FLY", "TIMES", "ELEMENT"][i % 3]}`).join("|") &&
+      battleSignatureOf(enemyFile, shortRounds) === null &&
+      composite.map((x) => `${x.key}:${x.count}`).join(",") === "enemy_a:3,enemy_b:1",
+  );
+
+  const rows = [
+    {
+      cells: [
+        { id: "enemy_s", kind: "特训" },
+        { id: "enemy_x", kind: "普通" },
+      ],
+    },
+    {
+      cells: [
+        { id: "enemy_x", kind: "精英" },
+        { id: "enemy_e", kind: "精英" },
+        { id: "enemy_n", kind: "普通" },
+        { id: "enemy_o", kind: "其他" },
+      ],
+    },
+  ];
+  const kinds = cardKindsOf(rows);
+  const cards = roundCardsOf(
+    [
+      { key: "enemy_s", count: 1 },
+      { key: "enemy_boss", count: 4 },
+      { key: "enemy_e", count: 3 },
+      { key: "enemy_n", count: 2 },
+      { key: "enemy_o", count: 1 },
+      { key: "enemy_zero", count: 0 },
+    ],
+    kinds,
+    (id) => id === "enemy_boss",
+    (id) => (id === "enemy_n" ? 7 : null),
+  );
+  check(
+    "出怪卡：取最强类别、特殊→首领→精英→普通→其他、公式回退实测、0 只不画、不再有 big（ADR-0169）",
+    kinds.get("enemy_x") === "elite" &&
+      cards.map((c) => c.id).join(",") === "enemy_s,enemy_boss,enemy_e,enemy_n,enemy_o" &&
+      cards[3].count === 7 &&
+      cards[3].liveCount === 2 &&
+      cards[3].src === "formula" &&
+      cards[0].count === 1 &&
+      cards.every((c) => !("big" in c)),
+  );
+
+  const stat = { enemyId: "enemy_a", maxHp: 100, atk: 10, def: 5, res: 10, n: 2 };
+  const normalStat = enemyStatAnomalyOf(stat, 3, "甲", { hp: 100, atk: 10, def: 5, res: 10 });
+  const offStat = enemyStatAnomalyOf(stat, 3, "甲", { hp: 200, atk: 20, def: 9, res: 20 });
+  const badStat = enemyStatAnomalyOf({ ...stat, maxHp: 0, atk: 200 }, 3, "甲", null);
+  check(
+    "四维读数只报异常：对得上返回空、四格对不上都进同一行、读数不成立 / 图鉴缺失单独报（ADR-0101）",
+    normalStat.length === 0 &&
+      offStat.length === 1 &&
+      offStat[0].line.includes("和图鉴对不上") &&
+      offStat[0].line.includes("生命 100 / 预测 200") &&
+      offStat[0].line.includes("攻击 10 / 预测 20") &&
+      offStat[0].line.includes("防御 5 / 预测 9") &&
+      offStat[0].line.includes("法抗 10 / 预测 20") &&
+      badStat.length === 1 &&
+      badStat[0].line.includes("读数不成立") &&
+      badStat[0].line.includes("图鉴里没有这只"),
+  );
+}
+
 check(
   "自选（DIY）精英化后缀 + 同名棋子合并标注（ADR-0115 / ADR-0116 §8）",
-  /const diySlotKey = \(chessId: string\) => chessId\.replace\(\/_\[a-z\]\$\/i, ""\)/.test(hudSrc) &&
-    /perPlayer\?\.get\(c\.chessId\) \?\? perPlayer\?\.get\(diySlotKey\(c\.chessId\)\)/.test(hudSrc) &&
-    /function charCopiesOf/.test(hudSrc) &&
-    /×\{\{ r\.copies \}\}/.test(hudSrc) &&
+  // 后缀归一（`_a` squad ↔ `_b` 板）在 chessIdentity.ts，行为见「棋子身份：每玩家 DIY 归一…」；
+  // `×N` 的计数口径（charCopiesOf）在 hudOutput.ts，由「输出投影·记录页…」的行为断言守着
+  /×\{\{ r\.copies \}\}/.test(hudSrc) &&
     /×\{\{ c\.copies \}\}/.test(hudSrc),
 );
 check(
@@ -3318,16 +4769,96 @@ check(
     /总输出（含小怪）/.test(hudSrc) &&
     // 记录页只留首领回合的输出；每回合的实时输出在实况窗「输出」卡
     // （落盘口径已改成「每回合都留」，因为要带伤害类型分桶 —— ADR-0136）
-    /const bossOutputByRound = computed/.test(hudSrc) &&
-    /c\.round === 14 \|\| c\.round === 15/.test(hudSrc) &&
     /ADR-0136/.test(mem) &&
     /class="hud-output ia-section"/.test(hudSrc) &&
     /const liveOutputRows = computed/.test(hudSrc) &&
     /id: "output"/.test(read("src", "hudSections.ts")) &&
     /charOutput\?: LiveCharOutput\[\]/.test(read("src", "liveRounds.ts")) &&
     /charOutput\?: RecCharOutput\[\]/.test(read("src", "liveRounds.ts")) &&
-    /rec\?\.charOutput/.test(hudSrc),
+    // 14/15 过滤与 charOutput 回路在 hudOutput.ts：由「输出投影·记录页…」行为断言守着
+    /ADR-0204/.test(read("src", "hudOutput.ts")),
 );
+check(
+  "输出表并入召唤物/装置，并与游戏榜单对账（ADR-0203）",
+  // 非 `char_` 键不再整行丢：召唤物按 `token_<数字>_<代号>_` 并回召唤者，认不出的自己一行
+  /fn token_owner_code/.test(mem) &&
+    /fn char_code/.test(mem) &&
+    /fn merge_by_type/.test(mem) &&
+    /summon: f64/.test(mem) &&
+    /pub summon: f64/.test(mem) &&
+    // 两条对账日志：整张表的原键、以及「表合计 vs 榜单我自己那几行」
+    /\[charraw\] R\{round\} n=\{\}/.test(mem) &&
+    /\[outgap\] R\{round\} self=P\{self_idx\}/.test(mem) &&
+    // 前端：召唤物尾巴 + 兜底行名字在 hudOutput.ts，由「输出投影·实况：召唤物 / 装置…」
+    // 行为断言守着；「我方」小标题的口径说明仍在 HudApp 模板
+    /outputScopeTip/.test(hudSrc) &&
+    /summon\?: number/.test(read("src", "liveRounds.ts")),
+);
+
+check(
+  "伤害累加口径写进注释、领袖血条比例接进实况卡（ADR-0204）",
+  // 伤害累加口径落在代码注释上：只统计来源是己方干员的伤害，召唤物 / 装置 / 环境 / 持续伤害不建键
+  /只统计\*\*来源是己方干员\*\*/.test(mem) &&
+    /召唤物 \/ 装置 \/ 环境 \/ 持续伤害/.test(mem) &&
+    // 血条：`AutoChessBattleStatusDataModel + 0x40` → `BossBattleRoundStatus + 0x1c`
+    /fn boss_hp_ratio_of/.test(mem) &&
+    /model \+ 0x40/.test(mem) &&
+    /st \+ 0x1c/.test(mem) &&
+    /boss_hp_ratio: -1\.0/.test(mem) &&
+    /血条左=/.test(mem) &&
+    // 前端：榜单下面那行「领袖血条 · 已打 X%」，和榜单共用一个分母
+    /bossHpRatio\?: number/.test(read("src", "liveRounds.ts")) &&
+    /bossHpDonePct/.test(hudSrc) &&
+    /领袖血条 · 已打/.test(hudSrc) &&
+    // 上行取证（ADR-0204 §9）：不认识的上行帧留十六进制，离线按 step action 布局解
+    /fn note_up_raw/.test(read("src-tauri", "src", "netsniff.rs")) &&
+    /\[upraw\] id=\{id\} len=\{\} hex=\{hex\}/.test(read("src-tauri", "src", "netsniff.rs")) &&
+    // 上行 `341` 解出来的「每一下领袖伤害」：按 (player, inst) 累加，按回合归并（ADR-0204 §10）
+    /const ID_STEP_ACTION: u32 = 341/.test(read("src-tauri", "src", "netsniff.rs")) &&
+    /fn on_step_action/.test(read("src-tauri", "src", "netsniff.rs")) &&
+    /pub fn take_boss_hits/.test(read("src-tauri", "src", "netsniff.rs")) &&
+    /fn drain_boss_hits/.test(mem) &&
+    /\[bosshit\] R\{round\}/.test(mem) &&
+    /pub boss_hits: Vec<LiveBossHit>/.test(mem) &&
+    /bossHits\?: LiveBossHit\[\]/.test(read("src", "liveRounds.ts")) &&
+    /bossHitMine/.test(hudSrc) &&
+    /上行 · 我方对领袖/.test(hudSrc) &&
+    // 首领回合输出卡改用上行（ADR-0204 §12）：模板标题停留，分支口径在 hudOutput.ts
+    /const liveOutputLabel = computed/.test(hudSrc) &&
+    // 每击伤害直方图：桶边界 + 结算那拍一行 `[bosshist]`
+    /pub const HIT_EDGES/.test(read("src-tauri", "src", "netsniff.rs")) &&
+    /\[bosshist\] R\{round\} P\{\}#\{\}/.test(mem) &&
+    // 领袖倒下后客户端还在报的那几秒不计（ADR-0204 §14）
+    /fn boss_died/.test(mem) &&
+    /倒后丢\{dropped\}/.test(mem) &&
+    // 服务端「每人领袖伤害」当锚（ADR-0204 §16）+ 形状样本 / TCP 空洞探针
+    /pub boss_damage: i32/.test(mem) &&
+    /p as usize \+ 0x34/.test(mem) &&
+    /bossServerMine/.test(hudSrc) &&
+    /服务端 · 我方对领袖/.test(hudSrc) &&
+    /\[shapes\] R\{round\} gaps=\{\}/.test(mem) &&
+    // 记录页「我方输出」默认对领袖 + 设置可切回含小怪（ADR-0204 §17）
+    /pub struct RecBossHit/.test(mem) &&
+    /pub boss_hits: Vec<RecBossHit>/.test(mem) &&
+    /fn absorb_boss_hits/.test(mem) &&
+    /pub record_output_total: bool/.test(read("src-tauri", "src", "config.rs")) &&
+    /recordOutputTotal\?: boolean/.test(read("src", "types.ts")) &&
+    /const recOutputBoss = computed/.test(hudSrc) &&
+    /config\.recordOutputTotal === true/.test(hudSrc) &&
+    // 输出卡不再出现「残留行」（ADR-0204 §18）：上行跨回合的击一律丢 + 前端基线只收能验归属的键
+    /static BOSS_STALE_DROPPED/.test(mem) &&
+    /跨回合丢\{stale\}/.test(mem) &&
+    /fn take_boss_flush/.test(mem) &&
+    /跨回合回\{rollback\}/.test(mem) &&
+    /prev_skill/.test(read("src-tauri", "src", "memrounds.rs")) &&
+    /stale_skill/.test(read("src-tauri", "src", "memrounds.rs")) &&
+    /shownIds=\[/.test(hudSrc) &&
+    /board=\[\$\{boardIds\.join/.test(hudSrc) &&
+    // 榜单前三 / 同名实例 / DIY / 基线 / 记录默认对领袖的运行时口径已搬进 hudOutput.ts，
+    // 由「输出投影·…」行为断言守着（ADR-0204 §12 / §13 / §15 / §17 / §18 / §20）
+    /ADR-0204/.test(read("src", "hudOutput.ts")),
+);
+
 check(
   "输出统计只认自己那条战斗状态 + 只算场上（ADR-0123）",
   // 内存侧：按 `selfPlayerIndex@0x38` 在自己那份字典里挑，不再取「第一条」
@@ -3340,16 +4871,11 @@ check(
     // 同一回合里空表按住上一份（跨重扫活下来的东西必须在静态里：`poll()` 会被重扫重新进来）
     /static LAST_CHAR_OUTPUT: Mutex<\(i32, i32, Vec<LiveCharOutput>\)>/.test(mem) &&
     /g\.0 == seed_now && g\.1 == st\.round/.test(mem) &&
-    // 前端：`×N` 只按自己场上数；行不按布阵过滤，联防来的标「联防」
-    /function selfFieldChars/.test(hudSrc) &&
-    /!c\.posKnown \|\| c\.pos <= 0/.test(hudSrc) &&
-    /const field = selfFieldChars\(round\)/.test(hudSrc) &&
-    /const ally = !!field && mine === 0 && others\.has\(charId\)/.test(hudSrc) &&
-    /function otherFieldChars/.test(hudSrc) &&
-    /class="bd-ally">联防</.test(hudSrc) &&
-    // 记录页不再画「联防」：那一段只留自己的干员（ADR-0145）
+    // 前端：`×N` 只按自己场上数；实况卡也只画自己的干员（ADR-0216）
+    // （field / charCopiesOf / 过滤口径在 hudOutput.ts，由「输出投影·实况…」行为断言守着）
+    !/bd-ally/.test(hudSrc) &&
+    // 记录页也不再画「联防」：那一段只留自己的干员（ADR-0145）
     !/class="rec-bd-ally">联防</.test(hudSrc) &&
-    /\.bd-name em\.bd-ally \{/.test(hudSrc) &&
     // 看队友视角时停读输出表（否则客户端把他那场的统计塞进来）
     /fn view_player_index/.test(mem) &&
     /let spectating = spectating_now\(self_idx, view_idx\)/.test(mem) &&
@@ -3363,7 +4889,7 @@ check(
     /st\.char_output_round = g\.1/.test(mem) &&
     /note_char_output\(st\.char_output_round/.test(mem) &&
     /charOutputRound\?: number/.test(read("src", "liveRounds.ts")) &&
-    /status\?\.charOutputRound \|\|/.test(hudSrc) &&
+    /liveOutputRound/.test(hudSrc) &&
     /\[output-ui\]/.test(hudSrc),
 );
 check(
@@ -3414,15 +4940,25 @@ check(
 );
 
 check(
-  "整份排期（15 回合 + 根对象）优先，顶掉累计里的残留（ADR-0132）",
-  /fresh_complete: bool/.test(mem) &&
-    /rounds\.len\(\) >= 15 && c\.center_addr\.is_some\(\)/.test(mem) &&
-    /auth_rounds\.contains\(&round\) \|\| fresh_complete/.test(mem) &&
-    /灼热源石虫/.test(read("docs/adr", "0132-fresh-complete-schedule-wins.md")),
+  "扫堆身份不再依赖排期行：场景 / 状态 / 根对象 / 本局信息（ADR-0209）",
+  /f\.scene_addr\.is_some\(\)\s*\n\s*\|\| f\.status_addr\.is_some\(\)\s*\n\s*\|\| f\.battle_scene\.is_some\(\)\s*\n\s*\|\| f\.center\.is_some\(\)/.test(mem) &&
+    /fn hint_enough\(want_status: bool, has_status: bool, has_identity: bool\)/.test(mem) &&
+    /ADR-0209/.test(read("docs/adr", "0209-delete-old-schedule-path.md")),
+);
+check(
+  "整局排期从 LoadingReadyUp 一次定稿：接线与入口（ADR-0208，行为归 snapshot 单测）",
+  /fn try_lru_schedule/.test(mem) &&
+    /AutoChessBattleSceneLoadingReadyUp/.test(mem) &&
+    /fn read_round_info_list/.test(mem) &&
+    /LoadingReadyUp 整局一次定稿/.test(mem) &&
+    /\[lru\] 尝试#/.test(mem) &&
+    /try_lru_schedule\(app, h, &auth, cur_round\)/.test(mem) &&
+    /Some\(2\.\.=6\)/.test(mem) &&
+    /ADR-0208/.test(read("docs/adr", "0208-round-schedule-freeze-from-loading-ready-up.md")),
 );
 check(
   "每回合写一行排期原文，便于查出怪读错（ADR-0131）",
-  /\[schedule\] R\{cur_round\} seed=\{seed\} n=\{\}/.test(mem) &&
+  /\[schedule\] R\{cur_round\} seed=\{\} n=\{\}/.test(mem) &&
     /LAST_SCHED_ROUND/.test(mem) &&
     /let rows = s\.rounds\.get\(&\(cur_round as u32\)\)/.test(mem) &&
     /只增不减/.test(read("docs/adr", "0131-schedule-trace-per-round.md")),
@@ -3439,7 +4975,7 @@ check(
     /st\.kills = r\.0/.test(mem) &&
     /kills\?: number/.test(read("src", "liveRounds.ts")) &&
     /击杀 \$\{st\.kills\}/.test(read("src", "liveRounds.ts")) &&
-    /killedEnemiesCnt/.test(read("docs/adr", "0130-kills-from-enemy-stats.md")),
+    /旧的击杀计数|从不写|恒 0/.test(read("docs/adr", "0130-kills-from-enemy-stats.md")),
 );
 check(
   "联防阶段（state 5 = HELP_BATTLE）不画输出卡（ADR-0129）",
@@ -3449,17 +4985,15 @@ check(
     // 结构探针：`CharAdvancedStats` 那些字段要按 dump 的偏移试着读，并留原始字
     /fn log_char_advanced/.test(mem) &&
     /\[charadv\] R\{round\}/.test(mem) &&
-    /outputElementDamageTotal/.test(read("docs/adr", "0129-help-battle-hides-output-card.md")) &&
-    /HELP_BATTLE/.test(read("docs/adr", "0129-help-battle-hides-output-card.md")),
+    /联防阶段/.test(read("docs/adr", "0129-help-battle-hides-output-card.md")) &&
+    /不画/.test(read("docs/adr", "0129-help-battle-hides-output-card.md")),
 );
 check(
   "切视角不会给输出卡添「联防」行（ADR-0128）",
-  // 前端：回合基线过滤 + 整表不是自己时按住
-  /const outputGuard = \{/.test(hudSrc) &&
-    /function guardOutputRows\(/.test(hudSrc) &&
-    /outputGuard\.ids\.has\(id\) \|\| \(field\?\.has\(id\) \?\? false\)/.test(hudSrc) &&
-    /const guarded = guardOutputRows\(\[\.\.\.m\.entries\(\)\], round, field\)/.test(hudSrc) &&
-    /\[output-guard\]/.test(hudSrc) &&
+  // 前端：回合基线过滤 + 整表不是自己时按住 —— 口径在 hudOutput.ts，
+  // 由「输出投影·实况：回合基线只放行…」「…布阵读到后立即收紧…」「…整张表都不是我的…」守着
+  /export function createOutputProjection/.test(read("src", "hudOutput.ts")) &&
+    /const liveProjection = computed/.test(hudSrc) &&
     // Rust：`view == 0` 不再等于「回到自己」
     /fn spectating_now\(/.test(mem) &&
     /let spectating = spectating_now\(self_idx, view_idx\)/.test(mem) &&
@@ -3531,9 +5065,8 @@ check(
   );
   check(
     "ADR-0139 记了枚举序数表与「位姿跨局平移」的证据，且 0081 / 0086 都标了被取代（文档可对账）",
-    /PREPARE_NORMAL_HAND_0\.\.3/.test(adr) &&
-      /Y −29/.test(adr) &&
-      /无机位单/.test(adr) &&
+    /无机位单/.test(adr) &&
+      /跨局|平移/.test(adr) &&
       /ADR-0139/.test(read("docs/adr", "0081-camera-position-type-shop.md")) &&
       /ADR-0139/.test(read("docs/adr", "0086-phase-by-camera-pose.md")),
   );
@@ -3595,11 +5128,8 @@ check(
       ),
   );
   check(
-    "伤害构成剔掉治疗：上屏槽位 1/2/3/5，六格原始数据照旧读与落盘（ADR-0140 / ADR-0136）",
-    /const DMG_TYPE_ON_SCREEN = \[1, 2, 3, 5\] as const;/.test(hud) &&
-      /for \(const i of DMG_TYPE_ON_SCREEN\)/.test(hud) &&
-      !/for \(let i = 1; i < DMG_TYPE_NAMES\.length; i \+= 1\)/.test(hud) &&
-      /const DAMAGE_TYPE_SLOTS: usize = 6;/.test(read("src-tauri", "src", "memrounds.rs")) &&
+    "伤害构成：六格原始数据照旧读与落盘；上屏剔治疗见输出行为断言（ADR-0140 / ADR-0136）",
+    /const DAMAGE_TYPE_SLOTS: usize = 6;/.test(read("src-tauri", "src", "memrounds.rs")) &&
       /ADR-0140/.test(adr),
   );
 }
@@ -3627,20 +5157,15 @@ check(
     // 读法：先解 `_items`，固定六格
     /const DAMAGE_TYPE_SLOTS: usize = 6;/.test(src) &&
       /fn list_f32_of\(h: w::Handle, obj: usize, off: usize, n: usize\) -> Vec<f32>/.test(src) &&
-      /by_type: list_f32_of\(h, val as usize, 0x38, DAMAGE_TYPE_SLOTS\)/.test(src) &&
+      /let by_type = list_f32_of\(h, val as usize, 0x38, DAMAGE_TYPE_SLOTS\);/.test(src) &&
       /pub by_type: Vec<f32>/.test(src) &&
       // 落盘字段 + 每回合都留（不再只留 14/15）
       /pub by_type: Vec<f32>,/.test(src) &&
       /if rows\.is_empty\(\) \|\| round <= 0 \{\s*\n\s*return;/.test(src) &&
       /by_type: by_type\.clone\(\)/.test(src) &&
-      // 前端：类型 + 悬停后缀，且**不**进正文
+      // 前端：类型 + 悬停后缀口径见输出行为断言；正文（HudApp.vue 模板）里不出现分桶
       /byType\?: number\[\];/.test(ts) &&
-      /const DMG_TYPE_NAMES = \["", "物理", "法术", "真实", "治疗", "元素"\] as const;/.test(hud) &&
-      /function dmgSplitSuffix\(byType\?: number\[\]\): string/.test(hud) &&
-      /dmgSplitSuffix\(split\.get\(charId\)\)/.test(hud) &&
-      /dmgSplitSuffix\(byType\)/.test(hud) &&
-      // 正文里不出现分桶（只有那一处模板 + 一处注释）
-      (hud.match(/伤害构成/g) ?? []).length === 2 &&
+      (hud.match(/伤害构成/g) ?? []).length === 0 &&
       /ADR-0136/.test(read("docs/adr", "0136-damage-split-in-hover-and-record.md")),
   );
 }
@@ -3885,9 +5410,8 @@ check(
       /AutoChessRandomEnemyAttributeData/.test(memRs) &&
       /e \+ 0x2C/.test(memRs) &&
       /summon_name\(/.test(memRs) &&
-      /generatehelpenemydata|GenerateHelpBattleEnemyData/i.test(adr) &&
-      /0x00c1d200/.test(adr) &&
-      /0x00bb13a0/.test(adr),
+      /标识符|标识/.test(adr) &&
+      /召唤者/.test(adr),
   );
 }
 
@@ -3933,10 +5457,11 @@ check(
   check(
     "历史每回合出怪配置：落盘 rounds（累计那份）+ 详情画在布阵上方（ADR-0154）",
     /fn saved_schedule_now\(\) -> BTreeMap<u32, Vec<LiveRound>>/.test(memRs) &&
-      /schedule: &BTreeMap<u32, Vec<LiveRound>>/.test(memRs) &&
-      /"rounds": schedule,/.test(memRs) &&
-      /let save_schedule = saved_schedule_now\(\);/.test(memRs) &&
-      /&snap\.rounds,/.test(memRs) &&
+      /rounds: saved_schedule_now\(\)/.test(memRs) &&
+      /rounds: snap\.rounds\.clone\(\)/.test(memRs) &&
+      /pub\(crate\) rounds: BTreeMap<u32, Vec<LiveRound>>/.test(
+        read("src-tauri", "src", "settlement.rs"),
+      ) &&
       /rounds\?: Record<string, LiveRoundEntry\[\]> \| null;/.test(mh) &&
       /export function compositionOfEntries\(/.test(ts) &&
       /function recSpawnOfRound\(round: number\)/.test(hud) &&

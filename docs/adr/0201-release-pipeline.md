@@ -26,13 +26,13 @@
 
 ## 2. 分仓：公开程序仓 + 私有取证仓
 
-**2026-12-13 拍板：分。** 理由不是「藏住读链」—— 偏移和读取链本来就在 `memrounds.rs` 里、不可能藏；
-真正需要收起来的是**可迁移的工具**（`il2cpp_dump.py`、内存图谱生成器、各类探针）与**说明书**
-（`docs/research/` 里「怎么把游戏内存摊开」的那 30 多篇）。程序公开换审计，工具私有防滥用。
+**2026-12-13 拍板：分。** 公开仓承载程序、ADR、玩家文档与构建所需输入，是唯一主线；
+私有取证仓承载取证工具、方法与原始取证资料，不公开、不参与程序演进。
+公开仓尽量少发布反编译细节（见 `AGENTS.md` 的「公开仓的信息边界」）。
 
 | | 公开仓 | 私有取证仓 |
 |---|---|---|
-| 内容 | 程序、ADR、玩家文档、`verify_hud.mjs`、已钉的构建指纹 | dumper、重钉流程、`docs/research/` 全部、采集探针 |
+| 内容 | 程序、ADR、玩家文档、`verify_hud.mjs`、已钉的构建指纹 | 取证工具、方法与原始取证数据 |
 | CI | `ci.yml` + `release.yml` | 无 |
 | 许可 | MIT（ADR-0190）、`NOTICE.md` | 不适用 |
 
@@ -42,16 +42,14 @@
 
 ### 2.1 五处硬耦合与处置
 
-| 依赖 | 位置 | 处置 |
-|---|---|---|
-| 契约被编译进二进制 | `memrounds.rs` 的 `include_str!("../../scripts/il2cpp_contract.json")` | **契约拆两份**：`build` 那份留在公开仓（`include_str!` 的输入），字段表 `il2cpp_contract.fields.json` 只在私有仓 |
-| 契约格式断言（类数 / 偏移 ≥0x10） | `verify_hud.mjs` | 公开仓只校 `build`（哈希 / 字节数 / metareg / 数据包口径）；字段表的自洽断言留在私有仓那份（文件在才跑） |
-| dumper 存在断言 + `pnpm dump` / `dump:check` | `verify_hud.mjs`、`package.json` | 两条断言与两条脚本随 dumper 一起离开公开仓 |
-| 方法表断言（读 dumper 源码 + ADR-0151） | `verify_hud.mjs` | 同上，删 |
-| research 取证文档被断言引用 | `verify_hud.mjs`（首领输出的 `bossDamageRatio`） | 改成断言 `memrounds.rs` 里的 `bossDamageRatio@0x54`；「代码引用的 research 都存在」这条在 `docs/research/` 不在时跳过 |
+| 依赖 | 处置 |
+|---|---|
+| 契约被编译进二进制 | `build` 那份留在公开仓（`include_str!` 的输入），字段表只在私有仓 |
+| 契约格式断言 | 公开仓只校 `build`（构建指纹）；字段表的自洽断言留在私有仓 |
+| dumper / 探针 / 方法表断言 | 随取证工具一起离开公开仓 |
+| research 文档被断言引用 | 改成断言公开代码 / 契约；取证文档缺失时跳过 |
 
-公开仓因此少了三条断言（dumper 一条命令、方法表、字段表自洽），多出三条（契约只剩 `build`、构建指纹的键、
-`include_str!` 指向公开仓那份且文件在），净额约 285 项；文档索引 175 篇（私有仓 215 篇）。
+公开仓因此少了取证工具相关的断言与脚本；文档索引也随之收缩（私有仓保留完整取证文档）。
 
 ### 2.2 公开仓的已知断链
 
@@ -99,21 +97,17 @@ sha256 比对 → `pnpm data -From` 解包 → `pnpm data:check` → `pnpm insta
 
 ## 5. 契约二分
 
-`il2cpp_contract.json` 原本 31 类 / 217 字段 / 9.3 KB，`include_str!` 把**整份文件**编进 exe，
-而运行时 `Contract` 结构体只反序列化 `build` —— 也就是说 217 个偏移在每一个发行 exe 里都是明文
-（发行版里能直接 grep 到 `AutoChessBattleSceneData`）。拆成两份之后：
+`il2cpp_contract.json` 曾被整份 `include_str!` 编进 exe，而运行时只反序列化 `build` 一栏 ——
+其中大部分是开发期字段清单，公开仓不应再发布一份整理好的偏移表。拆成两份：
 
 | 文件 | 内容 | 去哪 |
 |---|---|---|
-| `scripts/il2cpp_contract.json` | `_comment` + `build`（13 个键，876 B） | 公开仓，`include_str!` 指向它 |
-| `scripts/il2cpp_contract.fields.json` | `partial` + `classes`（31 类 / 217 字段，9.0 KB） | 私有取证仓 |
+| `scripts/il2cpp_contract.json` | `_comment` + `build`（构建指纹） | 公开仓，`include_str!` 的输入 |
+| 字段表 | 开发期字段清单 | 私有取证仓 |
 
-`memrounds.rs` **零改动**（`Contract` 只读 `build`，`include_str!` 路径不变），这是这条拆分成立的关键。
-dumper 的 `--pin` 同时写两份；`--check` 发现字段表不在就打印「字段表在私有取证仓」并跳过逐字段比对
-（**不算失败**）；`actId` / `dataVersion` 是数据包口径、客户端里抄不出来，`--pin` 沿用上一份、不许掉。
-
-拆契约**不等于信息消失**：`memrounds.rs` 里同样的偏移仍有 2,084 个 `0x` 常量、407 处 `字段@0x`。
-它的真实意义是：不再把**已经整理成一张表**的那一份直接递出去。
+`memrounds.rs` **零改动**（只读 `build`，`include_str!` 路径不变）。重钉在私有仓完成，
+`actId` / `dataVersion` 是数据包口径，重钉时沿用上一份。公开仓不再发布整理好的偏移表；
+运行必需的读取逻辑仍在代码里。
 
 ## 6. 边界
 
@@ -141,7 +135,7 @@ pnpm data -From .\hud-data-261127.zip; pnpm data:check                     # 777
 
 ## 8. 这次落地的改动
 
-- 契约拆两份 + dumper `--pin` / `--check` / `--contract` 配套（`actId` / `dataVersion` 沿用）；
+- 契约拆两份（构建指纹公开、字段表留在私有仓）；重钉在私有仓完成；
 - `verify_hud.mjs` 按 §2.1 收敛，新增契约三分与发版流水线断言；
 - 新增 `scripts/release-data.json`、`.github/workflows/release.yml`；
 - `ci.yml` 注释改写；`游戏版本更新清单.md` §8 与玩家 FAQ 补「从 tag 到发布页」这条；

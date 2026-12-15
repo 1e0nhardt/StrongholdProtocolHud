@@ -32,7 +32,7 @@
 ## 5. 隐藏首领压到第 15 回合
 
 - 新增 `hiddenBossRevealed = run.round >= 15`；看板上那枚 `.st-boss.is-hidden` 卡 `v-if` 它，图鉴里给隐藏首领挂的「本局」金边也用同一判据（`bossDexGroups` 的 `mine` 集合）。
-- 原因：隐藏首领的 id 在准备阶段就随 `SceneGameData.hiddenBossId` 读得到（ADR-0045），提前摆一枚「？？？」等于先剧透「这局有隐藏首领」。R15 之前看板上只有本局首领那一枚。
+- 原因：隐藏首领的 id 在准备阶段就随 `本局场景对象.hiddenBossId` 读得到（ADR-0045），提前摆一枚「？？？」等于先剧透「这局有隐藏首领」。R15 之前看板上只有本局首领那一枚。
 
 ## 6. 后果
 

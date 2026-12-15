@@ -22,6 +22,13 @@ import type { GarrisonInfo, RichTextData } from "../types";
 import RichText from "@kit/components/RichText.vue";
 import { scaledStats, type EnemyScale } from "../autochessScale";
 import {
+  OVERRIDE_BADGE,
+  overrideCellsText,
+  overrideSourceText,
+  overrideTipText,
+  type EnemyOverride,
+} from "../enemyOverrides";
+import {
   IMMUNITY_LABEL,
   LEVEL_TYPE_LABEL,
   MOTION_LABEL,
@@ -45,6 +52,11 @@ const props = defineProps<{
   scale?: EnemyScale | null;
   /** 首领的本局生命（`bossInfoDict[].bloodDataDict[mode]`；非首领 `null`） */
   blood?: number | null;
+  /**
+   * 这一回合的**关卡覆盖值**（ADR-0205）：白值先吃它、再乘回合倍率。
+   * 只有「回合 N」那一页用；级别页仍是图鉴原值，传了也不影响。
+   */
+  override?: EnemyOverride | null;
   /**
    * **首领在卫戍协议里的实际数据**（ADR-0121）：详情页单开一块「卫戍数据」。
    * 非首领 / 表里没有 → `null`，整块不画。
@@ -93,20 +105,33 @@ const abilities = computed(() =>
 
 const immunities = computed(() => shownLevel.value.immunities.map((f) => IMMUNITY_LABEL[f] ?? f));
 
-/** 回合页的四维：生命 / 攻击乘当回合倍率（首领生命取本局生命），防御 / 法抗不动 */
-const scaled = computed(() => scaledStats(shownLevel.value, props.scale ?? null));
+/** 「回合 N」那一页才吃覆盖值（级别页是图鉴原值，不该被关卡数盖掉） */
+const roundOverride = computed(() => (isRound.value ? (props.override ?? null) : null));
+
+/** 回合页的四维：生命 / 攻击乘当回合倍率（首领生命取本局生命），防御 / 法抗不动；
+ *  白值先吃关卡覆盖（ADR-0205） */
+const scaled = computed(() =>
+  scaledStats(shownLevel.value, props.scale ?? null, roundOverride.value?.stats ?? null),
+);
 const roundHp = computed(() => props.blood ?? scaled.value?.hp ?? shownLevel.value.maxHp);
 const roundAtk = computed(() => scaled.value?.atk ?? shownLevel.value.atk);
 
-/** 每级数值表：与 PRTS 的表格行一一对应，窄卡排成 3 列 × 4 行 */
-const statRows = computed(() => {
+/** 每级数值表：与 PRTS 的表格行一一对应，窄卡排成 3 列 × 4 行。
+ *  `ov` = 这一格的白值被关卡 / 模式覆盖过（回合页才可能为真） */
+const statRows = computed<{ label: string; value: string; ov?: boolean }[]>(() => {
   const lv = shownLevel.value;
   const inRound = isRound.value;
+  const over = roundOverride.value?.stats ?? null;
+  const has = (k: "hp" | "atk" | "def" | "res") => over?.[k] !== undefined;
   return [
-    { label: "最大生命值", value: inRound ? String(roundHp.value) : fmtEnemyNumber(lv.maxHp) },
-    { label: "攻击力", value: inRound ? String(roundAtk.value) : fmtEnemyNumber(lv.atk) },
-    { label: "防御力", value: inRound ? String(scaled.value?.def ?? lv.def) : fmtEnemyNumber(lv.def) },
-    { label: "法术抗性", value: intText(inRound ? scaled.value?.res ?? lv.magicResistance : lv.magicResistance) },
+    { label: "最大生命值", value: inRound ? String(roundHp.value) : fmtEnemyNumber(lv.maxHp), ov: inRound && has("hp") },
+    { label: "攻击力", value: inRound ? String(roundAtk.value) : fmtEnemyNumber(lv.atk), ov: inRound && has("atk") },
+    { label: "防御力", value: inRound ? String(scaled.value?.def ?? lv.def) : fmtEnemyNumber(lv.def), ov: inRound && has("def") },
+    {
+      label: "法术抗性",
+      value: intText(inRound ? scaled.value?.res ?? lv.magicResistance : lv.magicResistance),
+      ov: inRound && has("res"),
+    },
     { label: "攻击半径", value: orDash(lv.rangeRadius) },
     { label: "重量", value: intText(lv.massLevel) },
     { label: "移动速度", value: intText(lv.moveSpeed) },
@@ -200,6 +225,12 @@ const garrisonTiers = computed(() => props.garrison?.tiers ?? []);
           </button>
         </div>
         <span v-else class="lv-only">级别 0</span>
+        <!-- 白值被关卡 / 模式覆盖过（ADR-0205）：这一页的数是「覆盖值 × 回合倍率」 -->
+        <span
+          v-if="isRound && roundOverride"
+          class="ov-badge"
+          :title="overrideTipText(roundOverride)"
+        >{{ OVERRIDE_BADGE }}</span>
       </div>
 
       <div class="level-table">
@@ -207,11 +238,20 @@ const garrisonTiers = computed(() => props.garrison?.tiers ?? []);
           <RichText :text="shownLevel.desc" :data="constants" />
         </div>
         <div class="stat-grid">
-          <div v-for="cell in statRows" :key="cell.label" class="stat">
-            <span>{{ cell.label }}</span>
+          <div
+            v-for="cell in statRows"
+            :key="cell.label"
+            class="stat"
+            :title="cell.ov && roundOverride ? overrideTipText(roundOverride) : ''"
+          >
+            <span>{{ cell.label }}<em v-if="cell.ov" class="ov-star" aria-hidden="true">*</em></span>
             <b>{{ cell.value }}</b>
           </div>
         </div>
+        <!-- `*` 的含义写在这里：哪一格、哪个值、哪一层覆盖（模式 / 具体关卡） -->
+        <p v-if="isRound && roundOverride" class="ov-note">
+          * 取覆盖值：{{ overrideCellsText(roundOverride) }}（{{ overrideSourceText(roundOverride) }}）
+        </p>
         <div class="level-line">
           <span class="k">异常抗性</span>
           <span v-if="immunities.length" class="immunities">
@@ -399,6 +439,28 @@ const garrisonTiers = computed(() => props.garrison?.tiers ?? []);
 .lv-only {
   color: var(--ak-dim);
   font-size: 10px;
+}
+/* 关卡 / 模式覆盖（ADR-0205）：页签行右端一枚金框小标 + 四维格子上的 `*` + 表下一行说明 */
+.ov-badge {
+  padding: 0 4px;
+  border: 1px solid rgba(242, 182, 46, 0.55);
+  color: var(--ak-gold);
+  font-size: 9px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.ov-star {
+  color: var(--ak-gold);
+  font-style: normal;
+  margin-left: 1px;
+}
+.ov-note {
+  margin: 0;
+  padding: 3px 7px;
+  border-top: 1px solid var(--ak-line);
+  background: rgba(242, 182, 46, 0.08);
+  color: var(--ak-gold-hi);
+  font-size: 9.5px;
 }
 .level-table {
   border: 1px solid var(--ak-line);

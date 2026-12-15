@@ -18,7 +18,7 @@
 
 ## 1. 问题
 
-机变档（R3 / R9 / R11 的准备阶段）由服务端 `302.specialPreparation` 下发：`spId` 是**档**，
+机变档（R3 / R9 / R11 的准备阶段）由服务端 `302` 的候选段 下发：`spId` 是**档**，
 `slots[].unitId` 是**六张候选**。悬赏那一族（`enemyeffect_*` / `enemyInitial_*`）在
 `autochess_bounties.json` 里有完整卡面，HUD 一直能写成「大鲍勃 / 弑君者」；**其余三族查不到**：
 

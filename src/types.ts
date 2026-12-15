@@ -75,6 +75,11 @@ export interface Config {
    * 缺省 = 3（精二60级）；写入口是补丁命令 `save_chess_bonus`（ADR-0089）。
    */
   chessBonus?: Record<string, number> | null;
+  /**
+   * 记录页「我方输出」用哪一档（ADR-0204 §17）：
+   * `false` / 缺省 = **对领袖**（上行 `341` 逐击，默认）；`true` = 客户端统计的总输出（含小怪）。
+   */
+  recordOutputTotal?: boolean;
 }
 
 /**

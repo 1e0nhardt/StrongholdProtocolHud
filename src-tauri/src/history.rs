@@ -8,9 +8,10 @@
 //!   ③ **摘要按 mtime + size 缓存**：一局 JSON 84 KB ~ 345 KB，列表只取十几格；文件没变就不
 //!      重解析，目录里几十上百份也只付一次解析成本。
 //!
-//! 落盘那侧（`memrounds::save_match_json`，ADR-0047 §8 / ADR-0050 §5）写的是「结算那一拍的
-//! 全部现场」，这里**不假设**哪一格一定在：`abandoned` 那份没有 `status`，老文件的 `endReason`
-//! 也可能缺 —— 缺就退回下一档，绝不因为一格缺失把整份丢掉。
+//! 落盘那侧（`settlement::MatchDocument` / `memrounds::write_match_plan`，ADR-0047 §8 /
+//! ADR-0050 §5 / ADR-0214）写的是「结算那一拍的全部现场」，这里**不假设**哪一格一定在：
+//! `abandoned` 那份没有 `status`，老文件的 `endReason` 也可能缺 —— 缺就退回下一档，
+//! 绝不因为一格缺失把整份丢掉。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -18,6 +19,8 @@ use std::sync::{Mutex, OnceLock};
 
 use serde::Serialize;
 use tauri::Manager;
+
+use crate::settlement;
 
 /// 单份记录的上限（正常 84 KB ~ 345 KB；再大就是被别的程序写坏了，别整份读进内存）
 const MAX_MATCH_BYTES: u64 = 64 * 1024 * 1024;
@@ -271,23 +274,15 @@ fn summary_of(file: &str, size: u64, mtime: i64, v: &serde_json::Value) -> Match
         .map(|s| i64_at(s, "round"))
         .unwrap_or(0);
     let records = obj_at(v, "records");
-    let trophy = records
-        .and_then(|r| r.get("trophy"))
-        .and_then(|x| x.as_i64())
-        .map(|n| n as i32);
-    // 结算结论（ADR-0174）：`records.settle.kind` + 回合；`kind` 空 / `unknown` 当作没读到，不画
+    // 结算结论（ADR-0174）与奖杯派生都在 settlement；列表摘要和详情注入共用同一套规则。
     let settle = records
-        .and_then(|r| r.get("settle"))
-        .and_then(|s| {
-            let kind = s.get("kind").and_then(|k| k.as_str()).unwrap_or("");
-            if kind.is_empty() || kind == "unknown" {
-                return None;
-            }
-            Some(MatchSettleBrief {
-                kind: kind.to_string(),
-                round: i64_at(s, "round") as i32,
-            })
+        .and_then(settlement::settle_of_json)
+        .map(|s| MatchSettleBrief {
+            kind: s.kind,
+            round: s.round,
         });
+    // 奖杯：文件里记到的优先；没记到（老存档 / 探针没定位到）就按结算结论和奖杯表推
+    let trophy = records.and_then(|r| settlement::trophy_of_json(r, &mode_id));
     let self_index = records
         .map(|r| i64_at(r, "selfIndex"))
         .unwrap_or(0)
@@ -480,7 +475,28 @@ fn get_in(dir: &Path, file: &str) -> Result<serde_json::Value, String> {
 }
 
 fn get_impl(app: &tauri::AppHandle, file: &str) -> Result<serde_json::Value, String> {
-    get_in(&matches_dir(app)?, file)
+    let mut v = get_in(&matches_dir(app)?, file)?;
+    fill_inferred_trophy(&mut v);
+    Ok(v)
+}
+
+/// **把推断的奖杯补进详情这份 JSON**（只改内存里这一份，不写回文件）：
+/// 老存档 / 探针没定位到的那几局 `records.trophy` 是 `null`，按结算结论 + 难度查表补一个。
+fn fill_inferred_trophy(v: &mut serde_json::Value) {
+    let mode_id = first_str(v, &["netScene.modeId", "scene.modeId"]);
+    let Some(records) = v.get_mut("records") else { return };
+    let stored = records
+        .get("trophy")
+        .and_then(|x| x.as_i64())
+        .is_some();
+    if stored {
+        return;
+    }
+    if let Some(t) = settlement::trophy_of_json(records, &mode_id) {
+        if let Some(r) = records.as_object_mut() {
+            r.insert("trophy".to_string(), serde_json::json!(t));
+        }
+    }
 }
 
 /// 把索引里指向这一份的那一行摘掉（纯函数，便于单测）。
@@ -692,6 +708,27 @@ mod tests {
         assert!(m.enemy_types.is_empty());
         assert_eq!(m.self_hp, 7);
         assert_eq!(m.leaks, 0);
+    }
+
+    #[test]
+    fn 老存档没有奖杯时按结束状态推_并补进详情() {
+        // 2026-12-14 06:17 那局（真实记录里 trophy=null + settle=normFail R14 终极）
+        let text = r#"{
+          "startedAt": 1, "endedAt": 2, "endReason": "settle",
+          "scene": { "modeId": "mode_multi_abyss" },
+          "records": { "selfIndex": 1, "trophy": null, "players": [], "escapes": [],
+            "settle": { "round": 14, "state": 0, "kind": "normFail", "bosses": [] } } }"#;
+        let m = summary_of("f.json", 1, 1, &parsed(text));
+        assert_eq!(m.trophy, Some(3), "R14 失败、终极 → 通过 13 回合那档 3");
+        let mut v = parsed(text);
+        fill_inferred_trophy(&mut v);
+        assert_eq!(v["records"]["trophy"], serde_json::json!(3), "详情也从内存补上");
+        // 有实测值的优先（文件里 trophy=8 不会被推断覆盖）
+        let text = r#"{ "scene": { "modeId": "mode_multi_abyss" },
+          "records": { "trophy": 8, "players": [], "escapes": [],
+            "settle": { "round": 15, "state": 1, "kind": "hideWin", "bosses": [] } } }"#;
+        let m = summary_of("f.json", 1, 1, &parsed(text));
+        assert_eq!(m.trophy, Some(8));
     }
 
     #[test]

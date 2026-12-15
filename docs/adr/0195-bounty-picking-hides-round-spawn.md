@@ -27,7 +27,7 @@ bountyPicking =
 
 - `bountyLastRound` 是现成的「选择回合 → 最后一场」表；它对 3 / 9 / 11 返回非 `null`，
   对 4 返回 `null`。所以 R4 虽然还会出悬赏怪，但不会再进选卡屏，不会被这条挡住。
-- `state` 直接用游戏自己的 `AutoChessGameStateType.SP_PREPARE = 2` 与重开 `103`；
+- `state` 直接用游戏自己的 悬赏决策阶段（特训备战） 与重开 `103`；
   与 ADR-0087 的候选收起是同一个相位，但**不共用** `bountySelectPhase`：那条是
   「6 张候选画不画」，`302` 的回合和内存这一拍对不上时会返回 `null`（ADR-0087 §2），
   而「当前回合是不是选卡屏」必须只由内存回答 —— 抓包没到也要收。
@@ -48,7 +48,7 @@ bountyPicking =
   只收 `mobs`，不动 `rounds` —— 后者是整局三类特训的已记 / 应记，不是这一场的名单。
 - 如果用户只开了 `mobs`、没开 `rounds`，整个 `hud-status` section 在这一屏不占位；
   打开 `rounds` 时 section 仍在、只少「本回合出怪」这一块。
-- `bountyNow` 的清空是第二道保险：`preparationStatus.effectEnemies` 在 `state=2`
+- `bountyNow` 的清空是第二道保险：准备状态里的额外怪 在 `state=2`
   通常为空（ADR-0057 §10），但换对象 / 选完那一两拍可能读到残留；选卡屏里一律不画。
 - 块头写「选卡中」而不是「额外怪没读到」：这一屏还没有「这一回合的额外怪」，
   不是读取失败。

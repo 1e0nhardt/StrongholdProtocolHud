@@ -15,6 +15,7 @@
 import type { LiveBounty, LiveRounds, NetState, Records } from "./liveRounds";
 import type { RecLook } from "./hudRecords";
 import { EMPTY_LOOK } from "./hudRecords";
+import type { ChessResolver } from "./chessIdentity";
 import { expectedOfRound, fmtCountdown, phaseLabelOf } from "./liveRounds";
 
 /** 一张出怪卡片在界面上的样子（`hudStatus.roundCardsOf` 的结果里挑几项） */
@@ -79,8 +80,10 @@ export interface DebugDumpInput {
   cards?: DebugCard[];
   /** 被删掉的那一行「实机状态」的文本（阶段 / 回合 / 倒计时 / 生命 / 自战） */
   statusText?: string;
-  /** id → 人话；不传就只写 id */
+  /** id → 人话（盟约 / 策略 / 敌人）；不传就只写 id */
   look?: RecLook;
+  /** 棋子身份（含每玩家 DIY，ADR-0211）；不传时棋子名写原 id / 「查不到」 */
+  chess?: ChessResolver;
   /** 自战应出的悬赏部分：这一回合的悬赏怪只数区间（`mapModel.bountyExtraOfRound`；不在悬赏档就不传） */
   selfExpected?: { min: number; max: number; note?: string };
   /**
@@ -176,9 +179,10 @@ function posTag(c: { pos: number; posKnown?: boolean }): string {
 
 function chessLine(
   c: { id: string; pos: number; posKnown?: boolean; kind: number; inst?: number; carrier?: number; carrierId?: string },
-  look: RecLook,
+  chess: ChessResolver | undefined,
+  owner: number,
 ): string {
-  const hit = look.chess(c.id);
+  const hit = chess?.chessById(c.id, owner);
   const name = hit?.name ? `${hit.name}` : "（查不到）";
   const tier = hit?.tier ? ` ${hit.tier}阶` : "";
   const pos = posTag(c);
@@ -230,7 +234,12 @@ function bountyLines(out: string[], b: LiveBounty | null, look: RecLook): void {
   }
 }
 
-function recordsLines(out: string[], rec: Records | null, look: RecLook): void {
+function recordsLines(
+  out: string[],
+  rec: Records | null,
+  look: RecLook,
+  chess: ChessResolver | undefined,
+): void {
   if (!rec) {
     out.push("▌对局记录  ——（还没读到）");
     return;
@@ -243,7 +252,7 @@ function recordsLines(out: string[], rec: Records | null, look: RecLook): void {
     out.push(`  玩家 ${p.index}  ${p.name ?? "（昵称没读到）"}  生命 ${p.hp}  商店 ${p.shopLv}`);
     out.push(`    策略 ${band}`);
     out.push(`    布阵 ${p.chess.length} 枚 · 盟约 ${p.bonds.length} 条 · 历史 ${p.rounds.length} 回合`);
-    list(out, 2, "当前布阵", p.chess.map((c) => chessLine(c, look)));
+    list(out, 2, "当前布阵", p.chess.map((c) => chessLine(c, chess, p.index)));
     list(out, 2, "当前盟约", p.bonds.map((b) => `${pad(b.id, 18)}${pad(look.bond(b.id)?.name ?? "（查不到）", 10)}${b.stack} 人${b.chars ? " 达标" : ""}${b.active ? " 激活" : ""}`));
     if (!p.rounds.length) {
       out.push("    每回合历史  （空）");
@@ -251,7 +260,7 @@ function recordsLines(out: string[], rec: Records | null, look: RecLook): void {
       out.push(`    每回合历史  ${p.rounds.length} 回合`);
       for (const r of [...p.rounds].sort((a, b) => a.round - b.round)) {
         const names = r.chess.map((c) => {
-          const n = look.chess(c.id)?.name ?? c.id;
+          const n = chess?.chessById(c.id, p.index).name ?? c.id;
           const inst = typeof c.inst === "number" ? c.inst : "—";
           return `${n}${posTag(c)}#${inst}`;
         });
@@ -490,7 +499,7 @@ export function dumpOf(input: DebugDumpInput): string {
   bountyLines(out, live.bounty ?? null, look);
 
   out.push("");
-  recordsLines(out, live.records ?? null, look);
+  recordsLines(out, live.records ?? null, look, input.chess);
 
   out.push("");
   if (input.cards && input.cards.length) {

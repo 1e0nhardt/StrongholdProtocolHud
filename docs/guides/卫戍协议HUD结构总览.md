@@ -94,15 +94,15 @@
 
 | 块 | 输入 | 显示与口径 | 交互 / 空态 |
 |---|---|---|---|
-| ⓪ 游戏状态 `status`（ADR-0044 / 0095） | `LiveStatus` + `LiveScene` + `HudRun` + 关卡数据 | 三张薄卡（块头 = 2px 金线 + 9px 大写字距）：出现回合 / 本局首领 / 本回合出怪。计数：图标 24 在左、名称右上、计数右下，四项挨着排（不铺满整行），本回合那一类用 inset 金边 + 8% 金底；`doneOf` 只数 `回合号 ≤ 当前回合`，分母 = 整局该类回合数（REQ-HUD-027）。首领卡两枚（本局首领永远有；**隐藏首领第 15 回合起才出现**，ADR-0093 §5），头像 38 + 名字 + 「最终领袖 / 隐秘核心」+ **下排四维**。出怪卡片 `roundCardsOf`：`compositionOf` 定成员，只数优先 `mapModel.predictedRoundCount`，给不出正数退内存实测（`src:"live"`，压暗一档），不一致挂橘色 `≠`；排序 特训 → 首领 → 精英 → 普通，一律两列（ADR-0169 起不再有占整行的大卡）；每张卡 = 头像 + 名字 + 类别·攻击性（`远程(1.7) 法术`，ADR-0170；不再写战力） + `×N` + **2×2 四维**（数字按实况窗口径收，万位以上写 `1.17w`，悬停补原值，ADR-0103）。难度 / 回合 / 阶段 / 倒计时那一行与战场行**都不在看板上**（ADR-0093 §3，转储里仍有）；**悬赏选卡屏（R3 / R9 / R11 的 `state=2/103`）整块不画**，选完立刻恢复（ADR-0195） | 点卡片 → 详情卡；空态「本回合还没有出怪数据」 |
+| ⓪ 游戏状态 `status`（ADR-0044 / 0095） | `LiveStatus` + `LiveScene` + `HudRun` + 关卡数据 | 三张薄卡（块头 = 2px 金线 + 9px 大写字距）：出现回合 / 本局首领 / 本回合出怪。计数：图标 24 在左、名称右上、计数右下，四项挨着排（不铺满整行），本回合那一类用 inset 金边 + 8% 金底；`doneOf` 只数 `回合号 ≤ 当前回合`，分母 = 整局该类回合数（REQ-HUD-027）。首领卡两枚（本局首领永远有；**隐藏首领第 15 回合起才出现**，ADR-0093 §5），头像 38 + 名字 + 「最终领袖 / 隐秘核心」+ **下排四维**。出怪卡片 `roundCardsOf`：`compositionOf` 定成员，只数优先 `mapModel.predictedRoundCount`，给不出正数退内存实测（`src:"live"`，压暗一档），不一致挂橘色 `≠`；排序 特训 → 首领 → 精英 → 普通，一律两列（ADR-0169 起不再有占整行的大卡）；每张卡 = 头像 + 名字 + 类别·攻击性（`远程(1.7) 法术`，ADR-0170；不再写战力） + `×N` + **2×2 四维**（数字按实况窗口径收，万位以上写 `1.17w`，悬停补原值，ADR-0103；白值被关卡覆盖时写「覆盖 生命 24000（关卡 h07_08）」并挂一枚「覆盖」标，ADR-0205）。难度 / 回合 / 阶段 / 倒计时那一行与战场行**都不在看板上**（ADR-0093 §3，转储里仍有）；**悬赏选卡屏（R3 / R9 / R11 的 `state=2/103`）整块不画**，选完立刻恢复（ADR-0195） | 点卡片 → 详情卡；空态「本回合还没有出怪数据」 |
 | ① 盟约 `bonds` | `autochess_bonds.json` + `HudRun.bannedBonds` | 只列**可用**，分核心 / 附加两组（附加组含 5 个特殊盟约）；一张薄卡，**组内沿用原来的排版**：30px 圆盘 + 9 列网格、名字在盘下面、组标题带旗 / 星字形（ADR-0095 §6）；字形走 `HudIcon kind="bond"` 台账。禁用集没读到（`bondsReady=false`）→ **只留一行提示，图标行整块不画**；读到才铺（ADR-0093 §4，不许把全部盟约假装成可用，REQ-HUD-027） | 无（HUD 无手点禁用） |
 | ② 敌人图鉴 `enemies`（ADR-0046） | `autochess_enemies.json`（`specialEnemyInfoDict` / `bossInfoDict`）+ `enemies.json` | 类型是**筛选条件**（内容区顶部 sticky chips：全部 / 特异 + 8 类 / 首领，**窗口窄了换行、不做横滚**），网格默认、列表可切；点「首领」→ 数据里全部 16 只，本局那两只挂「本局」 | 点敌人 → 详情卡（图鉴入口开的卡：不画路线，只有级别页签 / 图鉴原值） |
 | ③ 棋子图鉴 `chess`（ADR-0089） | `autochess_chesses.json`（`charChesses`）+ `autochess_garrisons.json` + `public/avatar/` | 按干员一格（144 名），筛选条里是**三枚胶囊**：`等阶 · 全部`（单选 全部 / Ⅰ–Ⅵ）、`核心盟约`（10 项 + `无核心`）、`附加盟约`（15 项，附加里的绝技本季 0 名干员不参与）；点开在下方铺该组 chips，**组内多选取交集**（要同时具备），选中后胶囊上写着条件（`核心 · 炎` / `核心 · 2`），工具栏只留计数与视图切换；**默认网格、列表作切换**（ADR-0092）；两页都**不显示「初始 / 精锐」**——那是详情页的态切换。详情的模式内数据 = 等阶 / 态 / 练度 / 盟约 / 卫戍特质 + 基础面板（右上「养成」下拉：无加成 / 精一1级 / 精二1级 / 精二60级，默认精二60级、每名干员独立记在 `config.chessBonus`；精锐态左侧再加「模组」下拉（选模组类型；证章即无模组，不设「无」项；等级固定取棋子 `equipLevel`）/ 技能图标栏（actool 的图标 + 技力角标）/ 特性 / 天赋（后四项按棋子练度算，含模组；四份干员数据约 7.3 MB，第一次点开详情才读）。自选（DIY）与装置 / 法术棋子不列（没有干员 / 头像 / 面板） | 点格子 → 棋子详情（压在看板上）；空态「还没读到棋子数据」/「这一档没有棋子」 |
-| ④ 悬赏 `bounty`（ADR-0040 + 0057） | `LiveBounty` + `bountyModel` + `302.specialPreparation` | 门控：`本回合有额外悬赏怪 \|\| 有候选卡 \|\| 处于悬赏档回合` 任一成立才画（不再有「浮窗态永远画」）。**时效**（ADR-0057 §2b / ADR-0087）：选卡阶段一过（`2 特训备战` → `3 备战`）选项就整组收，不等回合翻页；过了这一档最后一场（R3 → R4、R9 / R11 本回合）选卡与额外怪一起收，`bountyKeys` 清空；读不到当前回合时改按 `302` 的 `finTs`（选择截止 + 30 s）兜底。**「已选」那张卡**（§2c）在候选收起后继续挂到这一档收尾。`bountyNow`（内存）：`LiveBounty.extra` = 本回合额外加的怪，四维按该回合 `scaleAtRound`，`×N` 只在 `>1` 挂；悬赏选卡屏里不画（ADR-0195）。`bountyPicks`：`playersQueue[].choice` 的「谁选了第几张」。`bountyOffer`（抓包）：`302` 下发的 6 张卡（ADR-0061），`unitId` 查 `autochess_bounties.json`；一个悬赏都查不到的非悬赏档（R11 的装备 / 策略奖励）改由 `bountyOtherSlots` 画（ADR-0068）。**四段卡都用出怪卡那张卡**（`.st-*`，ADR-0102）：头像 28 + 名字 + 第二行小字（`本回合额外` / `已选 · 接下来两场` / 几场 / `装备 · 3 阶`）+ 右侧 `×N` + 2×2 四维；两列网格，描边区分「马上要打 / 自己选的 / 点不开」 | 点卡 → 详情卡（飞行路线在那儿）；收尾时清候选与这一档的状态 |
-| ⑤ 对局记录 `records`（ADR-0047） | `Records`（`RecBook`）+ `LiveSession` + `autochess_chesses` / `autochess_bands` | 标题行 开始 / 结束时间 + 种子 + 摘要；`lobbyPlayers` 单独画匹配阶段，不参与身份判定。每人一张可折叠卡（`playerViewsOf` / `collapsedOf`，自己第一且默认展开）：卡头 = **初始策略** + `最终血量/开局血量` + 漏怪；正文是**15 回合表**（回合 / 盟约 / 商店 / 漏 / 掉血），点一行展开布阵与备战区 —— `R#` + 换了的策略（`⇄`）+ 有成员的盟约（字形 + **层数**，服务端 `Records.bondLayers` 的 `stackCnt`；人数没读到时写 `?`；**激活的始终在前**，两段内按层数降序，ADR-0105）+ 未激活整条压暗到 40%（激活用正文白 + 强调色层数）+ 商店等级 ②布阵（**上阵的干员块**：头像 32 + 下方 2 个装备栏，空栏也画；「大丑」6 个，ADR-0106；上阵与否按站位 `pos > 0` 分（`0` = 没摆放、负数 = 整备区槽位，都算备战区），ADR-0107）③未装备（没装上的道具单独一排，在备战区干员上方）④备战区（`pos <= 0` 的干员，同一套块，身上的装备画在自己的栏里，ADR-0107）；**精锐干员金框**；另有悬赏归属 + 选卡流水。策略按 (回合, 玩家) 记 `band / skill`，导出压成变化点，只在变过时标 `⇄` | 点卡头折叠 / 展开；列表 / 详情两段视图（ADR-0065）；无记录画空态 |
+| ④ 悬赏 `bounty`（ADR-0040 + 0057） | `LiveBounty` + `bountyModel` + `302` 的候选段 | 门控：`本回合有额外悬赏怪 \|\| 有候选卡 \|\| 处于悬赏档回合` 任一成立才画（不再有「浮窗态永远画」）。**时效**（ADR-0057 §2b / ADR-0087）：选卡阶段一过（`2 特训备战` → `3 备战`）选项就整组收，不等回合翻页；过了这一档最后一场（R3 → R4、R9 / R11 本回合）选卡与额外怪一起收，`bountyKeys` 清空；读不到当前回合时改按 `302` 的 `finTs`（选择截止 + 30 s）兜底。**「已选」那张卡**（§2c）在候选收起后继续挂到这一档收尾。`bountyNow`（内存）：`LiveBounty.extra` = 本回合额外加的怪，四维按该回合 `scaleAtRound`，`×N` 只在 `>1` 挂；悬赏选卡屏里不画（ADR-0195）。`bountyPicks`：`playersQueue[].choice` 的「谁选了第几张」。`bountyOffer`（抓包）：`302` 下发的 6 张卡（ADR-0061），`unitId` 查 `autochess_bounties.json`；一个悬赏都查不到的非悬赏档（R11 的装备 / 策略奖励）改由 `bountyOtherSlots` 画（ADR-0068）。**四段卡都用出怪卡那张卡**（`.st-*`，ADR-0102）：头像 28 + 名字 + 第二行小字（`本回合额外` / `已选 · 接下来两场` / 几场 / `装备 · 3 阶`）+ 右侧 `×N` + 2×2 四维；两列网格，描边区分「马上要打 / 自己选的 / 点不开」 | 点卡 → 详情卡（飞行路线在那儿）；收尾时清候选与这一档的状态 |
+| ⑤ 对局记录 `records`（ADR-0047） | `Records`（`RecBook`）+ `LiveSession` + `autochess_chesses` / `autochess_bands` | 标题行 开始 / 结束时间 + 种子 + 摘要；`lobbyPlayers` 单独画匹配阶段，不参与身份判定。每人一张可折叠卡（`playerViewsOf` / `collapsedOf`，自己第一且默认展开）：卡头 = **初始策略** + `最终血量/开局血量` + 漏怪；正文是**15 回合表**（回合 / 盟约 / 商店 / 漏 / 掉血），点一行展开布阵与备战区 —— `R#` + 换了的策略（`⇄`）+ 有成员的盟约（字形 + **层数**，服务端层数；人数没读到时写 `?`；**激活的始终在前**，两段内按层数降序，ADR-0105）+ 未激活整条压暗到 40%（激活用正文白 + 强调色层数）+ 商店等级 ②布阵（**上阵的干员块**：头像 32 + 下方 2 个装备栏，空栏也画；「大丑」6 个，ADR-0106；上阵与否按站位 `pos > 0` 分（`0` = 没摆放、负数 = 整备区槽位，都算备战区），ADR-0107）③未装备（没装上的道具单独一排，在备战区干员上方）④备战区（`pos <= 0` 的干员，同一套块，身上的装备画在自己的栏里，ADR-0107）；**精锐干员金框**；另有悬赏归属 + 选卡流水。策略按 (回合, 玩家) 记 `band / skill`，导出压成变化点，只在变过时标 `⇄` | 点卡头折叠 / 展开；列表 / 详情两段视图（ADR-0065）；无记录画空态 |
 | ⑥ 内存转储 `debug`（ADR-0049） | `hudDebug.dumpOf({...})` | 战场底图（常规场地）+ 等宽文本（会话 / 状态 / 场景 / 4 人布阵与盟约 / 回合历史 / 漏怪 / 悬赏 / 出怪卡片 / 排期 / 旁路计数） | 块头「复制」+「盟约层数」探针（ADR-0047 §3.3）+「棋盘格」路线测试（ADR-0080）+ 机位档位（ADR-0083）；**常显在信息窗**（ADR-0091 §5） |
 
-详情卡 = 图鉴卡（`EnemySheet.vue`，从 actool 搬来、去掉登场 / 模型）：顶部信息框 / 能力 / 级别页签 + 12 项数值 / 天赋 · 技能原始参数（默认折叠） / 相关敌人。在信息窗里它和棋子详情是**同一种页**（ADR-0092 §9）：从应用栏下沿开始、铺满正文，头部 44 头像 + 名字 + 11px 副标题 + 右上 `‹ 敌人图鉴`；实况窗里是同一张卡的居中遮罩版（`inset: 0`）：**样式与图鉴页一致**（同一个 `EnemySheet`，头部 44 头像 / 11px 副标题 / 24px chip），只多一层深色底板（圆角 6、发丝边，去掉原来的通栏金线）；配色不追图鉴的浅色壳（ADR-0104）。`级别 N` 是图鉴原值；从当回合敌人 / 首领卡进来时页签末位多一个 `回合 N`（生命 / 攻击乘当回合加成，首领生命走 `bossInfoDict[].bloodDataDict[mode]`），默认停在这一页；图鉴入口没有这一页（ADR-0088）。路线块 `detailRouteVisible`：图鉴入口的不画；本局首领永远有；悬赏怪只有飞行那只走 `bountyHostRoute`；其余只有 `needsRouteMap(motion) === "FLY"` 才出现。一条一行一色，有战场且标定过 → 叠在 910×512 底图（单应变换），否则网格；首领关 14/15 的地图跟本局首领走。
+详情卡 = 图鉴卡（`EnemySheet.vue`，从 actool 搬来、去掉登场 / 模型）：顶部信息框 / 能力 / 级别页签 + 12 项数值 / 天赋 · 技能原始参数（默认折叠） / 相关敌人。在信息窗里它和棋子详情是**同一种页**（ADR-0092 §9）：从应用栏下沿开始、铺满正文，头部 44 头像 + 名字 + 11px 副标题 + 右上 `‹ 敌人图鉴`；实况窗里是同一张卡的居中遮罩版（`inset: 0`）：**样式与图鉴页一致**（同一个 `EnemySheet`，头部 44 头像 / 11px 副标题 / 24px chip），只多一层深色底板（圆角 6、发丝边，去掉原来的通栏金线）；配色不追图鉴的浅色壳（ADR-0104）。`级别 N` 是图鉴原值；从当回合敌人 / 首领卡进来时页签末位多一个 `回合 N`（生命 / 攻击乘当回合加成，首领生命走 `bossInfoDict[].bloodDataDict[mode]`），默认停在这一页（这一页的白值先吃关卡覆盖，被覆盖的格子标 `*`、表下写明来源，ADR-0205）；图鉴入口没有这一页（ADR-0088）。路线块 `detailRouteVisible`：图鉴入口的不画；本局首领永远有；悬赏怪只有飞行那只走 `bountyHostRoute`；其余只有 `needsRouteMap(motion) === "FLY"` 才出现。一条一行一色，有战场且标定过 → 叠在 910×512 底图（单应变换），否则网格；首领关 14/15 的地图跟本局首领走。
 
 ### 1.5 尺寸、位置与焦点
 
@@ -142,18 +142,16 @@ netsniff::spawn_auto（每 1.5s 一拍，Rust 一条线程）
         （内存还在 2/3/4/5/6/100~103 → 判为误判，IgnoreEnded，继续扫）
 
 memrounds::start(force)
-  ├─ force=false：上一轮对象还活着 → 只核类指针，不扫堆（快路）
-  ├─ force=true ：扫堆 5GB 找字符串锚点 → 按对象头分组 → 选一组 → Cache
+  ├─ force=false：上一轮对象还活着 → 只确认身份，不扫堆（快路）
+  ├─ force=true ：按锚点扫一次 → 按对象身份分组 → 选一组 → Cache
   └─ 0.5s 一拍 poll：
-       指针链优先（`AutoChessBattleSceneData` 根：`sceneGameData@0x10` / `roundEnemyData@0x20` /
-        `sceneStateData@0x28` / `playerRunTimeData@0x30`，每个 module 再取 `data@0x18`）
-        ↳ 链失效才退回扫堆对象（对象头校验 + 身份闸门）
+        沿本局对象链读取（根对象 → 各模块数据）；链失效才退回扫堆（对象头校验 + 身份闸门）
         写 Snapshot（整份）→ 变了才 emit("rounds-update")
 ```
 
 - **同一拍读全**：`rounds`（15 回合排期）/ `status`（阶段 / 回合 / 倒计时 / 4 人 / 漏怪 / 自战）/ `scene`（禁用盟约 / 首领 / 自位 / 种子）/ `bounty`（应出 / 悬赏额外 / 机变候选 / 选卡）/ `battlefield`（`LevelData.levelId` 的 `_mNN`）/ `records` / `session`。
-- **结算**：`state ∈ {7,8}` 第一拍 → `RecBook` 落 `matches/match-*.json`；写成功 → `Poll::Done` → `phase = done` + `endedSeq += 1` + **清空快照**（只留 `session`）；同一 `seed` 只收一次工（`DONE_SEED` + `saved-seeds.tsv`）。
-- **退化路径**：抓包起不来（`stats().last_error` 非空）时 `show_hud` 退回「打开 HUD 就开扫」。**四维采样**：`lib.rs` setup 里自动起（发行版也起），每 ~2.5 s 采一次敌方四维、带 `enemyStatsRound`、写 `enemy-stats/*.jsonl`；读数**不上屏**，只在对不上图鉴 × 加成时写一行 `[enemy-stat]` 进 `app.log`（ADR-0101）。
+- **结算**：`state ∈ {7,8}` 第一拍 → `RecBook` 落 `matches/match-*.json`；写成功 → `Poll::Done` → worker 返回 `Done(Settled)` → 线程外层 `snapshot::finished`（`phase = done` + `endedSeq += 1` + **清空运行时**，只留 `session`）；中途退出 / 扫到已落盘局走同一个 `finished`，只差 `note` 与 `scannedMs`；同一 `seed` 只收一次工（`DONE_SEED` + `saved-seeds.tsv`）。落盘决定 / 文件名 / JSON 模型在 `settlement.rs`（ADR-0214）：`RecBook` 锁内只做 `observe`，同步读称号和写文件在锁外，保存认领防重复写。
+- **退化路径**：抓包起不来（`stats().last_error` 非空）时 `show_hud` 退回「打开 HUD 就开扫」。**四维采样**：`lib.rs` setup 里自动起（发行版也起），每 ~2.5 s 采一次敌方四维、带 `enemyStatsRound`、写 `enemy-stats/*.jsonl`；读数**不上屏**，只在对不上「图鉴 / 覆盖值 × 加成」时写一行 `[enemy-stat]` 进 `app.log`（ADR-0101 / 0205）。
 
 ### 2.3 识别（OCR）——已下线
 
@@ -184,12 +182,12 @@ memrounds::start(force)
 | 产物 | 位置 | 谁写 | 谁读 |
 |---|---|---|---|
 | `config.json` | `%APPDATA%\com.arknights.strongholdhud\` | `save_config` / `save_hud_run` / `save_stage_calibrations` / `save_chess_bonus` / 位置与尺寸落盘线程 | 所有窗口启动时 |
-| `matches/match-<本地时间>-<seed>-<addr>.json` | 同上 `/matches/` | `save_match_json`（结算第一拍，一局一次） | 对局历史（ADR-0065） |
+| `matches/match-<本地时间>-<seed>-<addr>.json` | 同上 `/matches/` | `settlement::observe` 判定 + `write_match_plan`（结算第一拍，一局一次；ADR-0214） | 对局历史（ADR-0065） |
 | `matches/saved-seeds.tsv` | 同上 | 落盘后追加 `seed<TAB>路径` | 下一局判「是否已落过盘」 |
 | `netsniff/scene.json` | 同上 `/netsniff/` | 采集端（收到 300/802 写，结束时删） | `snapshot()`、自动编排 |
 | `netsniff/ended.json` | 同上 | 采集端（判结束时写，新局删） | 自动编排、前端清场、`lib.rs` 启动清理 |
 | `netsniff/stats.json` | 同上 | 采集端每 10s | `net_state`、`game_alive_within` |
-| `netsniff/bounty.json` | 同上 | 采集端（`302.specialPreparation` 有候选时写、`332` 增量改；新 `300` / 结束时删） | `net_state` 的 `bounty` |
+| `netsniff/bounty.json` | 同上 | 采集端（`302` 的候选段 有候选时写、`332` 增量改；新 `300` / 结束时删） | `net_state` 的 `bounty` |
 | `netsniff/300-<unix>.json` / `300-raw-*.bin` / `802-last.bin` / `match-recent.json` / `events.log` | 同上 | 采集端 | 人工取证 |
 | `app.log` | app data 根 | `log_line` / `log_boot` | 人工取证 |
 
@@ -198,12 +196,12 @@ memrounds::start(force)
 | 事实 | ① 抓包 `300` / `302` | ② 内存 | 单一来源 |
 |---|---|---|---|
 | 本局 3 类特训 | `enemyTypes` | 从 15 回合排期凑（要齐 3 个） | — |
-| 首领 / 隐秘核心 | `bossId` / `hiddenBossId` | `SceneGameData` | — |
-| 禁用盟约 | `bannedBonds`（10 条） | `SceneGameData.bannedBonds` | — |
+| 首领 / 隐秘核心 | `bossId` / `hiddenBossId` | 本局场景对象 | — |
+| 禁用盟约 | `bannedBonds`（10 条） | 本局场景对象里的禁用盟约 | — |
 | 本局战场 | `stageId` 的 `_mNN` | `LevelData.levelId` 的 `_mNN` | — |
-| 模式 | `modeId` | `SceneGameData.modeId` | — |
-| 悬赏 6 张候选卡 | `302.specialPreparation.slots[].unitId`（ADR-0061） | —（本季客户端镜像 `options` 是空壳） | 抓包 |
-| R11 的装备 / 策略奖励 | `302.specialPreparation`（`allybuff_select_*` / `hardbuff_select_*`） | — | 抓包 |
+| 模式 | `modeId` | 本局场景对象里的模式 | — |
+| 悬赏 6 张候选卡 | `302` 的候选段（6 项）（ADR-0061） | —（本季客户端镜像 `options` 是空壳） | 抓包 |
+| R11 的装备 / 策略奖励 | `302` 的候选段（`allybuff_select_*` / `hardbuff_select_*`） | — | 抓包 |
 | 禁用干员 | `players[].bannedUnits` | 没有直接字段 | 抓包 |
 | 排期 / 阶段 / 记录 / 悬赏归属 | — | — | 内存 |
 
@@ -218,9 +216,11 @@ memrounds::start(force)
 
 | 产物 | 形状 | 产生 → 消费 | 生命周期 |
 |---|---|---|---|
-| `Snapshot` | phase / running / elevated / pid / classAddr / scannedMs / rounds / status / scene / bounty / battlefield / records / session / lobbyPlayers / enemyStats* / endedSeq / error / note | `memrounds::poll` 整份替换 → `rounds_state`、`rounds-update`、自动编排 | 全局单例，进程级 |
+| `Snapshot` | phase / running / elevated / pid / classAddr / scannedMs / rounds / status / scene / bounty / battlefield / records / session / lobbyPlayers / enemyStats* / endedSeq / error / note | `memrounds::poll` 整份替换 → `rounds_state`、`rounds-update`、自动编排；生命周期转换 / 排期冻结在 `snapshot.rs`（ADR-0213） | 全局单例，进程级 |
+| `WorkerEnd` / `DoneKind` | `Stopped` / `Done(Settled \| Abandoned \| AlreadySaved)` | `memrounds::worker` 返回 → 线程外层唯一一次 `snapshot::finished` | 每局一次 |
 | `Cache` | 对象地址 + 类指针 + 静态玩家 + 区段提示 | `scan` → `poll` | 跨拍；换局重扫时替换 |
-| `RecBook` | 每 (回合, 玩家) 最后一拍 + 漏怪流水 + 悬赏归属 + 选卡 + `LiveSession` + `saved_path` + `seed` | `poll` 每拍 `absorb` → `Records` / `session` / 落盘 | 活过收起 HUD；换局重置 |
+| `RecBook` | 每 (回合, 玩家) 最后一拍 + 漏怪流水 + 悬赏归属 + 选卡 + `LiveSession` + `saved_path` + `save_claim` + `seed` | `poll` 每拍 `absorb` → `Records` / `session` / 落盘 | 活过收起 HUD；换局重置 |
+| `SaveDraft` / `MatchDocument` | 结算判定要写之后的核心数据 / 一局 JSON 的强类型模型 | `settlement::observe` → `SaveDraft::plan`（时钟 + 环境）→ `write_match_plan`（ADR-0214） | 每局一次 |
 | `NetScene` / `NetStats` / `ended_at` | 见 `liveRounds.ts` | 采集线程写文件、Rust 读 → `net_state`、自动编排、debug | 一局 |
 | `HudState` | visible / hotkeyToggle | `hud_state` → 自检 | 实时 |
 | `LAST_CONTENT_H` / `INFO_W` / `INFO_H` | 三个 `AtomicU64`（`f64` 位模式） | `resize_hud` / `Resized` → `plan_hud` / `plan_info` | 进程级 |
@@ -240,6 +240,10 @@ memrounds::start(force)
 ### 3.3 前端派生（视图产物，computed）
 
 内核函数直接给出：`statusHead` / `statusCards` / `counters` + `doneOf` / `bondGroups` + `bondsReady` / `dexTypes` + `bossDexGroups` / `bountyNow` + `bountyPicks` + `bountyOffer` / `recViews` 系列 / `debugText` / `detail` 系列。
+
+输出投影走 `hudOutput.ts`（ADR-0210）：`createOutputProjection()` 的 `record()` / `live()` 两个入口给出首领段、记录页「我方输出」与实况输出卡的行；`HudApp` 的 `bossRoundViews` / `bossOutputByRound` / `liveOutputRows` 等只是薄 computed。投影器每个窗口各持一个（跨拍的 `outputGuard` 基线在实例里），棋子解析与 `recordOutputTotal` 由调用方传入。实况输出卡只留自己的干员（队友行过滤，ADR-0216）；本拍 `status.bossHits` 为空时按显示回合用 `records.bossHits` 回退，备战 / 结算仍守住上一场首领的「对领袖」。
+
+棋子身份走 `chessIdentity.ts`（ADR-0211）：`createChessResolver({ charChesses, trapChesses, operators, players })` 的 `chessById` / `chessByIdent` / `charName`；`playerViewsOf`、`hudOutput` 的投影器与 `hudDebug` 都收这个 resolver，`RecLook` 只剩盟约 / 策略 / 敌人。DIY 的 `_a` / `_b` 归一与名字回退都在内核里。
 
 分组由 `hudSections.ts` 的 `groupOfLabel(label)` / `showsIn(group, id)` 给出：`hud` → `live`，其余 → `info`（认不出时按 `info`，那是不穿透、至少点得到的一面）。
 
@@ -262,13 +266,14 @@ src/main.ts ──按 window label 挂载──→ components/HudApp.vue（两�
 HudApp.vue ─→ api.ts / configStore.ts（@tauri-apps/api + config）、browserPreview.ts、
               hudSections.ts（块台账 + 两组划分）、hudModel.ts（HudRun 内核）、
               liveRounds.ts（内存快照解释）、hudStatus.ts（状态块）、hudRecords.ts（记录块）、
-              hudDebug.ts（转储文本）、bountyModel.ts（悬赏文案）、autochessScale.ts（四维加成）、
+              hudOutput.ts（输出投影，ADR-0210）、chessIdentity.ts（棋子身份，ADR-0211）、
+              hudDebug.ts（转储文本）、bountyModel.ts（悬赏文案）、autochessScale.ts（四维加成）、enemyOverrides.ts（关卡覆盖值）、
               autochessUiIcons.ts、textMatch.ts、components/HudIcon.vue
 packages/sph-kit/src/ ──→ @kit/*：data / dataTypes / mapModel / bondModel / enemyModel /
               homography / utils / components{EnemyAvatar, RichText}.vue
 ```
 
-**纪律**：`hudModel` / `hudStatus` / `hudRecords` / `hudDebug` / `hudSections` / `liveRounds` 都是**纯内核**（不 import DOM、不 import Tauri、不读写配置），`HudApp.vue` 只接线 + 画模板；所以 `verify_hud.mjs` 能直接 import 内核跑断言，不用起浏览器。
+**纪律**：`hudModel` / `hudStatus` / `hudRecords` / `hudOutput` / `chessIdentity` / `hudDebug` / `hudSections` / `liveRounds` 都是**纯内核**（不 import DOM、不 import Tauri、不读写配置），`HudApp.vue` 只接线 + 画模板；所以 `verify_hud.mjs` 能直接 import 内核跑 fixture，不用起浏览器。`liveRounds` / `hudStatus` 链上的 `@kit/*` 与无扩展名相对导入由 `scripts/verify_ts_loader.mjs` 解析（ADR-0215）；Rust 内核的行为由 `cargo test --lib` 守。
 
 ### 4.2 Rust 模块依赖
 
@@ -276,8 +281,15 @@ packages/sph-kit/src/ ──→ @kit/*：data / dataTypes / mapModel / bondModel
 lib.rs（setup / commands / events；`log_line` / `win_of` 在这里）
   ├─ hud.rs ────────→ config.rs（hudPos / hudInfoPos / hudInfoSize / 标定）、
   │                   netsniff（stats().last_error：决定退化路径）、memrounds（snapshot_now().running）
-  ├─ memrounds.rs ──→ win.rs（提权 / 进程与读写句柄）、config.rs（落盘时读 hud_run）、
-  │                   netsniff.rs（game_alive_within：判「对局连接还活着」）
+  ├─ memrounds.rs ──→ snapshot.rs（Snapshot 生命周期转换 / 排期冻结，ADR-0213）、
+  │                   settlement.rs（结算决定 / 对局文件，ADR-0214）、
+  │                   win.rs（提权 / 进程与读写句柄）、config.rs（落盘时读 hud_run）、
+  │                   netsniff.rs（game_alive_within：判「对局连接还活着」）、
+  │                   memread.rs（List / Dictionary 读取；字节源 seam，ADR-0212）
+  ├─ snapshot.rs ───→ memrounds.rs（Snapshot 类型与排期展示归一函数；ADR-0213）
+  ├─ settlement.rs ─→ memrounds.rs（Records / 场景 / 状态类型）、netsniff.rs（NetScene）
+  ├─ history.rs ────→ settlement.rs（settle_of_json / trophy_of_json；ADR-0214）；
+  │                   外部：%APPDATA%/matches/*.json
   ├─ netsniff.rs ───→ memrounds.rs（start / stop / live_state / snapshot_now）；
   │                   外部：%APPDATA%/netsniff/*.json（采集线程写、下一进程接着读）
   ├─ overlay.rs ────→ 游戏窗口几何 + `hud-overlay`（ADR-0071）
@@ -286,6 +298,10 @@ lib.rs（setup / commands / events；`log_line` / `win_of` 在这里）
 ```
 
 `memrounds ↔ netsniff` 是**双向**的（Rust 模块内允许）：编排线程要看内存阶段，内存循环要看「对局连接还活不活」；两边只交换「一个数」或「一个动作」，不共享状态结构。
+
+`memrounds ↔ snapshot` 也允许双向：`Snapshot` 类型与排期展示归一函数留在 `memrounds`，生命周期转换与冻结逻辑在 `snapshot.rs`；调用点只经 `snapshot` 的转换函数改字段，清空策略只学一次。
+
+`memrounds ↔ settlement` 同样双向：`settlement` 复用 `memrounds` 的 `Records` / `LiveScene` / `LiveStatus` 类型，`memrounds` 只调它的 `observe` / `plan`；文件、锁、时钟、称号与探针仍在 `memrounds`。`history` 只依赖 `settlement` 的结算 / 奖杯 JSON 派生。
 
 ### 4.3 命令契约（前端 → Rust）
 
@@ -334,7 +350,10 @@ Rust 侧不用动：`hud.rs` 只认窗口，不认块。窗口数量也不动（
 
 - 抓包依赖 **管理员**（raw socket + `SIO_RCVALL`，ADR-0171）；起不来时内存那条仍在（退化路径），但开局常量会是空的。独占全屏游戏会盖住 HUD（Windows 呈现链），窗口化 / 无边框才可见。
 - 三个窗口都挂 Vue：任何「挂载就干活」的逻辑都会 ×3（抓包 / 扫描开关都在 Rust 且幂等）；新增此类逻辑前先问「两个窗口同时跑会怎样」。`hud-overlay` 挂 `StageOverlay`，它只收 `route-overlay` 事件、不读静态数据包。
-- `HudApp.vue` 约 6400 行，视图与接线在一个文件里，再加一块之前先看能不能落成内核函数。
+- `HudApp.vue` 约 10,400 行，视图与接线在一个文件里，再加一块之前先看能不能落成内核函数；输出投影抽在 `hudOutput.ts`（ADR-0210）、棋子身份抽在 `chessIdentity.ts`（ADR-0211），新口径优先往内核加，不要把规则写回 computed。
+- 验证分工（ADR-0215）：JS 纯内核（输出 / 身份 / 记录 / 快照状态）由 `verify_hud` 直接 import 跑 fixture；Rust Snapshot / settlement / memrounds 的行为由 `cargo test --lib` 守；`verify_hud` 的源码正则只留接线、窗口、配置 / 类型、模板 / CSS 与 Rust 取数偏移。enemyModel / bondModel 仍依赖数据包：有数据跑行为，无数据保留源码 / 接线兜底。
+- 内存快照的清场 / 收尾维护一份字段表，排期冻结与当前回合权威行覆盖只在 `snapshot.rs`（ADR-0213）；新增对局字段时先归到那张表，再改 `memrounds` 的读取点。
+- 结算要写什么、文件名和 `matches` JSON 的键只在 `settlement.rs`（ADR-0214）；`memrounds` 的 adapter 只提供记录 / 场景 / 状态、时钟、称号、文件和探针，`history` 的摘要 / 详情复用同一份结算与奖杯派生。
 
 
 

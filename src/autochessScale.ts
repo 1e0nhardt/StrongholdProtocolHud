@@ -379,22 +379,43 @@ export function compactStat(v: number): string {
 }
 
 /**
+ * 关卡对某只敌人四维的**静态覆盖**（`enemyDbRefs[].overwrittenData.attributes`）。
+ *
+ * 值就是白值本身，不是倍率：先换掉这一格，再乘上 `EnemyScale`。表在 `src/enemyOverrides.ts`
+ * （数据来源与实测交叉验证见那边）。缺字段 = 这一格不覆盖。
+ */
+export interface StatOverride {
+  hp?: number;
+  atk?: number;
+  def?: number;
+  res?: number;
+}
+
+/**
  * 按倍率缩放图鉴四维：生命 / 攻击缩放，防御 / 法抗**不动**（表里没有这两行）。
  *
  * 舍入用**银行家算法**（`roundHalfEven`，见上）：正好 `.5` 的格子按偶数取，而不是一律进位。
  * 这条口径要和游戏 / 服务端一致 —— 差 1 会被 debug 括号里的内存实测值抓到。
+ *
+ * `over` 是关卡 / 模式对四维的静态覆盖（ADR-0205）：**先覆盖白值、再乘倍率**。
+ * 顺序反了就会把覆盖当倍率乘（队长 24000 会变成 24000 × 10.3637 × 2.4）。
  */
 export function scaledStats(
   lv: { maxHp: number; atk: number; def: number; magicResistance: number } | null | undefined,
   scale: EnemyScale | null,
+  over?: StatOverride | null,
 ): { hp: number; atk: number; def: number; res: number } | null {
   if (!lv) return null;
-  const hp = scale && !scale.blank ? lv.maxHp * scale.hp : lv.maxHp;
-  const atk = scale && !scale.blank ? lv.atk * scale.atk : lv.atk;
+  const baseHp = over?.hp ?? lv.maxHp;
+  const baseAtk = over?.atk ?? lv.atk;
+  const baseDef = over?.def ?? lv.def;
+  const baseRes = over?.res ?? lv.magicResistance;
+  const hp = scale && !scale.blank ? baseHp * scale.hp : baseHp;
+  const atk = scale && !scale.blank ? baseAtk * scale.atk : baseAtk;
   return {
     hp: roundHalfEven(hp),
     atk: roundHalfEven(atk),
-    def: roundHalfEven(lv.def),
-    res: roundHalfEven(lv.magicResistance),
+    def: roundHalfEven(baseDef),
+    res: roundHalfEven(baseRes),
   };
 }

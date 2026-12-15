@@ -23,8 +23,8 @@ R3 P3  enemy_10162_mnctpt   token=true   ← 界面上带「召唤」
 
 两份来源对同一只怪的 `isToken` 看法不同：
 
-- **服务端**流水（`status+0x58`，`AutoChessBattleEscapedEnemyInfo.isToken@0x24`）说 `true`；
-- **客户端**流水（`HelpBattleData.escapedEnemyInfos`，`EscapedEnemyInfo.isToken@0x2C`）说 `false`。
+- **服务端**流水（服务端状态对象里的漏怪流水，服务端的召唤标记）说 `true`；
+- **客户端**流水（客户端漏怪流水，客户端的召唤标记）说 `false`。
 
 旧去重键是 `(归属, 实例号, token, 敌人名)`，token 参与身份 → 同一只怪被记成两条。
 `Records.bounties` 里 R3 P3 的悬赏怪正好是 `enemy_10162_mnctpt` —— 这条 `token=true` 的

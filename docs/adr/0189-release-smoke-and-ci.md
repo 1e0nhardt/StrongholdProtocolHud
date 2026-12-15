@@ -5,6 +5,9 @@
 > 跑与 dev 同一套 CDP 冒烟；另加一条 Windows CI，跑类型 / 结构断言 / 文档索引 / Rust 单测
 > —— 发行包与冒烟留在本地发版清单里，因为数据包 76 MB 不入库。
 
+> **注（2026-12-15，ADR-0215）**：CI 步骤不变；`verify_hud` 的纯内核行为改为 fixture 直接
+> import，Rust Snapshot / 排期行为由本条已列的 `cargo test --lib` 守。
+
 ## 1. 为什么
 
 现状有三个洞：

@@ -14,22 +14,23 @@
 //!                 count@0x24, round@0x28 }`
 //!   `enemyType` 是 **1 起**下标，顺序取自数据 `specialEnemyRandomTypeDict` 的 key 序
 //!   （1 SPECIAL、2 FLY、3 TIMES、4 ELEMENT、5 DOT、6 INVISIBLE、7 REFLECTION、8 CRITIC、9 REBORN）。
-//!   `dump.cs` 里的 `AutoChessSpecialEnemyType` 是**旧顺序**，不能用。
+//!   旧的类型枚举顺序不可用。
 //!
-//! 读法（两步扫一次，之后只点读）：
-//!   ① 在 GC 堆（`MEM_PRIVATE`）里找 UTF-16 的 `enemy_` 字面量 → il2cpp `String` 对象首址
-//!      （字符串数据在对象内 `+20` 字节处）；
-//!   ② 在同一个堆区里找**取值等于某个 String 首址**的 8 字节槽 —— 那就是某个对象的 `enemyKey`，
-//!      对象首址 = 槽地址 − 0x18；按**对象头（class pointer）分组**，只留「只数几乎都在 1~5、
-//!      覆盖 ≥3 个回合」的那一组（那就是出怪表本身，别的组是编辑器 / 其他模式留下的同形对象）；
-//!   ③ 之后每 500 ms 只读这一百来个对象的 0x30 字节，回合 / 只数一变就推送。
+//! 读法（ADR-0208）：
+//!   ① 开局 `LoadingReadyUp` 协议对象（`ProtocolRegistry` 缓存）里的 `roundEnemies`
+//!      就是本局 15 回合整表（`List<AutoChessBattleRoundEnemyInfo>`），一次读全；
+//!   ② 当前回合用服务端 `AutoChessBattleSceneStatus.roundEnemies@0x30` 校验它属于本局，
+//!      并覆盖当前回合（链上 `SceneRoundEnemyData` 作兜底）；
+//!   ③ 整局宿主没拿到时只展示当前回合权威行，不再从堆里扫同类行 / 多拍累计。
+//!
+//! 扫堆仍然用于定位状态对象 / 场景 / 本局信息 / 记录板（ADR-0137），但不再参与排期。
 //!
 //! ⚠️ **绝不写游戏内存、不注入、不挂钩子**：只有 `VirtualQueryEx` / `ReadProcessMemory` 两条只读 API。
 //! ⚠️ 游戏是 High 完整性跑的，Medium 进程 `OpenProcess` 会被拒 —— 所以这条链路要求本进程是管理员
 //!    （清单 `requireAdministrator` + `main.rs` 的启动闸，ADR-0182）；被拒时状态停在 `error` 并写明原因。
 //! ⚠️ 偏移按客户端构建变：进局前先比一遍**构建指纹**（`build_check`，ADR-0183），明确不一致就不开扫。
 //!
-//! 这个模块**不认「现在是第几回合」**：它给的是整局排期，当前回合仍是用户自己在 HUD 上点的。
+//! 当前回合号取自服务端 `AutoChessBattleSceneStatus.round`，HUD 只读不猜。
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,8 +47,6 @@ const STR_HEADER: u64 = 20;
 const KEY_OFF: u64 = 0x18;
 /// 点读节拍。
 const POLL_MS: u64 = 500;
-/// 连续几次点读到「整表空」就认为换局了、重新扫（500 ms × 6 ≈ 3 s）。
-const EMPTY_POLLS_BEFORE_RESCAN: u32 = 6;
 /// 「阶段截止时刻停在这么久以前」= 这个状态对象是旧的。
 ///
 /// 一个还在打的阶段，截止时刻永远在往后走；停在 5 分钟以前的对象只可能是上一阶段 / 上一局留下来的
@@ -65,7 +64,7 @@ const MODE_NEEDLE: [u8; 10] = [b'm', 0, b'o', 0, b'd', 0, b'e', 0, b'_', 0];
 /// `enemyType` 里「SPECIAL 特异」的下标（模块头：1 SPECIAL / 2 FLY / …）。
 ///
 /// 只有两处语义依赖它：同一回合里「SPECIAL 串场」的行不参与类型投票（ADR-0056 §5），
-/// 以及累计排期时不再接受与本回合主类型不同的行。
+/// 以及展示归一（`display_round_of`）只留主类型的行。
 const SPECIAL_KIND: i32 = 1;
 
 /// ③ 「策略」字符串前缀：`StaticScenePlayerData.bandId` 一定以它开头（ADR-0047）。
@@ -99,7 +98,7 @@ pub struct LiveRound {
 ///     「本回合首次出现的指针」且 `hp > 0` 的对象，尸体与上一局残留一概不要；
 ///   · 不同回合的同一只敌人倍率不同（跟着出生回合走），所以必须带上 `enemy_stats_round`；
 ///   · `maxHp` 读数有 ±1 抖动（定点取整），别拿它去反推倍率。
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveEnemyStat {
     /// 敌人 id（`enemy_1116_liprr`）
@@ -140,7 +139,9 @@ pub struct LiveLobbyPlayer {
 }
 
 /// 一次识别的对外状态（Rust `rounds_*` 命令与 `rounds-update` 事件共用这一份形状）。
-#[derive(Clone, Debug, Default, Serialize)]
+///
+/// 生命周期转换（换局 / 收尾 / 清场 / 停止）与排期冻结在 `snapshot.rs`（ADR-0213）。
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     /// `idle`（没在跑 / 没找到表）· `scanning`（正在扫堆，约 2~5 s）· `live`（已经在点读）
@@ -151,7 +152,7 @@ pub struct Snapshot {
     /// 本进程是否已提权（读游戏内存的前提）
     pub elevated: bool,
     pub pid: Option<u32>,
-    /// 选中的那一组对象的 class pointer（`0x...`，诊断用；每次运行都不同）
+    /// 本局场景 / 状态 / 本局信息的 class pointer（`0x...`，诊断用；每次运行都不同）
     pub class_addr: Option<String>,
     /// 服务端状态对象地址（AutoChessBattleStatusDataModel）：采样线程靠它取 Scheduler，serde(skip) 不上屏。
     #[serde(skip)]
@@ -164,12 +165,12 @@ pub struct Snapshot {
     /// 回合号 → 这一回合的出怪行（1~15）
     pub rounds: BTreeMap<u32, Vec<LiveRound>>,
     /// 这份 `rounds` 属于哪一局（`SceneGameData.stageSeed`；0 = 还没认出来）。
-    ///
-    /// 用户 2026-11-30：「每回合出怪还是不稳定，特别是前几个回合」。前几个回合恰恰是
-    /// `stageSeed` 还没读出来的那几拍 —— 以前「同一局」判据要求 **两边 seed 都非 0 且相等**，
-    /// 于是 R1~R4 每一拍都被判成「换局」、把累计排期整份换掉，看板就跟着抖。
-    /// 现在 0 表示「还不知道」，按同一局继续累计；只有**两个非 0 且不同**才换局。
+    /// seed 变了就解除整局表冻结；表内容本身由当前回合 auth 校验，不靠 seed。
     pub rounds_seed: i32,
+    /// 排期是否已从 `AutoChessBattleSceneLoadingReadyUp.roundEnemies` 一次定稿（本局；ADR-0208）。
+    /// 冻结后只有当前回合的服务端权威行可以覆盖；`serde(skip)` 不上屏。
+    #[serde(skip)]
+    pub rounds_frozen: bool,
     /// **战场状态**（阶段 / 回合 / 倒计时 / 各玩家 / 漏怪）。ADR-0043
     pub status: Option<LiveStatus>,
     /// **本局场景数据**（禁用的盟约 / 首领 / selfIndex）。准备阶段就有；ADR-0045
@@ -228,6 +229,11 @@ pub struct LivePlayer {
     pub connect: bool,
     /// `AutoChessPlayerGameStateType`
     pub state: i32,
+    /// **服务端统计的「玩家对领袖伤害」**（`AutoChessBattlePlayerRuntimeInfo.bossDamage@0x34`）。
+    ///
+    /// 这是服务端自己给每位玩家算的对领袖总伤害（含它认为属于你的全部来源），
+    /// 比「榜单前三」全、比客户端表准 —— 首领回合用它当团队合计（ADR-0204 §16）。
+    pub boss_damage: i32,
 }
 
 /// 一名干员对领袖造成的伤害（`AutoChessBossDamageDataItemModel`，2026-11-24 客户端新增）。
@@ -243,6 +249,31 @@ pub struct LiveBossDamageRow {
     pub chess: i32,
     /// 对领袖造成的伤害（累计到这一拍）
     pub damage: i64,
+}
+
+/// **上行算出来的「每棋子对领袖伤害」**（ADR-0204 §9）。
+///
+/// 来源是客户端每帧发给服务端的 step action（协议 `341`）里 `operate == 3` 的那些
+/// `[伤害, attackerInstId, damageSrc, playerIndex]`。`inst` 就是布阵里的 `chess[].inst`，
+/// 所以能直接落到具体棋子 / 干员 —— 而且**不截断**（榜单只留前三），`by_src` 还能把
+/// 「没有施放者的伤害」（`NOSOURCE_CHAR`）单独拎出来。
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveBossHit {
+    /// 打出这一击的玩家（1~4）
+    pub player: i32,
+    /// 棋子实例号（布阵 `chess[].inst`，同一局内唯一）
+    pub inst: i32,
+    /// 对领袖的累计伤害
+    pub damage: i64,
+    /// 命中次数
+    pub hits: i64,
+    /// 按伤害来源分桶：`[UNKNOWN, CHAR, TRAP, NOSOURCE_CHAR]`
+    pub by_src: [i64; 4],
+    /// 单次最大的一击
+    pub max_hit: i32,
+    /// 每击伤害直方图（16 桶，边界见 `netsniff::HIT_EDGES`）
+    pub buckets: [u64; 16],
 }
 
 /// 一位玩家对领袖造成的伤害（客户端 `ScenePlayerData.bossDamageRatio@0x54`）。
@@ -298,6 +329,13 @@ pub struct LiveCharOutput {
     /// PURE / HEAL / ELEMENT`。客户端按这个顺序往同一个 `List<float>` 里累加，所以下标即枚举值。
     /// 空 = 这一拍没读到 / 还是空表（战斗刚开的那几拍表在、但每桶都是 0，也按空处理）。
     pub by_type: Vec<f32>,
+    /// **其中来自召唤物 / 装置的伤害**（`token_*` / `trap_*` 行并回这名干员的那部分，ADR-0203）。
+    ///
+    /// `charAdvancedStats` 是**按实体**记的：召唤物（`token_10009_weedy_cannon` 这种）和
+    /// 装置（`trap_*`）各占一行，键不是干员。`damage` 已经把这部分并进来，这里单独留一份
+    /// 供悬停写「含召唤物 X」；`0` = 这名干员这一场没有召唤物 / 装置参与。
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub summon: f64,
 }
 
 /// **战场状态**：一局对局当下的「阶段 / 回合 / 倒计时 / 玩家 / 漏怪」。
@@ -347,6 +385,16 @@ pub struct LiveStatus {
     /// 游戏面板的百分比 = `damage / 总生命`，所以这里取「本回合见到的最大值」当分母：
     /// `bossHp` 是**当前剩余**，只减不增，第一次读到的那一拍就接近满血。
     pub boss_hp: i32,
+    /// **领袖血条**：剩余比例（`BossBattleRoundStatus.bossHpRatio@0x1c`，0~1；`-1` = 没读到）。
+    ///
+    /// 这一格是**服务端同步下来的血条**，和面板上每行百分比共用同一个分母；它不区分谁打的，
+    /// 只回答「一共打掉了多少」，回答不了「谁打的」（ADR-0204 §4）。空/负数 = 不是首领回合。
+    pub boss_hp_ratio: f32,
+    /// **上行算出来的「每棋子对领袖伤害」**（ADR-0204 §9）：`operate == 3` 的 step action 累加。
+    ///
+    /// 与 `boss_damage`（榜单前三）互补：这份**不截断**、还带 `by_src`，能落到具体棋子。
+    /// 空 = 这一回合没收到（非首领回合 / 抓包没起）。
+    pub boss_hits: Vec<LiveBossHit>,
     /// **每位玩家**对领袖造成的伤害（`ScenePlayerData.bossDamageRatio`，ADR-0116 §4）。
     ///
     /// 空 = 不是首领回合 / 没读到；比例读不到时前端不画这一行。
@@ -560,31 +608,6 @@ pub struct LiveSession {
     pub seed: i32,
 }
 
-/// 阶段 → 会话口径的人话（见 `LiveSession` 的注释）。
-///
-/// 没有战场状态 = 还没进对局（匹配到对局 / 确认本局信息 / 选策略那一屏）→ 准备阶段。
-#[cfg(target_os = "windows")]
-fn session_phase_of(status: Option<&LiveStatus>) -> String {
-    let Some(st) = status else { return "准备阶段".to_string() };
-    match st.state {
-        0 | 1 => "准备阶段".to_string(),
-        2 => "特训备战".to_string(),
-        3 => "备战".to_string(),
-        4 => "作战".to_string(),
-        5 => "联防作战".to_string(),
-        6 => "首领战".to_string(),
-        7 => "结算".to_string(),
-        8 => "结束".to_string(),
-        9 => "暂停".to_string(),
-        100 => "等待作战".to_string(),
-        101 => "等待首领备战".to_string(),
-        102 => "备战重开".to_string(),
-        103 => "特训备战重开".to_string(),
-        104 => "首领战重开".to_string(),
-        n => format!("阶段{n}"),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 对局记录（ADR-0047）：每位玩家的策略 / 每回合布阵与盟约人数 / 漏怪明细
 // ---------------------------------------------------------------------------
@@ -639,7 +662,7 @@ pub struct RecChess {
 /// stackCnt@0x28`（反汇编 `DataConverter.Refresh(ChessBondInfo→GarrisonBond)` 确认：
 /// 0x14→0x20、0x18→0x24、两者相加→0x28）。也就是说**客户端镜像现在也带真层数**；
 /// 本结构只读前三个稳定槽（0x18/0x1C/0x20），0x20 那格已经**不是** isActive 而是持久层数
-/// （这里仍按 `active != 0` 读，没被界面使用）。层数的兜底来源可以接 0x20~0x28，见 ADR-0151 §9。
+/// （这里仍按 `active != 0` 读，没被界面使用）。层数的兜底来源可以接 0x20~0x28，见 ADR-0151 §3。
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecBond {
@@ -910,6 +933,26 @@ pub struct RecBossDamage {
     pub damage: i64,
 }
 
+/// **首领回合里「某棋子实例」对领袖造成的伤害**（`Records.bossHits` 的元素，ADR-0204 §17）。
+///
+/// 来源是客户端上行 `341`（每一下领袖伤害都带 `attackerInstId`）—— 与榜单前三互补：**不截断**，
+/// 而且能落到具体棋子（`inst` 与布阵 `chess[].inst` 同一套编号）。
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecBossHit {
+    pub round: i32,
+    /// 打出这一击的玩家序号（1~4）
+    pub player: i32,
+    /// 棋子实例号（布阵 `chess[].inst`）
+    pub inst: i32,
+    /// 对领袖的累计伤害（整回合）
+    pub damage: i64,
+    /// 命中次数
+    pub hits: i64,
+    /// 单次最高
+    pub max_hit: i32,
+}
+
 /// **某个首领回合的领袖总生命**（百分比的分母；`Records.bossHp` 的元素）。
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -978,6 +1021,10 @@ pub struct RecCharOutput {
     /// 空数组 = 这一回合没读到分桶（老存档 / 战斗刚开的那几拍）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub by_type: Vec<f32>,
+    /// **其中来自召唤物 / 装置的伤害**（ADR-0203）：与 [`LiveCharOutput::summon`] 同一口径。
+    /// 老存档没有这一格 → `undefined`，界面按 0 处理。
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub summon: f64,
 }
 
 /// **对局记录本**（`hud-records` / 记录板都读这一份）。
@@ -1012,6 +1059,11 @@ pub struct Records {
     pub boss_damage: Vec<RecBossDamage>,
     /// **首领回合的领袖总生命**（`boss_damage` 的百分比分母）。
     pub boss_hp: Vec<RecBossHp>,
+    /// **首领回合「每棋子实例」的对领袖伤害**（上行 `341`，ADR-0204 §17）。
+    ///
+    /// 与 `boss_damage`（榜单前三）互补：这份不截断，能落到具体棋子与实例；
+    /// 记录页「我方输出」默认就显示这一份。
+    pub boss_hits: Vec<RecBossHit>,
     /// **首领回合每位玩家对领袖造成的伤害**（`ScenePlayerData.bossDamageRatio`，ADR-0116 §4）。
     pub boss_players: Vec<RecBossPlayerDamage>,
     /// **逐事件的伤害聚合**（`BattleLogger.m_logs`，ADR-0116 §6）：回合 / 干员 / 目标 / 伤害。
@@ -1022,7 +1074,7 @@ pub struct Records {
     ///
     /// 与 `bossDamage` 互补：榜单只有前三名，这份是**所有出过力的干员**，口径是「打所有敌人」。
     pub char_output: Vec<RecCharOutput>,
-    /// **本局获得的奖杯**（赛季总奖杯的结算前后差值，ADR-0164）；`None` = 没读到。
+    /// **本局获得的奖杯**（按对局结束状态查表推断，ADR-0206）；`None` = 没读到 / 推不出来。
     pub trophy: Option<i32>,
     /// **本局怎么结束的**（ADR-0174）：结算那一拍的 `settleState` + 逐首领死活；`None` = 没读到 / 中途退出。
     pub settle: Option<RecSettle>,
@@ -1103,10 +1155,6 @@ static STATE: OnceLock<Mutex<Snapshot>> = OnceLock::new();
 static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// 下一次 `start` 要不要强制重扫（丢掉缓存）。`rounds_start(force = true)` 就是它。
 static FORCE_SCAN: AtomicBool = AtomicBool::new(false);
-/// 这一轮扫描是**自己收工**的（本局结算 + 对局记录已落盘，ADR-0052）：由 `poll` 置位，
-/// 线程退出后那个包装层据此把状态写成 `done`（「点了启动的一局已经结束」），
-/// 而不是像被 `stop` 接管那样写成 `idle`。
-static AUTO_DONE: AtomicBool = AtomicBool::new(false);
 /// **已经为哪一局收过工**（`SceneGameData.stageSeed`；0 = 还没收过）。
 ///
 /// 为什么要它：结算落盘后那次 `Poll::Done` 会把线程停掉，前端把按钮写回「启动」。
@@ -1183,10 +1231,10 @@ pub fn snapshot_now() -> Snapshot {
     snap
 }
 
-/// **累计排期**（`Snapshot.rounds` 的拷贝）：结算落盘时用它，不用这一拍现读的那份。
+/// **本局排期**（`Snapshot.rounds` 的拷贝）：结算落盘时用它，不用这一拍现读的那份。
 ///
 /// 为什么：结算 / 退出那几拍出怪表常常已经拆了（和 `SceneGameData` 同一类问题），现读会缺回合；
-/// 而 `Snapshot.rounds` 是逐拍并集出来的（ADR-0132 / ADR-0137），只增不减，才配进历史文件。
+/// 而 `Snapshot.rounds` 是 LoadingReadyUp 整局表定稿的（ADR-0208），才配进历史文件。
 fn saved_schedule_now() -> BTreeMap<u32, Vec<LiveRound>> {
     with_state(|s| s.rounds.clone())
 }
@@ -1206,7 +1254,7 @@ pub fn elevated() -> bool {
 // ---- 版本闸（ADR-0183）----
 //
 // 读取链是「类名 + 字段偏移」，偏移随客户端构建漂；`scripts/il2cpp_contract.json` 是拿某一版
-// 客户端 pin 出来的，`pnpm dump:check` 在开发期拿它当闸门 —— 但**运行时**从来没人看一眼，
+// 客户端 pin 出来的，开发期拿它当闸门 —— 但**运行时**从来没人看一眼，
 // 于是游戏一更新、偏移一漂，HUD 要么读不到、要么**读到错的东西照样画上屏**（后者更糟：
 // 用户看不出来是错的）。
 //
@@ -1215,7 +1263,7 @@ pub fn elevated() -> bool {
 //   · `Arknights_Data\il2cpp_data\Metadata\global-metadata.dat` ↔ `build.metadataBytes`
 // 这两个文件都是「构建产物」：内容一变长度几乎必变（本季实测 225,162,728 / 47,084,612）。
 
-/// 契约里只取版本闸要用的三格（其余字段原样留在文件里给 `pnpm dump:check` 用）。
+/// 契约里只取版本闸要用的三个字段。
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ContractBuild {
@@ -1490,30 +1538,19 @@ pub fn start(app: tauri::AppHandle, force: bool) {
         let my_epoch = EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
         crate::log_line(&app, &format!("[build] 拒绝开扫（epoch={my_epoch}）：{}", build.detail));
         with_state(|s| {
-            s.running = false;
-            s.elevated = elevated();
-            s.phase = "build".into();
-            s.error = Some(build.detail.clone());
-            s.note = None;
             // 新一局已经开打了，但这一版读不了：把上一局的内存侧状态清掉，
-            // 别让看板顶着上一局的排期 / 阶段 / 首领（与 `force` 那条路同一个理由，ADR-0072）
-            s.rounds.clear();
-            s.rounds_seed = 0;
-            s.status = None;
-            s.scene = None;
-            s.bounty = None;
-            s.battlefield = None;
-            s.records = None;
-            s.enemy_stats.clear();
-            s.enemy_stats_round = None;
-            s.enemy_stats_at = 0;
+            // 别让看板顶着上一局的排期 / 阶段 / 首领（与 `force` 那条路同一个理由，ADR-0072）。
+            *s = crate::snapshot::build_blocked(
+                std::mem::take(s),
+                elevated(),
+                build.detail.clone(),
+            );
         });
         publish(&app);
         return;
     }
     // 每次都 +1：旧线程看到自己的 epoch 过期就会退出
     let my_epoch = EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
-    AUTO_DONE.store(false, Ordering::SeqCst); // 新一轮开始：上一次「自己收工」的标记作废
     // **抓包漏怪事件的「本局下界」**：`leaks.jsonl` 是跨局追加的，上一局的 `337` 不能算进这一局。
     // 采集端写完立刻落盘，所以「现在」足够；给 3 s 余量防「事件先到、start 后到」。
     LEAK_CUTOFF_MS.store(now_ms().saturating_sub(3_000), Ordering::SeqCst);
@@ -1533,28 +1570,23 @@ pub fn start(app: tauri::AppHandle, force: bool) {
         }
     }
     let el = elevated();
-    with_state(|s| {
-        s.running = true;
-        s.elevated = el;
-        s.error = None;
-        s.note = None;
+    if force {
         // `force = true` 的两个调用点都是「抓到新一局的 300」（`netsniff::spawn_auto`），
-        // 于是这里就是**换局的时刻**：上一局累计的排期必须作废。
-        //
-        // 为什么不能留着：新一局最早几拍 `SceneGameData.stage_seed` 可能还没写出来（0），
-        // `merge_round_snapshot` 把 0 当「同一局」继续累计 —— 上一局的行就会顶着新局的回合号
-        // 留下来（用户说的「前几个回合不稳定」里，最坏的一种就是显示上一局的怪）。
-        if force {
-            s.rounds.clear();
-            s.rounds_seed = 0;
-            // 上一局的阶段 / 回合一起清：新一局对象建出来之前看板宁可是「—」，
-            // 也不能把上一局的「第 15 回合 · 结算」留在屏幕上（ADR-0072）。
-            s.status = None;
-        }
-        if s.phase.is_empty() {
-            s.phase = "idle".into();
-        }
-    });
+        // 于是这里就是**换局的时刻**：上一局的整份对局运行时必须作废（ADR-0072 / ADR-0213）。
+        with_state(|s| {
+            *s = crate::snapshot::new_match(std::mem::take(s), el);
+        });
+    } else {
+        with_state(|s| {
+            s.running = true;
+            s.elevated = el;
+            s.error = None;
+            s.note = None;
+            if s.phase.is_empty() {
+                s.phase = "idle".into();
+            }
+        });
+    }
     publish(&app);
     // 结算称号的类指针先热一次（ADR-0192）：结算那一刻再扫整堆太慢
     spawn_title_class_warmup();
@@ -1575,51 +1607,30 @@ pub fn start(app: tauri::AppHandle, force: bool) {
         };
         crate::log_line(&app, &format!(
             "[worker] 退出（epoch={my_epoch}，result={}）",
-            match &outcome { Ok(()) => "ok".to_string(), Err(e) => format!("err: {e}") }
+            match &outcome { Ok(_) => "ok".to_string(), Err(e) => format!("err: {e}") }
         ));
         if !alive(my_epoch) {
             return; // 已经被新的 start / stop 接管：状态归它管，别乱写
         }
-        // 本局结算 + 记录落盘 → 线程自己收工（ADR-0052）：写 `done`，前端把按钮写回「启动」
-        let auto_done = AUTO_DONE.swap(false, Ordering::SeqCst);
+        // 本局结算 + 记录落盘 / 中途退出 / 扫到已落盘局 → 线程自己收工（ADR-0052）：
+        // worker 带回一个明确的结束类型，状态转换只在这里做一次（ADR-0213）。
         with_state(|s| {
-            s.running = false;
-            if auto_done {
-                s.phase = "done".into();
-                s.ended_seq = s.ended_seq.saturating_add(1);
-                // **落盘之后把这一局的运行时状态清空**（用户 2026-11-26：「保存对局记录后要将
-                // 对局状态清空，好像没有做到啊」）。
-                //
-                // 为什么必须在这里清：结算那一拍是**最后一拍**，之后不再有任何推送。不清的话
-                // HUD 会一直画着已经打完的那一局 —— 阶段卡在「结算」、15 回合排期还在、首领 /
-                // 禁用盟约 / 悬赏现场 / 出怪卡片 / 对局记录全是上一局的，看上去像这一局还在继续。
-                //
-                // **只留 `session`**：上面那句 note 要用它的落盘路径。其他一律清空 ——
-                // 用户 2026-11-26 明确「记录板一起清，records 也清。查看历史记录是后续要开发的功能」，
-                // 所以 `records` 不再保留（记录本身已经写进 `matches/match-*.json`；回看那条线在
-                // ADR-0065：记录块切「对局历史」，只读同一批文件，不从这里回填）。
-                s.rounds.clear();
-                s.rounds_seed = 0;
-                s.status = None;
-                s.scene = None;
-                s.bounty = None;
-                s.battlefield = None;
-                s.records = None;
-                s.enemy_stats.clear();
-                s.enemy_stats_round = None;
-                s.enemy_stats_at = 0;
-                s.note = Some(match s.session.as_ref().and_then(|x| x.saved.clone()) {
-                    Some(p) => format!(
-                        "本局已结算：对局记录已保存（{p}），内存扫描自动停止、对局状态已清空。下一局抓到 300 会自动开扫"
-                    ),
-                    None => "本局已结算：内存扫描自动停止、对局状态已清空。下一局抓到 300 会自动开扫".into(),
-                });
-            } else if let Err(e) = outcome {
-                s.phase = "error".into();
-                s.error = Some(e);
-                s.note = None;
-            } else if s.phase != "live" {
-                s.phase = "idle".into();
+            match outcome {
+                Ok(WorkerEnd::Done(kind)) => {
+                    *s = finish_worker(std::mem::take(s), kind);
+                }
+                Ok(WorkerEnd::Stopped) => {
+                    s.running = false;
+                    if s.phase != "live" {
+                        s.phase = "idle".into();
+                    }
+                }
+                Err(e) => {
+                    s.running = false;
+                    s.phase = "error".into();
+                    s.error = Some(e);
+                    s.note = None;
+                }
             }
         });
         publish(&app);
@@ -1633,13 +1644,8 @@ pub fn start(app: tauri::AppHandle, force: bool) {
 /// 下一个检查点退出），所以「停止」永远是**立刻**生效，不会拖着一个 8 s 的扫描。
 pub fn stop() {
     EPOCH.fetch_add(1, Ordering::SeqCst);
-    AUTO_DONE.store(false, Ordering::SeqCst);
     with_state(|s| {
-        s.running = false;
-        if s.phase != "error" {
-            s.phase = "idle".into();
-            s.note = Some("内存扫描已停止（地址还在，不会重扫 5 GB；下一局抓到 300 会自动重开）".into());
-        }
+        *s = crate::snapshot::stopped(std::mem::take(s));
     });
 }
 
@@ -1675,15 +1681,56 @@ enum Poll {
     Rescan,
 }
 
+/// 后台线程的结束方式（ADR-0213）：外层据此只做一次 `Snapshot` 转换。
+enum WorkerEnd {
+    /// 被 `start` / `stop` 接管：外层按 epoch 丢弃，不写状态。
+    Stopped,
+    /// 自己收工：本局已经结束，由外层发一次 `snapshot::finished`。
+    Done(DoneKind),
+}
+
+/// 本局怎么收工的。
+enum DoneKind {
+    /// 正常结算，对局记录已落盘；备注用 `session.saved`。
+    Settled,
+    /// 采集端确认中途退出，已按「未结算」落盘。
+    Abandoned,
+    /// 扫到的那份对象属于已经结算落盘的上一局，不再采用。
+    AlreadySaved { scanned_ms: u64 },
+}
+
+/// 把 worker 的结束类型翻成唯一一次收尾转换（ADR-0213）。
+///
+/// 备注是界面文案，留在这里；快照字段策略在 `snapshot::finished`。
+fn finish_worker(s: Snapshot, kind: DoneKind) -> Snapshot {
+    let saved_path = s.session.as_ref().and_then(|x| x.saved.clone());
+    let (note, scanned_ms) = match kind {
+        DoneKind::Settled => (
+            match saved_path {
+                Some(p) => format!(
+                    "本局已结算：对局记录已保存（{p}），内存扫描自动停止、对局状态已清空。下一局抓到 300 会自动开扫"
+                ),
+                None => "本局已结算：内存扫描自动停止、对局状态已清空。下一局抓到 300 会自动开扫".into(),
+            },
+            None,
+        ),
+        DoneKind::Abandoned => (
+            "这一局中途退出（没有走到结算），记录已按「未结算」保存".into(),
+            None,
+        ),
+        DoneKind::AlreadySaved { scanned_ms } => (
+            "这一局已经结算并落盘了（内存里还留着对象，但不再采用）。点「启动」开始下一局".into(),
+            Some(scanned_ms),
+        ),
+    };
+    crate::snapshot::finished(s, note, scanned_ms)
+}
+
 /// 一次扫堆拿到的东西：下次 HUD 打开时先用它**校验**一遍，还在就直接点读，不再扫 5 GB。
 #[cfg(target_os = "windows")]
 #[derive(Clone)]
 struct Cache {
     pid: u32,
-    addrs: Vec<usize>,
-    keymap: std::collections::HashMap<usize, u64>,
-    /// `AutoChessBattleRoundEnemyInfo` 的类指针（用来确认那些地址还有效）
-    re_class: u64,
     status_addr: Option<usize>,
     /// `AutoChessBattleSceneStatus` 的类指针（同上）
     status_class: u64,
@@ -1760,17 +1807,18 @@ fn cache_put(c: Option<Cache>) {
 /// 现在 worker 把这句写进日志，下次再冻就能直接知道是哪一条挂了。
 ///
 /// 判据分两档：
-///   · **必要对象**（排期表 / 场景 / 状态）没了 → 返回原因，worker 重扫；
+///   · **必要对象**（场景 / 状态 / 根对象 / 本局信息）没了 → 返回原因，worker 重扫；
 ///   · **可选对象**（记录板玩家 / 自战 / 布阵字典）没了 → 就地把它从缓存里摘掉，**不重扫**。
 ///     它们本来就是按类名挑的、重扫也未必挑得回来，以前一死就整份缓存作废 —— 那就是
 ///     「扫 → 拒 → 扫」空转（也顺手把 2026-11-29 R8 那条路堵死：那一天日志里 29 分钟没有读数）。
 #[cfg(target_os = "windows")]
 fn cache_invalid(h: w::Handle, c: &mut Cache) -> Option<&'static str> {
-    if c.addrs.is_empty() && c.scene_addr.is_none() {
-        return Some("缓存里既没有排期表也没有场景（上一局的空壳）");
-    }
-    if !c.addrs.is_empty() && w::rd_u64(h, c.addrs[0]) != Some(c.re_class) {
-        return Some("排期表对象头变了");
+    if c.scene_addr.is_none()
+        && c.status_addr.is_none()
+        && c.sd.is_none()
+        && c.center_addr.is_none()
+    {
+        return Some("缓存里没有本局对象（上一局的空壳）");
     }
     // 场景数据（准备阶段只有它）：类指针不对 = 换局 / 对局结束，重扫
     if let Some(a) = c.scene_addr {
@@ -1934,7 +1982,7 @@ fn wait_ms(ms: u64, my_epoch: u64) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<(), String> {
+fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<WorkerEnd, String> {
     use w::{find_pid, open};
 
     // 缓存从**全局**拿：HUD 收起只是让线程退出，对象地址留着给下次打开用
@@ -1953,7 +2001,6 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<(), String> {
     let mut reuse_hint: Vec<(usize, usize)> = Vec::new();
     let mut reuse_strings: Option<std::sync::Arc<std::collections::HashSet<u64>>> = None;
     // 上一次缓存的行数（只给「提示区段扫得够不够」当参照）
-    let mut reuse_rows: usize = 0;
     // 上一次「扫描命中组合」的签名（诊断日志去重）
     let mut last_scan_sig = String::new();
     // 上一次跑到「全量」那一档是什么时候（ADR-0137：全量扫按时间闸，不再按计数闸）
@@ -1992,49 +2039,26 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<(), String> {
 
     loop {
         if !alive(my_epoch) {
-            return Ok(());
+            return Ok(WorkerEnd::Stopped);
         }
         // ⓪ 采集端说这局结束了、心跳也停了 → 中途退出：先把记录落盘再收工
         //    （正常结算走 `poll` 里那条 `state=7`，这里只兜「没走到结算」的局）
         if finalize_abandoned(app) {
-            with_state(|s| {
-                s.phase = "done".into();
-                s.ended_seq = s.ended_seq.saturating_add(1);
-                s.rounds.clear();
-                s.rounds_seed = 0;
-                s.status = None;
-                s.scene = None;
-                s.bounty = None;
-                s.battlefield = None;
-                s.records = None;
-                s.session = None;
-                s.class_addr = None;
-                s.note = Some("这一局中途退出（没有走到结算），记录已按「未结算」保存".into());
-            });
-            publish(app);
-            AUTO_DONE.store(true, Ordering::SeqCst);
-            return Ok(());
+            // 状态由线程外层统一落一次（ADR-0213），这里只报「怎么结束的」。
+            return Ok(WorkerEnd::Done(DoneKind::Abandoned));
         }
         let Some(pid) = find_pid(GAME_EXE) else {
             cached = None;
             cache_put(None);
             with_state(|s| {
-                s.phase = "idle".into();
-                s.pid = None;
-                s.class_addr = None;
-                s.rounds.clear();
-                s.rounds_seed = 0;
-                s.status = None;
-                s.scene = None;
-                s.bounty = None;
-                s.battlefield = None;
-                s.session = None;
-                s.error = None;
-                s.note = Some("没找到 Arknights.exe（游戏没开？开起来这一行会自己变）".into());
+                *s = crate::snapshot::no_process(
+                    std::mem::take(s),
+                    "没找到 Arknights.exe（游戏没开？开起来这一行会自己变）".into(),
+                );
             });
             publish(app);
             if wait_ms(3_000, my_epoch) {
-                return Ok(());
+                return Ok(WorkerEnd::Stopped);
             }
             continue;
         };
@@ -2083,7 +2107,6 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<(), String> {
             if let Some(reason) = cache_invalid(proc.handle, &mut c) {
                 reuse_hint = c.hint.clone();
                 reuse_strings = Some(c.strings.clone());
-                reuse_rows = c.addrs.len();
                 // 根对象 / DataCenter 的地址先接过来（ADR-0137）：下一趟扫能省掉一次全堆找
                 if let (Some(sd), cls) = (c.sd, c.sd_class) {
                     if cls != 0 {
@@ -2125,7 +2148,6 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<(), String> {
                 }
                 if invalid_streak == 3 {
                     reuse_hint.clear();
-                    reuse_rows = 0;
                     crate::log_line(
                         &app,
                         &format!("缓存连续 {invalid_streak} 次失效 → 丢掉区段提示、强制全量重扫（{reason}）"),
@@ -2145,7 +2167,7 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<(), String> {
                     _ => 5_000,
                 };
                 if wait_ms(pause, my_epoch) {
-                    return Ok(());
+                    return Ok(WorkerEnd::Stopped);
                 }
             } else {
                 invalid_streak = 0;
@@ -2168,7 +2190,8 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<(), String> {
                     }
                 };
                 match step {
-                    Poll::Stopped | Poll::Done => return Ok(()),
+                    Poll::Stopped => return Ok(WorkerEnd::Stopped),
+                    Poll::Done => return Ok(WorkerEnd::Done(DoneKind::Settled)),
                     Poll::Rescan => {
                         // 重扫原因写一行：HUD 冻在某一回合时，这一行直接说是哪个判据挂了
                         crate::log_line(&app, &format!("重扫：{}", last_why()));
@@ -2182,7 +2205,7 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<(), String> {
                                 >= 5_000;
                         if try_status_only {
                             LAST_STATUS_ONLY_MS.store(now_ms(), Ordering::SeqCst);
-                            let anchor = [c.re_class, c.center_class, c.scene_class, c.sd_class]
+                            let anchor = [c.center_class, c.scene_class, c.sd_class, c.status_class]
                                 .into_iter()
                                 .find(|v| *v != 0)
                                 .unwrap_or(0);
@@ -2265,7 +2288,6 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<(), String> {
                         // 实测 8 s 一停，用户看到的「更新不及时」就是这个）
                         reuse_hint = c.hint.clone();
                         reuse_strings = Some(c.strings.clone());
-                        reuse_rows = c.addrs.len();
                         if let (Some(sd), cls) = (c.sd, c.sd_class) {
                             if cls != 0 {
                                 reuse_sd = Some((sd, cls));
@@ -2352,11 +2374,10 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<(), String> {
         crate::log_line(
             app,
             &format!(
-                "[scan] 开始 提示 {} 段 允许全量={} 字符串={} 上一份 {} 行{}",
+                "[scan] 开始 提示 {} 段 允许全量={} 字符串={}{}",
                 scan_hint.len(),
                 allow_full,
                 if reuse_strings.as_ref().is_some_and(|s| !s.is_empty()) { "有" } else { "无" },
-                reuse_rows,
                 if zero_bonds_scan { "（层数全 0 → 强制全量换对象）" } else { "" }
             ),
         );
@@ -2368,7 +2389,6 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<(), String> {
             reuse_proto,
             &mut reuse_strings,
             Some(scan_hint),
-            reuse_rows,
             prev_center,
             allow_full,
             // 「没扫到服务端状态」这条重扫：提示档没有状态对象就不算命中（ADR-0150）
@@ -2413,8 +2433,7 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<(), String> {
         if no_status_scan {
             let brief = match raw.as_ref() {
                 Some((f, _, _, _)) => format!(
-                    "rows={} 场景={} 根={} DataCenter={} 服务端状态={}",
-                    f.addrs.len(),
+                    "场景={} 根={} DataCenter={} 服务端状态={}",
                     f.scene_addr.is_some(),
                     f.battle_scene.is_some(),
                     f.center.is_some(),
@@ -2425,13 +2444,12 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<(), String> {
             crate::log_line(
                 app,
                 &format!(
-                    "[nostatus] 第 {} 次重扫（全量={} 提示 {} 段 上一份 {} 行 · {} ms）→ {brief}",
+                    "[nostatus] 第 {} 次重扫（全量={} 提示 {} 段 · {} ms）→ {brief}",
                     no_status_misses + 1,
                     // 这一趟**实际**跑没跑全量（不是时间闸的取值）：ADR-0150 之后，
                     // 「没状态」的重扫会绕过 `allow_full` 直接全量，这里要如实写。
                     stat.full,
                     hint.len(),
-                    reuse_rows,
                     scanned_ms
                 ),
             );
@@ -2479,9 +2497,7 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<(), String> {
             }
             true
         });
-        // 上一局的状态对象还活着：先把它的 `status_addr` 摘掉，再算「这张表有没有强身份」——
-        // 否则「上一局的 rows + 上一局的 status」会被 `rows_weak_identity` 当成强身份采用，
-        // 新一局准备阶段就顶着上一局的「第 15 回合 · 结算」和那批出怪卡片（ADR-0072）。
+        // 上一局的状态对象还活着：先把它的 `status_addr` 摘掉，再算本局身份（ADR-0072）。
         let raw = raw.map(|(mut f, x, y, z)| {
             if let Some(sa) = f.status_addr {
                 if let Some(st) = read_status(proc.handle, sa) {
@@ -2492,27 +2508,7 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<(), String> {
             }
             (f, x, y, z)
         });
-        // **只有排期、没有强身份**（场景 / 状态 / 根对象）= 不能确认这张表属于本局。
-        //
-        // 2026-11-30 21:06 实机（用户「第一回合还是跳了一下」）：新局 300 之后第一趟扫到
-        // `rows=115 scene=false status=false root=false center=true`（只有本局的 DataCenter），
-        // 那其实是**上一局留在堆里的那张表**。旧判据把 `center` 也当身份 → 采用了：
-        // 看板先画 14 回合 / 111 行，三十秒后才扫到本局的 108 行 / 15 回合；
-        // 两批行按回合并集，第一回合的敌人列表当场跳变（保留的那一版只会增，于是错误行星久留着）。
-        // 现在 rows 必须有**强身份**才采用；只有 `AutoChessDataCenter` 的「匹配 / 选策略」那屏
-        // 仍然允许（那条路不产出 rows，见 `scan_scope` 的 `best.is_empty()` 分支）。
-        //
-        // 不采用不会卡住：下面 `found.is_none()` 的 idle 分支头一分钟是 1 s 一次的快重试，
-        // 场景 / 根对象一建出来（实机 ~5 s）就会扫到本局的表。
-        let weak_rows = |f: &Found| {
-            rows_weak_identity(
-                !f.addrs.is_empty(),
-                f.scene_addr.is_some(),
-                f.status_addr.is_some(),
-                f.battle_scene.is_some(),
-            )
-        };
-        let stale_table_only = matches!(&raw, Some((f, _, _, _)) if weak_rows(f));
+        // 本局身份至少要有场景 / 状态 / 根对象 / 本局信息之一。
         // **旁路**：不管这一趟采不采用，先把「4 位玩家的静态资料」候选留一份。
         // 匹配到人 / 选策略那一段只有它在（场景 / 状态 / 根对象都还没建），
         // 但它不能参与身份判定（上一局那 4 份还活着，会污染重扫）。见 `LiveLobbyPlayer`。
@@ -2521,11 +2517,7 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<(), String> {
             .map(|(f, _, _, _)| f.static_players.clone())
             .unwrap_or_default();
         let found = raw.filter(|(f, _, _, _)| {
-            if weak_rows(f) {
-                return false;
-            }
-            f.addrs.is_empty()
-                || f.scene_addr.is_some()
+            f.scene_addr.is_some()
                 || f.status_addr.is_some()
                 || f.battle_scene.is_some()
                 || f.center.is_some()
@@ -2538,12 +2530,7 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<(), String> {
             let sig = match &found {
                 None => "none".to_string(),
                 Some((f, _, _, _)) => format!(
-                    "rows={} @{} scene={} status={} root={} center={} self={} static={}",
-                    f.addrs.len(),
-                    f.addrs
-                        .first()
-                        .map(|a| format!("0x{a:X}"))
-                        .unwrap_or_else(|| "—".into()),
+                    "scene={} status={} root={} center={} self={} static={}",
                     f.scene_addr.is_some(),
                     f.status_addr.is_some(),
                     f.battle_scene.is_some(),
@@ -2554,7 +2541,7 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<(), String> {
             };
             if sig != last_scan_sig {
                 last_scan_sig = sig.clone();
-                crate::log_line(&app, &format!("扫描：{sig}（残骸={stale_table_only} 提示 {} 段）", hint.len()));
+                crate::log_line(&app, &format!("扫描：{sig}（提示 {} 段）", hint.len()));
             }
         }
 
@@ -2572,27 +2559,8 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<(), String> {
             // 按退避继续重试（下一局的对象一出现就会被读到）。
             let ended_ours = stale_saved && last_seed != 0 && stale_seed == last_seed;
             if ended_ours {
-                with_state(|s| {
-                    s.phase = "done".into();
-                    s.ended_seq = s.ended_seq.saturating_add(1);
-                    s.scanned_ms = scanned_ms;
-                    s.rounds.clear();
-                    s.rounds_seed = 0;
-                    s.status = None;
-                    s.scene = None;
-                    s.bounty = None;
-                    s.battlefield = None;
-                    s.records = None;
-                    s.session = None;
-                    s.class_addr = None;
-                    s.note = Some(
-                        "这一局已经结算并落盘了（内存里还留着对象，但不再采用）。点「启动」开始下一局"
-                            .into(),
-                    );
-                });
-                publish(app);
-                AUTO_DONE.store(true, Ordering::SeqCst);
-                return Ok(()); // 线程收工；外层看到 AUTO_DONE 会把 phase 写成 done
+                // 线程收工；状态由外层统一落一次（ADR-0213）。
+                return Ok(WorkerEnd::Done(DoneKind::AlreadySaved { scanned_ms }));
             }
             // 全量扫都没找到：这一轮的**区段提示**不再可信，下一拍从零开始。
             //
@@ -2602,7 +2570,6 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<(), String> {
             // 只有「连着两趟全量都命中 0 条」才认为它过期（客户端热更 / 进程内重建），下一趟重收。
             if allow_full {
                 reuse_hint.clear();
-                reuse_rows = 0;
                 if stat.full && stat.hits == 0 {
                     empty_full_scans = empty_full_scans.saturating_add(1);
                     if empty_full_scans >= 2 {
@@ -2645,7 +2612,7 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<(), String> {
                 });
                 publish(app);
                 if wait_ms(1_000, my_epoch) {
-                    return Ok(());
+                    return Ok(WorkerEnd::Stopped);
                 }
                 continue;
             }
@@ -2660,13 +2627,12 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<(), String> {
             if fails % 5 == 0 {
                 // 只清区段提示；字符串集合留着（ADR-0137：它是全堆收的全局资源，不该每 5 次重收）
                 reuse_hint.clear();
-                reuse_rows = 0;
             }
             if fails % 10 == 0 {
                 crate::log_line(
                     app,
                     &format!(
-                        "扫描仍无本局身份：第 {fails} 次（pid={pid} 提示 {} 段 残骸={stale_table_only} 上次重扫原因：{}）",
+                        "扫描仍无本局身份：第 {fails} 次（pid={pid} 提示 {} 段 上次重扫原因：{}）",
                         hint.len(),
                         {
                             let w = last_why();
@@ -2691,36 +2657,16 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<(), String> {
                     publish(app);
                 }
             }
+            let note = format!(
+                "还没读到本局数据（大厅阶段确实没有；确认本局信息 / 选策略那一屏起就能读到首领与禁用盟约）—— {} 秒后重试〔上次重扫原因：{}〕",
+                backoff_ms(fails) / 1000,
+                {
+                    let w = last_why();
+                    if w.is_empty() { "（还没扫过）".to_string() } else { w }
+                }
+            );
             with_state(|s| {
-                s.phase = "idle".into();
-                s.scanned_ms = scanned_ms;
-                s.rounds.clear();
-                s.rounds_seed = 0;
-                s.status = None;
-                s.scene = None;
-                s.bounty = None;
-                s.battlefield = None;
-                s.records = None;
-                s.session = None;
-                s.class_addr = None;
-                s.note = Some(if stale_table_only {
-                    format!(
-                        "只看到上一局留下的出怪排期（没有本局场景 / 状态），不采用 —— 进入对局后会自动读到；{} 秒后重试",
-                        backoff_ms(fails) / 1000
-                    )
-                } else {
-                    // 2026-11-25 更正：本局信息（首领 / 禁用盟约）在「确认本局信息 / 选策略」那一屏
-                    // 就已经在 `AutoChessDataCenter` 里了（ADR-0055）；这里读不到 = **还没到那一屏**
-                    // （大厅 / 还没开局），不是「服务端进对局才下发」。
-                    format!(
-                        "还没读到本局数据（大厅阶段确实没有；确认本局信息 / 选策略那一屏起就能读到首领与禁用盟约）—— {} 秒后重试〔上次重扫原因：{}〕",
-                        backoff_ms(fails) / 1000,
-                        {
-                            let w = last_why();
-                            if w.is_empty() { "（还没扫过）".to_string() } else { w }
-                        }
-                    )
-                });
+                *s = crate::snapshot::waiting(std::mem::take(s), note, scanned_ms);
             });
             publish(app);
             // **刚进对局那一段用 1 s 快重试**（用户 2026-11-30：「第一回合敌人数据出现得很晚」）：
@@ -2729,7 +2675,7 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<(), String> {
             // 一分钟，之后才回到正常退避，免得大厅里一直空转刷 CPU。
             let wait = if fails <= 60 { 1_000 } else { backoff_ms(fails) };
             if wait_ms(wait, my_epoch) {
-                return Ok(());
+                return Ok(WorkerEnd::Stopped);
             }
             continue;
         }
@@ -2746,7 +2692,6 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<(), String> {
             weak_scans = weak_scans.saturating_add(1);
             reuse_hint.clear();
             reuse_strings = None;
-            reuse_rows = 0;
             cached = None;
             cache_put(None);
             why("只扫到状态对象（场景 / 根对象没了）");
@@ -2757,7 +2702,7 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<(), String> {
             with_state(|s| s.note = Some("场景 / 根对象没了，正在全量重扫…".into()));
             publish(app);
             if wait_ms(100, my_epoch) {
-                return Ok(());
+                return Ok(WorkerEnd::Stopped);
             }
             continue;
         }
@@ -2784,13 +2729,17 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<(), String> {
             || found.center.is_some();
         with_state(|s| {
             s.scanned_ms = scanned_ms;
-            s.class_addr = Some(format!("0x{:X}", found.class));
+            let cls = [found.scene_class, found.status_class, found.center_class]
+                .into_iter()
+                .find(|c| *c != 0)
+                .unwrap_or(0);
+            s.class_addr = Some(format!("0x{cls:X}"));
         });
         // 记下「元数据锚点 + 根对象」给下一趟重扫（ADR-0137）：这两样一丢，扫描就要重新全堆找
-        if found.class != 0 {
-            reuse_anchor = found.class;
-        } else if found.scene_class != 0 {
+        if found.scene_class != 0 {
             reuse_anchor = found.scene_class;
+        } else if found.status_class != 0 {
+            reuse_anchor = found.status_class;
         } else if found.center_class != 0 {
             reuse_anchor = found.center_class;
         }
@@ -2809,9 +2758,6 @@ fn worker(app: &tauri::AppHandle, my_epoch: u64) -> Result<(), String> {
         }
         cached = Some(Cache {
             pid,
-            addrs: found.addrs,
-            keymap: found.keymap,
-            re_class: found.class,
             status_addr: found.status_addr,
             status_class: found.status_class,
             proto_addr: found.proto_addr,
@@ -3042,11 +2988,309 @@ fn last_center_get() -> Option<(usize, u64)> {
 #[cfg(target_os = "windows")]
 static LAST_CHAR_OUTPUT: Mutex<(i32, i32, Vec<LiveCharOutput>)> = Mutex::new((0, 0, Vec::new()));
 
+/// 上行 step action 的累计，按 `(seed, round)` 归并（ADR-0204 §9）。
+///
+/// `netsniff` 那侧只按 `(player, inst)` 累加（它不知道回合），回合归并放在这里：
+/// 换局 / 换回合就把桶清掉 —— 否则 R14 的数会串到 R15 头上。
+#[cfg(target_os = "windows")]
+static BOSS_HITS_ACC: Mutex<(i32, i32, Vec<LiveBossHit>)> = Mutex::new((0, 0, Vec::new()));
+
+/// 本回合领袖是不是已经倒了（`(seed, round, 见过活着, 已倒)`）。
+///
+/// 倒了之后客户端还会继续上报几秒的击（打尸体 / 收尾），服务端**不再记账** ——
+/// 2026-12-14 00:40 那局 R15 就是最后 3 s 多算了约 8 万（ADR-0204 §14）。
+#[cfg(target_os = "windows")]
+static BOSS_DEAD: Mutex<(i32, i32, bool, bool)> = Mutex::new((0, 0, false, false));
+
+/// 领袖倒了之后被丢弃的击数（只给日志看）。
+#[cfg(target_os = "windows")]
+static BOSS_DEAD_DROPPED: Mutex<i64> = Mutex::new(0);
+
+/// **换回合时丢掉的上行击数**（只给日志看，ADR-0204 §18）。
+///
+/// `netsniff` 只按 `(player, inst)` 累加、不知道回合；扫堆 / 重扫那几秒没人 `take`，
+/// 里面会攒下**上一场最后几击**。这些击如果落进新回合的桶，就会在输出卡上多出
+/// 「上一回合才有的干员 / `#实例号`」那种残留行 —— 所以换回合一律丢，只留计数。
+#[cfg(target_os = "windows")]
+static BOSS_STALE_DROPPED: Mutex<i64> = Mutex::new(0);
+
+/// 按血条判断「本回合领袖已经倒了」：见过 >1% 之后又读到 0%，才算倒了。
+#[cfg(target_os = "windows")]
+fn boss_died(seed: i32, round: i32, ratio: f32) -> bool {
+    let mut g = BOSS_DEAD.lock().unwrap_or_else(|e| e.into_inner());
+    if g.0 != seed || g.1 != round {
+        *g = (seed, round, false, false);
+        *BOSS_DEAD_DROPPED.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+    }
+    if ratio > 0.01 {
+        g.2 = true;
+    } else if g.2 && ratio >= 0.0 && ratio <= 0.001 {
+        g.3 = true;
+    }
+    g.3
+}
+
+/// **换回合时回填给上一回合的那份击**（`(round, rows)`，ADR-0204 §18）。
+///
+/// `netsniff` 只按 `(player, inst)` 累加、不知道回合；换桶那一拍取到的这一批
+/// 是**上一回合最后几击**。它们不该进新回合（否则输出卡挂着上一回合的残留行），
+/// 也不该扔（记录页上一回合的「对领袖」会短一截）—— 所以先回填给上一回合，
+/// `poll` 在下一拍把它交给记录本。换局（`seed` 变了）才真的丢。
+#[cfg(target_os = "windows")]
+static BOSS_HITS_FLUSH: Mutex<Option<(i32, Vec<LiveBossHit>)>> = Mutex::new(None);
+
+/// 回填到上一回合的击数（只给日志看）。
+#[cfg(target_os = "windows")]
+static BOSS_ROLLBACK_HITS: Mutex<i64> = Mutex::new(0);
+
+#[cfg(target_os = "windows")]
+fn take_boss_flush() -> Option<(i32, Vec<LiveBossHit>)> {
+    BOSS_HITS_FLUSH.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// 把一帧上行击并进某个桶：同一 `(player, inst)` 累加，新棋子开一行。
+#[cfg(target_os = "windows")]
+fn merge_boss_hit(rows: &mut Vec<LiveBossHit>, h: &crate::netsniff::BossHit) {
+    match rows.iter_mut().find(|e| e.player == h.player && e.inst == h.inst) {
+        Some(e) => {
+            e.damage += h.damage;
+            e.hits += h.hits;
+            if h.max_hit > e.max_hit {
+                e.max_hit = h.max_hit;
+            }
+            for i in 0..16 {
+                e.buckets[i] += h.buckets[i];
+            }
+            for i in 0..4 {
+                e.by_src[i] += h.by_src[i];
+            }
+        }
+        None => rows.push(LiveBossHit {
+            player: h.player,
+            inst: h.inst,
+            damage: h.damage,
+            hits: h.hits,
+            by_src: h.by_src,
+            max_hit: h.max_hit,
+            buckets: h.buckets,
+        }),
+    }
+}
+
+/// **把上行那份「对领袖每一击」取过来、按回合归并**（ADR-0204 §9 / §18）。
+///
+/// `netsniff` 只按 `(player, inst)` 累加（它不读回合），归并放在这里：`(seed, round)` 变了就清桶，
+/// 免得 R14 的数串到 R15。返回的是**本回合累计到这一拍**的完整一份。
+///
+/// **换回合那一拍取到的击不能进新回合**（§18）：`poll` 每回合都要重扫一次堆，重扫那几秒没人
+/// `take`，`netsniff` 里攒下的是**上一场最后几击**；直接并进新回合的桶，输出卡就会在这个回合里
+/// 一直挂着上一回合才有的棋子（认不出干员的就是一行 `#实例号`）—— 用户 2026-12-14 说的
+/// 「输出卡偶尔有残留数据行」就是它。它们属于上一回合，所以**回填给上一回合**
+/// （`BOSS_HITS_FLUSH`，记录本下一拍收），只有换局（`seed` 变了）才丢。
+/// 首次调用（还没记过回合）不丢：那是本次启动后攒的，算当前回合。
+#[cfg(target_os = "windows")]
+fn drain_boss_hits(seed: i32, round: i32, dead: bool) -> Vec<LiveBossHit> {
+    let mut fresh = crate::netsniff::take_boss_hits();
+    let mut g = BOSS_HITS_ACC.lock().unwrap_or_else(|e| e.into_inner());
+    // `seed == 0` = 这一拍场景没读到（不是换局）：同回合就继续用原来的桶，
+    // 否则每隔几拍把这一回合已经攒下的行清一次，卡上的数会往回跳。
+    let new_round = if seed == 0 { g.1 != round } else { g.0 != seed || g.1 != round };
+    if new_round {
+        // 记过回合才算「上一场」—— `(0, 0)` 是启动时的空桶，那几拍攒的算当前回合
+        if (g.0 != 0 || g.1 != 0) && !fresh.is_empty() {
+            let n: i64 = fresh.iter().map(|h| h.hits).sum();
+            if seed != 0 && g.0 == seed {
+                // 同局换回合：这批是**上一回合最后几击** → 回填给上一回合
+                let old_round = g.1;
+                for h in &fresh {
+                    merge_boss_hit(&mut g.2, h);
+                }
+                *BOSS_HITS_FLUSH.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((old_round, g.2.clone()));
+                *BOSS_ROLLBACK_HITS.lock().unwrap_or_else(|e| e.into_inner()) += n;
+            } else {
+                // 换局（或 seed 读不到）：上一局的不算
+                *BOSS_STALE_DROPPED.lock().unwrap_or_else(|e| e.into_inner()) += n;
+            }
+            fresh.clear();
+        }
+        *g = (seed, round, Vec::new());
+    }
+    if dead {
+        // 领袖已经倒了：客户端还在上报的这几秒不计（服务端也不记），只留个计数。
+        let n: i64 = fresh.iter().map(|h| h.hits).sum();
+        if n > 0 {
+            *BOSS_DEAD_DROPPED.lock().unwrap_or_else(|e| e.into_inner()) += n;
+        }
+        return g.2.clone();
+    }
+    for h in &fresh {
+        merge_boss_hit(&mut g.2, h);
+    }
+    g.2.sort_by(|a, b| {
+        a.player
+            .cmp(&b.player)
+            .then_with(|| b.damage.cmp(&a.damage))
+            .then_with(|| a.inst.cmp(&b.inst))
+    });
+    g.2.clone()
+}
+
+/// **上行对领袖伤害**写一行 [`bosshit`]：每玩家合计 + 前几名棋子 + `damageSrc` 分布。
+///
+/// 这一行就是拿来和 `[bossdmg]`（榜单前三）对着看的：榜单第一名那行的伤害，应该能在
+/// 这里的某个 `inst` 上找到同量级的累计。5 s 节流。
+#[cfg(target_os = "windows")]
+fn log_boss_hits(
+    app: &tauri::AppHandle,
+    round: i32,
+    state: i32,
+    self_uid: i32,
+    rows: &[LiveBossHit],
+) {
+    if rows.is_empty() {
+        return;
+    }
+    static LAST: Mutex<Option<(i32, Instant)>> = Mutex::new(None);
+    let now = Instant::now();
+    let settle = state == 7;
+    {
+        let mut g = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        // 结算那一拍**不受 5 s 节流限制**：`[bosshist]` 只在 state == 7 写，被节流掉就永远看不到。
+        if !settle {
+            if let Some((r, at)) = *g {
+                if r == round && now.duration_since(at) < Duration::from_secs(5) {
+                    return;
+                }
+            }
+        }
+        *g = Some((round, now));
+    }
+    let total: i64 = rows.iter().map(|r| r.damage).sum();
+    let mine: i64 = rows
+        .iter()
+        .filter(|r| r.player == self_uid)
+        .map(|r| r.damage)
+        .sum();
+    let mut per_player: std::collections::BTreeMap<i32, i64> = std::collections::BTreeMap::new();
+    let mut src: [i64; 4] = [0; 4];
+    for r in rows {
+        *per_player.entry(r.player).or_insert(0) += r.damage;
+        for i in 0..4 {
+            src[i] += r.by_src[i];
+        }
+    }
+    let players: Vec<String> = per_player
+        .iter()
+        .map(|(p, d)| format!("P{p}={d}"))
+        .collect();
+    // **自己那一方排前面**（2026-12-13 23:46 那局：前六名全是 P2 的棋子，日志里根本看不到
+    // 自己有几只、各打多少 —— 排查「上行不全」时最需要的就是这几行）。
+    let mut ordered: Vec<&LiveBossHit> = rows.iter().filter(|r| r.player == self_uid).collect();
+    ordered.extend(rows.iter().filter(|r| r.player != self_uid));
+    let top: Vec<String> = ordered
+        .iter()
+        .take(8)
+        .map(|r| format!("P{}#{}+{}", r.player, r.inst, r.damage))
+        .collect();
+    let (frames, hits, bad, big) = crate::netsniff::step_stats();
+    let dropped = *BOSS_DEAD_DROPPED.lock().unwrap_or_else(|e| e.into_inner());
+    let stale = *BOSS_STALE_DROPPED.lock().unwrap_or_else(|e| e.into_inner());
+    let rollback = *BOSS_ROLLBACK_HITS.lock().unwrap_or_else(|e| e.into_inner());
+    let shapes: Vec<String> = crate::netsniff::step_shapes(4)
+        .into_iter()
+        .map(|((op, k), n)| format!("{op}:{k}={n}"))
+        .collect();
+    crate::log_line(
+        app,
+        &format!(
+            "[bosshit] R{round} 上行合计={total} 我={mine} | {} | {} | 来源 CH{} TR{} NO{} ?{} | 帧{frames} 击{hits} 坏{bad} 无效{big} 倒后丢{dropped} 跨回合丢{stale} 跨回合回{rollback} | 形状 {}",
+            players.join(" "),
+            top.join(" "),
+            src[1],
+            src[2],
+            src[3],
+            src[0],
+            if shapes.is_empty() { "—".to_string() } else { shapes.join(" ") }
+        ),
+    );
+    // 结算那一拍把**每击伤害直方图**摊开一次（ADR-0204 §12）：一天最多两个首领回合，
+    // 一行一个棋子，拿来画「这一击打了多少」的分布。
+    if state == 7 {
+        static LAST_HIST: Mutex<i32> = Mutex::new(-1);
+        let mut g = LAST_HIST.lock().unwrap_or_else(|e| e.into_inner());
+        if *g == round {
+            return;
+        }
+        *g = round;
+        drop(g);
+        let edges: Vec<String> = crate::netsniff::HIT_EDGES
+            .iter()
+            .map(|v| v.to_string())
+            .collect();
+        for r in rows.iter().filter(|r| r.player == self_uid).take(6) {
+            let buckets: Vec<String> = r.buckets.iter().map(|v| v.to_string()).collect();
+            crate::log_line(
+                app,
+                &format!(
+                    "[bosshist] R{round} P{}#{} n={} max={} dmg={} buckets=[{}] edges=[{}]",
+                    r.player,
+                    r.inst,
+                    r.hits,
+                    r.max_hit,
+                    r.damage,
+                    buckets.join(","),
+                    edges.join(",")
+                ),
+            );
+        }
+        // 每种 op 形状的样本参数 + TCP 空洞次数：确认「别的 op 里有没有伤害」「抓包到底丢没丢」。
+        let samples: Vec<String> = crate::netsniff::shape_samples()
+            .into_iter()
+            .map(|((op, k), s)| {
+                let one = |v: &Vec<i32>| {
+                    v.iter()
+                        .map(|x| x.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                format!(
+                    "{op}:{k}=[{}]",
+                    s.iter().map(one).collect::<Vec<_>>().join(" / ")
+                )
+            })
+            .collect();
+        crate::log_line(
+            app,
+            &format!(
+                "[shapes] R{round} gaps={} | {}",
+                crate::netsniff::tcp_gaps(),
+                samples.join(" · ")
+            ),
+        );
+    }
+}
+
+/// 锁内读出来的、落盘要用的那份现场（ADR-0214）。
+///
+/// 锁外只处理 `pending_save` / `probe_path`：读称号、取环境、写文件、回锁提交认领。
+#[cfg(target_os = "windows")]
+struct BookSnapshot {
+    rec: Records,
+    started_at: i64,
+    ended_at: i64,
+    seed: i32,
+    saved_path: Option<String>,
+    /// 判定「可写」的认领号 + 锁外待落的草稿；`SaveClaim` 在锁外才创建（避免在锁内 panic 时自锁）。
+    pending_save: Option<(u64, crate::settlement::SaveDraft)>,
+    /// 磁盘索引已有、这次才发现的路径：锁外仍起落盘后称号探针。
+    probe_path: Option<String>,
+}
+
 /// 点读循环。只在三种情况下返回 `Rescan`：对象没了、换局了、或者兜底时间到了。
 #[cfg(target_os = "windows")]
 fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> Poll {
     let mut last = String::new();
-    let mut empty_polls = 0u32;
     // 连续读不到 `AutoChessBattleSceneStatus` 的拍数（对局里它必然存在；见 `LAST_NO_STATUS_RESCAN`）
     let mut no_status_ticks = 0u32;
     // 链上状态有、但**服务端状态对象**没扫到的拍数（层数 / 权威出怪都在它身上；见下面 ①-1b）
@@ -3134,12 +3378,6 @@ fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> P
                     return Poll::Rescan;
                 }
             }
-            if let Some(&a) = c.addrs.first() {
-                if w::rd_u64(h, a) != Some(c.re_class) {
-                    why("排期表对象头变了");
-                    return Poll::Rescan;
-                }
-            }
         }
 
         let chain_status = match &chain {
@@ -3163,6 +3401,8 @@ fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> P
                 boss_damage: Vec::new(),
                 boss_total: 0,
                 boss_hp: 0,
+                boss_hp_ratio: -1.0,
+                boss_hits: Vec::new(),
                 boss_players: Vec::new(),
                 battle_pairs: Vec::new(),
                 char_output: Vec::new(),
@@ -3191,6 +3431,17 @@ fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> P
         // 链上没有根对象（还没建出来 / 读失败）→ 退回服务端那份状态：本局当前回合的权威出怪也在它身上
         if status.is_none() {
             status = c.status_addr.and_then(|a| read_status(h, a));
+        }
+        // **服务端算的「每人对领袖伤害」**（`AutoChessBattlePlayerRuntimeInfo.bossDamage@0x34`）
+        // 只在服务端那份状态对象上有，客户端链上那份没有 —— 这里按 uid 补一次（ADR-0204 §16）。
+        if let (Some(st), Some(a)) = (status.as_mut(), c.status_addr) {
+            if let Some(srv) = read_status(h, a) {
+                for p in st.players.iter_mut() {
+                    if let Some(q) = srv.players.iter().find(|q| q.uid == p.uid) {
+                        p.boss_damage = q.boss_damage;
+                    }
+                }
+            }
         }
         // **上一局的结算对象还活着**（ADR-0072）：`state=7 round=15` 类指针全对，但它不是本局的。
         // 不采用 —— 本局状态对象一般几秒内就建出来；这中间看板宁可写「—」。
@@ -3240,10 +3491,20 @@ fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> P
                     // 读到的 `bossHp` 可能是上一场的残留。
                     if !rows.is_empty() {
                         st.boss_hp = boss_hp_ceiling(center, st.round, hp);
+                        st.boss_hp_ratio = boss_hp_ratio_of(h, center);
                     }
                     st.boss_players = read_boss_players(h, center, st.boss_hp);
                     st.boss_damage = rows;
                 }
+                // 上行那份「每棋子对领袖伤害」（ADR-0204 §9）：与榜单前三互补，而且**不截断**；
+                // 取的时候顺便按 `(seed, round)` 归并。非首领回合这里恒空。
+                // **领袖倒了之后不再累加**（ADR-0204 §14）：那几秒客户端还在上报，服务端不记。
+                let dead = boss_died(seed_now, st.round, st.boss_hp_ratio);
+                st.boss_hits = drain_boss_hits(seed_now, st.round, dead);
+                // 上行那份的汇总行（ADR-0204 §9）：**放在 state 判断之外**，否则结算那一拍
+                // （state=7）不写，`[bosshist]` 也永远不会触发。
+                let self_idx_all = w::rd_i32(h, center + 0x38).unwrap_or(0);
+                log_boss_hits(app, st.round, st.state, self_idx_all, &st.boss_hits);
                 // 实验线（ADR-0116 §6）：**不能挂在 `bossDamageList` 下面** —— 那张表只在首领战里
                 // 有内容，普通回合读不到它的时候整段探针都不会跑（2026-12-07 06:1x~06:2x 的教训）。
                 //   ① `BattleStats.charAdvancedStats`：每名干员打**所有敌人**的总输出；
@@ -3285,6 +3546,20 @@ fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> P
                         *g = (seed_now, st.round, outs.clone());
                     }
                     log_char_output(app, st.round, &outs);
+                    // 首领战里再摊两份原件（ADR-0203）：整张表（含还没并的 `token_*` / `trap_*`）
+                    // 与「表合计 vs 榜单我这几行」。前者回答「召唤物有多少、有没有认不出的」，
+                    // 后者回答「这张表到底比游戏榜单少多少」。看队友那几拍不写（表是他那场的）。
+                    if !spectating && !st.boss_damage.is_empty() {
+                        log_char_raw(app, st.round, h, center);
+                        log_output_gap(
+                            app,
+                            st.round,
+                            st.state,
+                            self_idx,
+                            &outs,
+                            &st.boss_damage,
+                        );
+                    }
                     log_char_advanced(app, st.round, h, center);
                     // 击杀 / 漏怪：`BattleStats.enemyStats`（ADR-0130）
                     if let Some(lg) = battle_logger(h, center) {
@@ -3450,15 +3725,12 @@ fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> P
                 }
             }
         }
-        // ---- 出怪排期（列表）----
-        // 三个来源，优先级不一样：
-        //   · **权威行** = 服务端 `AutoChessBattleSceneStatus.roundEnemies@0x30`（**本局的当前回合**）；
-        //     状态对象不在就退链上 `SceneRoundEnemyData.roundEnemies`（同一份数据的客户端副本）；
-        //   · **列表** = 扫堆找到的那批 `AutoChessBattleRoundEnemyInfo`（整局 15 回合）。
-        // 上一局的表对象可能还活着（ADR-0053 踩过），它的行会和本局的混在一起 —— 2026-11-25
-        // 第 1 回合的卡上同时出现「潜水员（type 4）」和「磨砻（type 3）」，用户当场指出不可能。
-        // 所以两道闸：① 用权威行定出「哪一段堆区才是本局的表」，别的段整段丢；
-        // ② 当前回合一律用权威行覆盖。另外每回合只允许一个 `type`（一回合就是一类特训）。
+        // ---- 出怪排期（ADR-0208）----
+        // 只有两个来源：
+        //   · **整局表** = `AutoChessBattleSceneLoadingReadyUp.roundEnemies`（15 回合，冷启动读一次）；
+        //   · **当前回合权威行** = 服务端 `AutoChessBattleSceneStatus.roundEnemies@0x30`，
+        //     状态对象不在就退链上 `SceneRoundEnemyData.roundEnemies`（同一份数据的客户端副本）。
+        // 当前回合权威行用来校验整局表属于本局，并在之后纠正当前回合。旧扫堆表 / 只补不删累计已删。
         let cur_round = status.as_ref().map(|s| s.round).unwrap_or(0);
         // **回合只许往前走**（用户 2026-11-30：「回合计数经常错」）。
         //
@@ -3480,7 +3752,7 @@ fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> P
         // 别的回合的行（换回合前客户端先把下一回合填进来）一行都不能碰当前回合。
         //
         // 2026-12-05 实机：R14 结束那一拍 `status.round` 还是 14，`roundEnemies` 已经是 R15 的
-        // `深池侦察犬×30 / 假想敌：丛生×6`。早先整批挂到 `cur_round`，再被 `auth_rounds` 整份替换，
+        // `深池侦察犬×30 / 假想敌：丛生×6`。早先整批挂到 `cur_round`，
         // R14 的类型当场从 FLY 翻成 REFLECTION —— 回合计数变成「飞行 2/3、折射 4/3」。
         let status_rounds = c
             .status_addr
@@ -3497,49 +3769,7 @@ fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> P
                 }
             }
         }
-        let anchor = if (1..=15).contains(&cur_round) && !auth.is_empty() {
-            Some((cur_round as u32, auth.as_slice()))
-        } else {
-            None
-        };
-        let snap = read_snapshot(h, &c.addrs, &c.keymap, c.re_class, anchor);
-        let mut rounds = match &chain {
-            // 链上一共几回合 vs 扫堆几回合：谁多要谁（链上通常只有当前回合）
-            Some(ch) if ch.rounds.len() > snap.len() => ch.rounds.clone(),
-            _ => snap,
-        };
-        // **链上那份是「本局根对象」下面的表**，不可能混进别的局 —— 它覆盖的回合一律以它为准，
-        // 覆盖掉扫堆那份（扫堆会同时看见好几张表：2026-11-26 实机 125/134/226/118 行在抢，
-        // 用户报的「第一/第二回合出怪错了」就是拿到了别局的行）。
-        let mut chain_covered = 0usize;
-        // 链上覆盖了哪几个回合（行非空）：这几个回合在合并时整份替换，不和累计那份并
-        let mut auth_rounds: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
-        if let Some(ch) = &chain {
-            for (r, rows) in &ch.rounds {
-                if rows.is_empty() {
-                    continue;
-                }
-                chain_covered += 1;
-                auth_rounds.insert(*r);
-                rounds.insert(*r, rows.clone());
-            }
-        }
-        if (1..=15).contains(&cur_round) && !auth.is_empty() {
-            rounds.insert(cur_round as u32, auth.clone());
-            auth_rounds.insert(cur_round as u32);
-        }
-        if chain_covered > 0 {
-            // 只在「覆盖的回合数」变化时写一行：原来每拍都写，一局能刷几千行
-            static LAST_COVERED: std::sync::atomic::AtomicUsize =
-                std::sync::atomic::AtomicUsize::new(usize::MAX);
-            if LAST_COVERED.swap(chain_covered, Ordering::SeqCst) != chain_covered {
-                crate::log_line(
-                    app,
-                    &format!("排期：链上权威 {chain_covered} 回合（覆盖扫堆那份）"),
-                );
-            }
-        }
-        clean_round_types(&mut rounds);
+
 
         // 悬赏 / 自战排期（ADR-0048 §9）：本回合**真的要出哪几只**。
         // 从服务端那份 `selfBattleInfo` 读（带 `instIdList`，已经合并好排期 + 悬赏），
@@ -3572,7 +3802,7 @@ fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> P
         }
         // 盟约层数探针（ADR-0047 §3.3）：真层数以服务端 prep 条目里的 `stackCnt` 为准；
         // 客户端 `GarrisonBond` 在 11-24 构建里也带层数（0x20/0x24/0x28），但那是镜像、
-        // 可能滞后，这里不混用（兜底方案见 ADR-0151 §9）。每拍顺手记一条。
+        // 可能滞后，这里不混用（兜底方案见 ADR-0151 §3）。每拍顺手记一条。
         if let Some(a) = c.status_addr {
             let want_rescan = capture_prep_bonds(
                 app,
@@ -3744,12 +3974,9 @@ fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> P
                 Some((bc, t, battle_game_secs(h, bc)))
             });
             let mut guard = record_book(key, book_seed);
-            match guard.as_mut() {
+            let book = match guard.as_mut() {
                 Some(b) => {
                     // 本局基线：第一次进 poll 时把「赛季 → 总奖杯」拍一张；结算后再拍一张，差值就是本局获得。
-                    if b.trophy_base.is_none() {
-                        b.trophy_base = trophy_snapshot().map(|(_, m)| m);
-                    }
                     if let Some(stt) = status.as_ref() {
                         let started = b.absorb_phase(stt.round, stt.state, battle_clock);
                         // 诊断：新的一段写一行（含 BattleController 地址），换场那几拍一眼能看出来
@@ -3817,32 +4044,34 @@ fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> P
                                         ),
                                     );
                                     b.settle = Some(s);
+                                    // **由结算结论推断奖杯数**（ADR-0206）：奖杯探针定位不到 `PlayerData`
+                                    // 时（2026-12-14 那批老记录）光靠差值拿不到数；难度在 `scene.modeId` 里
+                                    // （结算那几拍 scene 常常已经没了 → 用 `last_scene` 那份）。
+                                    let mode_id = scene
+                                        .as_ref()
+                                        .and_then(|s| s.mode_id.clone())
+                                        .or_else(|| {
+                                            b.last_scene.as_ref().and_then(|s| s.mode_id.clone())
+                                        });
+                                    if let (Some(st), Some(mode)) = (b.settle.as_ref(), mode_id.as_deref()) {
+                                        b.trophy = crate::settlement::trophy_from_settle(
+                                            &st.kind, st.round, mode,
+                                        );
+                                        if let Some(t) = b.trophy {
+                                            crate::log_line(
+                                                app,
+                                                &format!(
+                                                    "[trophy] R{} 由结算推断 +{t}（{} {}）",
+                                                    st.round, st.kind, mode
+                                                ),
+                                            );
+                                        }
+                                    }
                                 }
                                 None => crate::log_line(
                                     app,
                                     &format!("[settle] R{} 没读到结算对象（结果这局空缺）", stt.round),
                                 ),
-                            }
-                        }
-                        // 结算：拿「赛季总奖杯」的差值（ADR-0164）。服务端可能晚一两拍才写回，
-                        // 结算屏会持续十几秒，这里每拍重试；读到一次就定住。
-                        if matches!(stt.state, 7 | 8 | 9) && b.trophy.is_none() {
-                            if let (Some(base), Some((_, now))) =
-                                (b.trophy_base.as_ref(), trophy_snapshot())
-                            {
-                                let mut delta = 0i32;
-                                for (k, v) in &now {
-                                    if let Some(old) = base.get(k) {
-                                        delta += *v - *old;
-                                    }
-                                }
-                                if delta != 0 {
-                                    b.trophy = Some(delta);
-                                    crate::log_line(
-                                        app,
-                                        &format!("[trophy] R{} 本局 +{}", stt.round, delta),
-                                    );
-                                }
                             }
                         }
                     }
@@ -4119,7 +4348,18 @@ fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> P
                     }
                     // **首领回合的干员输出**（ADR-0116）：按回合取最大值累计，同时把「读到了什么」
                     // 写一行 [`bossdmg`] 日志 —— 实机对游戏面板（前三名的百分比）就靠这一行。
+                    // **换回合时把上一回合最后几击补回上一回合**（ADR-0204 §18）：`drain_boss_hits`
+                    // 换桶那一拍取到的是上一场末尾的击，不回填的话记录页那一回合会短一截
+                    // （2026-12-14 23:34 那局 R14：`跨回合丢26` 就这么丢过一次）。
+                    if let Some((r, rows)) = take_boss_flush() {
+                        b.absorb_boss_hits(r, &rows);
+                    }
                     if let Some(st) = status.as_ref() {
+                        // 上行那份「每棋子实例对领袖伤害」：**不挂在榜单下面**（非首领回合也可能有），
+                        // 每拍都收一次，按回合取最大值（ADR-0204 §17）。
+                        if !st.boss_hits.is_empty() {
+                            b.absorb_boss_hits(st.round, &st.boss_hits);
+                        }
                         if !st.boss_damage.is_empty() {
                             b.absorb_boss_damage(
                                 st.round,
@@ -4128,6 +4368,16 @@ fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> P
                                 &st.boss_players,
                             );
                             log_boss_damage(app, st, scene.as_ref());
+                            // 同一拍把「我方表合计 vs 榜单我这几行」并排写一行（ADR-0203）：
+                            // 结算那一拍两边的数都是最终值，差多少一目了然。
+                            log_output_gap(
+                                app,
+                                st.round,
+                                st.state,
+                                self_index_now,
+                                &st.char_output,
+                                &st.boss_damage,
+                            );
                         }
                         if !st.battle_pairs.is_empty() {
                             b.note_damage_pairs(st.round, &st.battle_pairs);
@@ -4140,70 +4390,149 @@ fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> P
                             b.note_char_output(st.char_output_round, &st.char_output);
                         }
                     }
-                    let mut rec = b.snapshot(scene.as_ref().map(|s| s.self_index).unwrap_or(0));
+                    let rec = b.snapshot(scene.as_ref().map(|s| s.self_index).unwrap_or(0));
                     // ---- 对局会话（ADR-0050）：开始时间 / 结束时间 / 阶段 / 结算落盘 ----
                     let now = now_secs();
                     if b.started_at == 0 {
                         b.started_at = now;
                     }
-                    let phase = session_phase_of(status.as_ref());
-                    // 结算称号（ADR-0192）：结算屏可能只挂几秒，先同步读一次（约 2.4 s），
-                    // 读到就随记录一起落盘；读不到再由落盘后的独立探针补。
-                    if phase == "结算" && b.saved_path.is_none() {
-                        std::thread::sleep(Duration::from_millis(400));
-                        if let Some(titles) = read_settle_titles(h, c.pid) {
-                            rec.titles = titles;
-                        }
-                    }
+                    let phase = crate::settlement::session_phase_of(status.as_ref());
                     if (phase == "结算" || phase == "结束") && b.ended_at == 0 {
                         b.ended_at = now;
                     }
-                    // 进结算就把「对局记录 + 本局状态」落一份 JSON（一局只写一次）
-                    if b.ended_at > 0 && b.saved_path.is_none() {
-                        // 这一拍可能已经读不到场景对象 → 用最后一拍那份兜底（`last_scene`），
-                        // 文件名里的地址也从它取，否则就是 `-0`。
+
+                    let mut pending_save = None;
+                    let mut probe_path = None;
+                    // 先抄一份：`Save` 分支登记 claim 之后不再做可能 panic 的分配。
+                    let mut saved_path = b.saved_path.clone();
+                    if b.ended_at > 0 && b.save_claim.is_none() {
+                        let saved_in_memory = b.saved_path.clone();
                         let save_scene = scene.clone().or_else(|| b.last_scene.clone());
-                        let addr_fb = save_scene
-                            .as_ref()
-                            .map(|s| s.addr.clone())
-                            .or_else(|| key.map(|a| format!("0x{a:X}")))
-                            .unwrap_or_default();
-                        // 排期用**累计**那份：结算这一拍现读的表可能已经拆了（ADR-0154）
-                        let save_schedule = saved_schedule_now();
-                        b.saved_path = save_match_json(
-                            app,
-                            &rec,
-                            save_scene.as_ref(),
-                            status.as_ref(),
-                            &save_schedule,
-                            b.started_at,
-                            b.ended_at,
-                            b.seed,
-                            &addr_fb,
-                            "settle",
-                        );
-                        // 结算称号（ADR-0192）：落盘后起独立探针补写；读不到就空着，不猜
-                        if let Some(path) = b.saved_path.clone() {
-                            spawn_settle_titles_probe(app.clone(), path);
+                        if saved_in_memory.is_none() {
+                            // 盟约层数探针：这一局到此为止，把还没刷的「末拍」补进 app.log
+                            flush_prep_bonds(app);
+                        }
+                        let seed = crate::settlement::seed_of(save_scene.as_ref(), b.seed);
+                        let saved_on_disk = if saved_in_memory.is_none() {
+                            matches_dir(app).and_then(|d| saved_seed_lookup(&d, seed))
+                        } else {
+                            None
+                        };
+                        let addr_fb = key.map(|a| format!("0x{a:X}")).unwrap_or_default();
+                        let verdict = crate::settlement::observe(crate::settlement::DecisionInput {
+                            records: &rec,
+                            scene: save_scene.as_ref(),
+                            status: status.as_ref(),
+                            started_at: b.started_at,
+                            ended_at: b.ended_at,
+                            seed_fallback: b.seed,
+                            addr_fallback: &addr_fb,
+                            end_reason: crate::settlement::EndReason::Settle,
+                            saved_in_memory: saved_in_memory.as_deref(),
+                            saved_on_disk: saved_on_disk.as_deref(),
+                        });
+                        match verdict {
+                            crate::settlement::Verdict::Save(draft) => {
+                                // claim 在最后一步才写进 RecBook：之后不再做可能 panic 的事，
+                                // 锁释放后马上用 SaveClaim guard 接管（ADR-0214）。
+                                let token = SAVE_CLAIM_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+                                b.save_claim = Some(token);
+                                pending_save = Some((token, draft));
+                            }
+                            crate::settlement::Verdict::AlreadySaved(path) => {
+                                if saved_in_memory.is_none() {
+                                    b.saved_path = Some(path.clone());
+                                    saved_path = Some(path.clone());
+                                    probe_path = Some(path);
+                                }
+                            }
+                            crate::settlement::Verdict::Nothing(crate::settlement::Why::Empty) => {
+                                log_empty_settle(app, b.started_at, b.ended_at, "settle");
+                            }
+                            crate::settlement::Verdict::Nothing(_) => {}
                         }
                     }
-                    let sess = LiveSession {
+                    Some(BookSnapshot {
+                        rec,
                         started_at: b.started_at,
                         ended_at: b.ended_at,
+                        seed: b.seed,
+                        saved_path,
+                        pending_save,
+                        probe_path,
+                    })
+                }
+                None => None,
+            };
+            // 锁在这里释放：称号等待 / 写文件都不再持有 RecBook。
+            drop(guard);
+            // 认领已经登记在 RecBook 里；**先**拿 guard 接管，后面的任何 panic 都能把
+            // `save_claim` 清掉（ADR-0214）。
+            let mut pending_claim = book
+                .as_ref()
+                .and_then(|b| b.pending_save.as_ref())
+                .map(|(token, _)| SaveClaim::new(*token));
+
+            match book {
+                Some(mut book) => {
+                    let phase = crate::settlement::session_phase_of(status.as_ref());
+                    let mut saved_path = book.saved_path;
+                    if let Some(path) = book.probe_path.take() {
+                        // 磁盘索引已有、这次才发现的旧路径：探针只是补称号，不阻塞当前拍。
+                        spawn_settle_titles_probe(app.clone(), path);
+                    }
+                    if let Some((token, mut draft)) = book.pending_save.take() {
+                        let claim = pending_claim
+                            .take()
+                            .unwrap_or_else(|| SaveClaim::new(token));
+                        // ADR-0192：结算屏可能只挂几秒，同步读一次称号（现在不再占 RecBook 锁）。
+                        if phase == "结算" {
+                            std::thread::sleep(Duration::from_millis(400));
+                            if let Some(titles) = read_settle_titles(h, c.pid) {
+                                draft.records.titles = titles.clone();
+                                book.rec.titles = titles;
+                            }
+                        }
+                        let clock = crate::settlement::SaveClock {
+                            saved_at: now_secs(),
+                            local_stamp: local_time_text(),
+                        };
+                        let env = crate::settlement::MatchEnv {
+                            net_scene: crate::netsniff::snapshot(),
+                            hud_run: load_hud_run(app),
+                            rounds: saved_schedule_now(),
+                        };
+                        let plan = draft.plan(clock, env);
+                        let path = write_match_plan(app, &plan);
+                        if let Some(p) = path.clone() {
+                            spawn_settle_titles_probe(app.clone(), p);
+                        }
+                        claim.finish(path.as_deref());
+                        saved_path = path;
+                    }
+                    let sess = LiveSession {
+                        started_at: book.started_at,
+                        ended_at: book.ended_at,
                         phase,
-                        saved: b.saved_path.clone(),
-                        seed: scene.as_ref().map(|s| s.stage_seed).unwrap_or(b.seed),
+                        saved: saved_path,
+                        seed: scene.as_ref().map(|s| s.stage_seed).unwrap_or(book.seed),
                     };
-                    let out = if rec.players.is_empty() && rec.escapes.is_empty() {
+                    let out = if book.rec.players.is_empty() && book.rec.escapes.is_empty() {
                         None
                     } else {
-                        Some(rec)
+                        Some(book.rec)
                     };
                     (out, Some(sess))
                 }
                 None => (None, None),
             }
         };
+
+        // 落盘认领把锁放开很久；期间若已被新的 start / stop 接管，旧文件可以写，但旧线程
+        // 不要再把 `records` / `session` 写回全局快照（ADR-0214）。
+        if !alive(my_epoch) {
+            return Poll::Stopped;
+        }
 
         // ② 阶段截止时刻**倒退** = 换了一局（同一局里每个阶段都是往后走的）
         if let Some(st) = &status {
@@ -4276,33 +4605,37 @@ fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> P
             }
         }
 
-        let total: usize = rounds.values().map(|v| v.len()).sum();
-        // 【诊断】这一拍覆盖了几个回合（用户 2026-11-28：「15 回合的出怪排期最早什么时候拿到」）。
-        // 行数看不出**时刻**：70 行可能是 15 个回合，也可能只盖了 3 个（每回合 20 多行）。
-        // 落盘证据另有一条：`hudRun.battleSig` 由前端从同一份排期拼出来，20 局落盘全是 15 段
-        // —— 说明「齐不齐」不是问题，**什么时候齐**才是。
-        let covers = rounds.len();
-        // 场景数据在、排期不在 = **准备阶段**：这时候「表空」是正常的，不该当成换局一直重扫。
-        // ⚠️ **不要**再要求 `c.addrs.is_empty()`：准备阶段手上可能还挂着一组上一局的残留表，
-        // 那样 `scene_only` 永远假 —— 场景数据读到了也上不了屏（2026-11-24 17:3x 实测）。
-        let scene_only = total == 0 && scene.is_some();
-        // 表对象还在（对象头上面刚核过）、但这一拍一行都读不出来：**不是换局**，
-        // 是行被过滤光了（对象被复用 / 字段越界）。这种情况也按慢节奏退让，
-        // 否则就是「扫 6.2 s → 空 3 s → 再全量扫」的死循环（2026-11-24 实测）。
-        let table_alive_empty = total == 0 && !c.addrs.is_empty();
-        if total == 0 && !scene_only && !table_alive_empty {
-            empty_polls += 1;
+        let new_seed = scene.as_ref().map(|s| s.stage_seed).unwrap_or(0);
+        let log_state = status.as_ref().map(|s| s.state);
+        // ADR-0208：本局排期是否已经用 LoadingReadyUp 一次定稿；换局（seed 变）就当没冻。
+        let frozen_now = with_state(|s| crate::snapshot::frozen_for(s, new_seed));
+        // 冻结前：当前回合的服务端权威行在手时，读一次 LoadingReadyUp 的整局表。
+        //
+        // 前置条件只留三个真正与「拿这张表」有关的：
+        //   · 已冻结就不再读；
+        //   · 在对局阶段（state 2..=6）且当前回合在 1..=15；
+        //   · auth（当前回合服务端权威行）非空 —— 它用来校验宿主表属不属于本局。
+        //
+        // **seed 不参与**：LRU 表的身份由当前回合 auth 校验，seed 只用于「换局时清冻结」。
+        // 节流只在 `try_lru_schedule` 里按时间做；这里每拍都试，不靠 sig 变化才触发。
+        let lru_now = if !frozen_now
+            && matches!(log_state, Some(2..=6))
+            && (1..=15).contains(&cur_round)
+            && !auth.is_empty()
+        {
+            try_lru_schedule(app, h, &auth, cur_round)
         } else {
-            empty_polls = 0;
-        }
+            None
+        };
         let sig = format!(
-            "{}|{}|{}|{}|{}|{}",
-            serde_json::to_string(&rounds).unwrap_or_default(),
+            "{}|{}|{}|{}|{}|{}|{}",
+            serde_json::to_string(&lru_now.is_some()).unwrap_or_default(),
             serde_json::to_string(&status).unwrap_or_default(),
             serde_json::to_string(&scene).unwrap_or_default(),
             serde_json::to_string(&records).unwrap_or_default(),
             serde_json::to_string(&session).unwrap_or_default(),
-            serde_json::to_string(&bounty).unwrap_or_default()
+            serde_json::to_string(&bounty).unwrap_or_default(),
+            serde_json::to_string(&(frozen_now, cur_round)).unwrap_or_default()
         );
         // 供下面「同一局只收一次工」用（`scene` 随后会被 move 进快照）
         let scene_seed_i64 = scene.as_ref().map(|sc| sc.stage_seed as i64).unwrap_or(0);
@@ -4333,16 +4666,22 @@ fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> P
             let now = now_ms();
             if now.saturating_sub(LAST_BEAT.load(Ordering::Relaxed)) >= 10_000 {
                 LAST_BEAT.store(now, Ordering::Relaxed);
+                let (sched_rows, sched_rounds) = with_state(|s| {
+                    (
+                        s.rounds.values().map(|v| v.len()).sum::<usize>(),
+                        s.rounds.len(),
+                    )
+                });
                 crate::log_line(
                     app,
                     &format!(
-                        "[poll] state={:?} round={:?} status_addr={} chain={} rows={} covers={} scene={} why={}",
+                        "[poll] state={:?} round={:?} status_addr={} chain={} sched={}/{} scene={} why={}",
                         status.as_ref().map(|s| s.state),
                         status.as_ref().map(|s| s.round),
                         c.status_addr.is_some(),
                         chain.is_some(),
-                        total,
-                        covers,
+                        sched_rows,
+                        sched_rounds,
                         scene.is_some(),
                         last_why()
                     ),
@@ -4351,11 +4690,7 @@ fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> P
         }
         if sig != last {
             last = sig;
-            // 这一拍读到的 `stageSeed`（判「排期是不是还在同一局里」；换局就整份换掉）
-            let new_seed = scene.as_ref().map(|s| s.stage_seed).unwrap_or(0);
-            // 「读数」这一行要在状态锁里算完累计数（看板画的是累计那份，不是这一拍的碎片），
-            // 所以先把状态搬进闭包之前要用的几个字段抄出来。
-            let log_state = status.as_ref().map(|s| s.state);
+            // 「读数」这一行要用的字段先抄出来（scene/status 随后会被 move 进快照）。
             let log_round = status.as_ref().map(|s| s.round);
             let log_scene = scene.is_some();
             let log_boss = scene
@@ -4365,54 +4700,34 @@ fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> P
             let log_players = records.as_ref().map(|r| r.players.len()).unwrap_or(0);
             let log_extra = bounty.as_ref().map(|b| b.extra_total).unwrap_or(-1);
             let log_owners = bounty.as_ref().map(|b| b.players.len()).unwrap_or(0);
-            // 累计后的行数 / 回合数（写进「读数」一行；看板上的数字是这一份）
-            let mut acc = (total, covers);
+            // 整局表定稿后的行数 / 回合数（写进「读数」一行；看板上的数字是这一份）
+            let mut acc: (usize, usize) = (0, 0);
             with_state(|s| {
-                // 「扫描中」只在**真的在扫**的时候写；门外空转的那几拍是 `idle` —— 不然
-                // 用户永远看到「扫描中…」，而实际上它只是每隔几秒重扫一次、什么都没读到。
-                s.phase = if total == 0 && status.is_none() && !scene_only && !table_alive_empty {
+                // ADR-0208 / ADR-0213：整局表冻结、换局解除、当前回合权威行覆盖都由
+                // `snapshot::apply_schedule` 一处决定；这里只负责传入这一拍的读数。
+                let tick = crate::snapshot::ScheduleTick {
+                    seed: new_seed,
+                    lru: lru_now.as_ref(),
+                    auth: &auth,
+                    round: cur_round,
+                };
+                *s = crate::snapshot::apply_schedule(std::mem::take(s), tick);
+                acc = (
+                    s.rounds.values().map(|v| v.len()).sum(),
+                    s.rounds.len(),
+                );
+                // 「扫描中」只在**真的在扫**的时候写；门外空转的那几拍是 `idle`。
+                s.phase = if acc.0 == 0 && status.is_none() {
                     "scanning"
                 } else {
                     "live"
                 }
                 .into();
-                // **排期只增不减**（2026-11-30 用户：「每回合出怪还是不稳定，特别是前几个回合」）。
-                //
-                // 客户端在备战期 / 换阶段会把出怪表整张重建，重建中的几拍扫出来只有几行
-                // （实机 R2 备战 `排期8行/4回合`，进战斗才回到 `108行/15回合`）。以前这里
-                // **按回合整份覆盖**，碎片一来就把先前读到的行冲掉 —— 看板跟着缩水 / 跳变。
-                // 现在按 `(action, key, kind)` 取并集、只数取大，先读到的行永远在；
-                // 同一局判据用 `rounds_seed`（0 = 还没读出来，按同一局处理，不能每拍都换）。
-                let auth_round = if (1..=15).contains(&cur_round) && !auth.is_empty() {
-                    Some((cur_round as u32, auth.as_slice()))
-                } else {
-                    None
-                };
-                let (merged, seed) = merge_round_snapshot(
-                    &s.rounds,
-                    s.rounds_seed,
-                    &rounds,
-                    new_seed,
-                    auth_round,
-                    &auth_rounds,
-                    // 整份（15 回合齐全）+ 根对象认出来了 → 这一拍可以整份顶掉累计那份
-                    rounds.len() >= 15 && c.center_addr.is_some(),
-                );
-                s.rounds = merged;
-                s.rounds_seed = seed;
-                acc = (
-                    s.rounds.values().map(|v| v.len()).sum(),
-                    s.rounds.len(),
-                );
                 // 【诊断】当前回合的排期长什么样（每回合一行，ADR-0131）。
-                //
-                // 用户 2026-12-08：「第二回合出怪又读错了」—— 出怪卡片的类型来自这张表，
-                // 而这张表是多拍并集出来的，光看「108 行/15 回合」永远不知道这一回合到底读了什么。
-                // 把这回合的行原样写出来，下次对着游戏一看就知道是少了一条、多了别人的、还是名字不对。
                 if (1..=15).contains(&cur_round) {
                     static LAST_SCHED_ROUND: std::sync::atomic::AtomicI32 =
                         std::sync::atomic::AtomicI32::new(0);
-                    if LAST_SCHED_ROUND.load(Ordering::Relaxed) != cur_round {
+                    if LAST_SCHED_ROUND.load(Ordering::Relaxed) != cur_round || lru_now.is_some() {
                         LAST_SCHED_ROUND.store(cur_round, Ordering::Relaxed);
                         let rows = s.rounds.get(&(cur_round as u32)).cloned().unwrap_or_default();
                         let body: Vec<String> = rows
@@ -4422,7 +4737,8 @@ fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> P
                         crate::log_line(
                             app,
                             &format!(
-                                "[schedule] R{cur_round} seed={seed} n={} | {}",
+                                "[schedule] R{cur_round} seed={} n={} | {}",
+                                s.rounds_seed,
                                 rows.len(),
                                 body.join(" ")
                             ),
@@ -4437,23 +4753,30 @@ fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> P
                 s.records = records;
                 s.session = session.clone();
                 s.error = None;
-                s.note = if scene_only {
-                    Some("准备阶段（对局还没开始）/ 刚进对局：盟约 / 首领已经读到，出怪排期进对局后自动读".into())
-                } else if table_alive_empty {
-                    Some("排期对象在、但这一拍一行都读不出来（多半是被回收 / 复用的旧对象）；10 秒后重扫".into())
-                } else if total == 0 && s.status.is_none() {
+                s.note = if acc.0 == 0 && s.scene.is_some() {
+                    Some("准备阶段（对局还没开始）/ 刚进对局：整局排期在 LoadingReadyUp 可用后自动读".into())
+                } else if acc.0 == 0 && s.status.is_none() {
                     Some("出怪表刚换过（换局 / 进新作战），正在重新读".into())
                 } else {
                     None
                 };
             });
+            if let Some(lru) = &lru_now {
+                crate::log_line(
+                    app,
+                    &format!(
+                        "排期：LoadingReadyUp 整局一次定稿（{} 回合 / {} 行；当前回合 R{cur_round} 权威行校验通过）",
+                        lru.len(),
+                        lru.values().map(|v| v.len()).sum::<usize>()
+                    ),
+                );
+            }
             // 【诊断】这一拍到底读到了什么（只在变化时写）。排查「某一段没数据」时，看这一行就知道
-            // 是「压根没读到」还是「读到了但界面不画」；括号里是**累计**（看板画的那份）——
-            // 碎片拍（`排期8行/4回合`）如果没让括号里的数变小，就说明「只增不减」生效了。
+            // 是「压根没读到」还是「读到了但界面不画」；括号里是看板画的那份（整局表或当前回合权威行）。
             crate::log_line(
                 app,
                 &format!(
-                    "读数：state={:?} round={:?} 排期{total}行/{covers}回合（累计{}行/{}回合）场景={} 首领={} 记录={}人 悬赏额外={} 归属={}人",
+                    "读数：state={:?} round={:?} 排期{}行/{}回合 场景={} 首领={} 记录={}人 悬赏额外={} 归属={}人",
                     log_state, log_round, acc.0, acc.1, log_scene, log_boss, log_players, log_extra, log_owners,
                 ),
             );
@@ -4468,7 +4791,6 @@ fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> P
             let seed = scene_seed_i64;
             let prev = DONE_SEED.swap(seed, Ordering::SeqCst);
             if seed == 0 || prev != seed {
-                AUTO_DONE.store(true, Ordering::SeqCst);
                 return Poll::Done;
             }
             // 同一局又点了一次「启动」：正常点读，别把「结算」再跳一遍
@@ -4484,13 +4806,9 @@ fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> P
             why("布阵字典连续 20 拍读不出条目");
             return Poll::Rescan;
         }
-        if empty_polls >= EMPTY_POLLS_BEFORE_RESCAN {
-            why("整表空超过 3 s");
-            return Poll::Rescan; // 表没了（换局）
-        }
-        // 准备阶段（只有场景数据）/ 「对象在但读不出条目」：都按 10 s 一次的慢节奏重扫。
-        // 不按 3 s 的表空判据来，否则会一直「扫 5 GB → 等 3 s → 再扫」（2026-11-24 实测 38% CPU）。
-        if (scene_only || table_alive_empty) && ticks % 20 == 0 {
+        // 排期还没定稿（整局表没拿到、当前回合也没有权威行）：按 10 s 一次的慢节奏重扫。
+        // 不按 3 s 判据来，否则会一直「扫 5 GB → 等 3 s → 再扫」（2026-11-24 实测 38% CPU）。
+        if with_state(|s| s.rounds.is_empty()) && ticks % 20 == 0 {
             why("慢重扫（10 s 一拍）");
             return Poll::Rescan;
         }
@@ -4558,8 +4876,8 @@ fn finalize_abandoned(app: &tauri::AppHandle) -> bool {
     let self_index = snap.scene.as_ref().map(|s| s.self_index).unwrap_or(0);
     let mut g = record_book(None, 0);
     let Some(b) = g.as_mut() else { return false };
-    // 已经落过盘 / 这一局还没开始记（大厅里的残留）→ 不动
-    if b.saved_path.is_some() || b.started_at == 0 {
+    // 已经落过盘 / 这一局还没开始记（大厅里的残留）/ 另一拍正在写 → 不动
+    if b.saved_path.is_some() || b.started_at == 0 || b.save_claim.is_some() {
         return false;
     }
     // `ended.json` 比这一局开始还早 = 上一局留下的信号，不是这一局的
@@ -4570,31 +4888,63 @@ fn finalize_abandoned(app: &tauri::AppHandle) -> bool {
         b.ended_at = ended as i64;
     }
     let rec = b.snapshot(self_index);
-    if rec.players.is_empty() && rec.escapes.is_empty() {
-        return false;
-    }
-    let (started, end, seed) = (b.started_at, b.ended_at, b.seed);
     // 结算那几拍读不到场景 → 用最后一拍那份；地址也从它取，文件名就不会是 `-0`
     let save_scene = b.last_scene.clone();
-    let addr = save_scene
-        .as_ref()
-        .map(|s| s.addr.clone())
-        .unwrap_or_default();
-    let path = save_match_json(
-        app,
-        &rec,
-        save_scene.as_ref(),
-        None,
-        // 快照里那份就是累计排期（中途退出时内存表可能还在，但口径统一用累计那份）
-        &snap.rounds,
-        started,
-        end,
-        seed,
-        &addr,
-        "abandoned",
-    );
-    let Some(path) = path else { return false };
-    b.saved_path = Some(path.clone());
+    let seed = crate::settlement::seed_of(save_scene.as_ref(), b.seed);
+    // 盟约层数探针：这一局到此为止，把还没刷的「末拍」补进 app.log
+    flush_prep_bonds(app);
+    let saved_on_disk = matches_dir(app).and_then(|d| saved_seed_lookup(&d, seed));
+    let started = b.started_at;
+    let ended_at = b.ended_at;
+    let verdict = crate::settlement::observe(crate::settlement::DecisionInput {
+        records: &rec,
+        scene: save_scene.as_ref(),
+        status: None,
+        started_at: started,
+        ended_at,
+        seed_fallback: b.seed,
+        addr_fallback: "",
+        end_reason: crate::settlement::EndReason::Abandoned,
+        saved_in_memory: b.saved_path.as_deref(),
+        saved_on_disk: saved_on_disk.as_deref(),
+    });
+    let mut pending = None;
+    let mut saved_path = None;
+    match verdict {
+        crate::settlement::Verdict::Save(draft) => {
+            let token = SAVE_CLAIM_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+            b.save_claim = Some(token);
+            pending = Some((token, draft));
+        }
+        crate::settlement::Verdict::AlreadySaved(path) => {
+            b.saved_path = Some(path.clone());
+            saved_path = Some(path);
+        }
+        crate::settlement::Verdict::Nothing(crate::settlement::Why::Empty) => {
+            log_empty_settle(app, started, ended_at, "abandoned");
+        }
+        crate::settlement::Verdict::Nothing(_) => {}
+    }
+    drop(g);
+
+    if let Some((token, draft)) = pending {
+        let claim = SaveClaim::new(token);
+        let clock = crate::settlement::SaveClock {
+            saved_at: now_secs(),
+            local_stamp: local_time_text(),
+        };
+        let env = crate::settlement::MatchEnv {
+            net_scene: crate::netsniff::snapshot(),
+            // 快照里那份就是本局排期（中途退出时内存表可能还在，但口径统一用快照那份）
+            hud_run: load_hud_run(app),
+            rounds: snap.rounds.clone(),
+        };
+        let plan = draft.plan(clock, env);
+        let path = write_match_plan(app, &plan);
+        claim.finish(path.as_deref());
+        saved_path = path;
+    }
+    let Some(path) = saved_path else { return false };
     crate::log_line(
         app,
         &format!("这一局中途退出（没有结算阶段）→ 已按「未结算」落盘：{path}"),
@@ -4603,7 +4953,7 @@ fn finalize_abandoned(app: &tauri::AppHandle) -> bool {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn worker(_app: &tauri::AppHandle, _my_epoch: u64) -> Result<(), String> {
+fn worker(_app: &tauri::AppHandle, _my_epoch: u64) -> Result<WorkerEnd, String> {
     Err("这个平台读不了游戏内存".into())
 }
 
@@ -4660,10 +5010,6 @@ const NO_SERVER_STATUS_GAP_SECS: i64 = 20;
 /// 一次扫堆的结果。
 #[cfg(target_os = "windows")]
 struct Found {
-    addrs: Vec<usize>,
-    keymap: std::collections::HashMap<usize, u64>,
-    /// `AutoChessBattleRoundEnemyInfo` 的类指针
-    class: u64,
     /// `AutoChessBattleSceneStatus` 实例（阶段 / 回合 / 倒计时 / 玩家 / 漏怪）
     status_addr: Option<usize>,
     /// 那个实例的类指针（缓存复用时拿它校验「对象还在不在」）
@@ -4717,24 +5063,12 @@ fn ptr_ok(x: u64) -> bool {
 /// 读一个 List 的 `_size`（顺便校验 `_items` 是合法指针）。
 #[cfg(target_os = "windows")]
 fn list_size(h: w::Handle, lp: u64) -> Option<i32> {
-    if lp == 0 || !(0x1_0000..0x8000_0000_0000).contains(&lp) || lp & 7 != 0 {
-        return None;
-    }
-    let items = w::rd_u64(h, lp as usize + 0x10)?;
-    if items == 0 || !(0x1_0000..0x8000_0000_0000).contains(&items) {
-        return None;
-    }
-    let n = w::rd_i32(h, lp as usize + 0x18)?;
-    if (0..=100_000).contains(&n) {
-        Some(n)
-    } else {
-        None
-    }
+    crate::memread::list_size(&LiveMem(h), lp)
 }
 
 /// 读 `AutoChessBattleSceneStatus`（不校验，点读用）。
 ///
-/// 布局（`dump.cs` 2.7.91）：
+/// 布局（随客户端构建变化）：
 /// `+0x10 obUidIndex · +0x14 state · +0x18 round · +0x20 forceEndTs(Unix 秒) ·
 ///  +0x28 runtimePlayers(List) · +0x30 roundEnemies(List) · +0x50 selfBattleInfo ·
 ///  +0x58 helpBattleInfo(escapedEnemies) · +0x70 lastBattleResult · +0x78 settleBattleResult`
@@ -4760,7 +5094,17 @@ fn read_status(h: w::Handle, va: usize) -> Option<LiveStatus> {
             let shop_lv = w::rd_i32(h, p as usize + 0x1C).unwrap_or(0);
             let hp = w::rd_i32(h, p as usize + 0x20).unwrap_or(0);
             let pstate = w::rd_i32(h, p as usize + 0x24).unwrap_or(0);
-            players.push(LivePlayer { uid, hp, shop_lv, finish, connect, state: pstate });
+            // `AutoChessBattlePlayerRuntimeInfo.bossDamage@0x34`（ADR-0204 §16）
+            let boss_damage = w::rd_i32(h, p as usize + 0x34).unwrap_or(0);
+            players.push(LivePlayer {
+                uid,
+                hp,
+                shop_lv,
+                finish,
+                connect,
+                state: pstate,
+                boss_damage,
+            });
         }
     }
     // 联防：helpBattleInfo → escapedEnemies（List<AutoChessBattleEscapedEnemyInfo>）
@@ -4790,6 +5134,8 @@ fn read_status(h: w::Handle, va: usize) -> Option<LiveStatus> {
         boss_damage: Vec::new(),
         boss_total: 0,
         boss_hp: 0,
+        boss_hp_ratio: -1.0,
+        boss_hits: Vec::new(),
         boss_players: Vec::new(),
         battle_pairs: Vec::new(),
         char_output: Vec::new(),
@@ -4895,34 +5241,13 @@ fn bounty_enemies_of_status(
 /// 于是「应出」一直是 `n=0`。
 #[cfg(target_os = "windows")]
 fn list_dict_pairs(h: w::Handle, lp: u64, max: usize) -> Vec<(i32, u64)> {
-    if lp == 0 {
-        return Vec::new();
-    }
-    let Some(n) = w::rd_i32(h, lp as usize + 0x18) else { return Vec::new() };
-    if !(0..=64).contains(&n) {
-        return Vec::new();
-    }
-    let Some(arr) = w::rd_u64(h, lp as usize + 0x10) else { return Vec::new() };
-    if arr == 0 {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for i in 0..(n as usize).min(max) {
-        let e = arr as usize + 0x20 + i * 16;
-        let Some(k) = w::rd_i32(h, e) else { continue };
-        let Some(v) = w::rd_u64(h, e + 8) else { continue };
-        if k == 0 || v == 0 {
-            continue;
-        }
-        out.push((k, v));
-    }
-    out
+    crate::memread::list_dict_pairs(&LiveMem(h), lp, max)
 }
 
 /// 一张 `List<SelfEnemyInfo>` → `[(enemyId, actionIndex, instId)]`（**一只一条**）。
 ///
 /// 元素**已确认是 `SelfEnemyInfo` 对象**（2026-12-01 19:41 那局 `[selfdict]`：37 项、类名逐个认得出来），
-/// 但 `dump.cs` 那份 `enemyId@0x10 · actionIndex@0x18 · instId@0x1C` 读不出串来 ——
+/// 但 `旧版取证资料` 那份 `enemyId@0x10 · actionIndex@0x18 · instId@0x1C` 读不出串来 ——
 /// 说明字段顺序/偏移和 dump 不一致。这里按「`{string enemyId; int actionIndex; int instId}`
 /// 三格紧挨着」这个最可能的排布，把 enemyId 依次试 `0x10 / 0x18 / 0x20`，跟着取 `+8 / +12`；
 /// 哪个偏移读得出 `enemy_*` 就用哪个（同一张表内只认一种，免得一项一个偏移）。
@@ -4934,14 +5259,14 @@ fn list_dict_pairs(h: w::Handle, lp: u64, max: usize) -> Vec<(i32, u64)> {
 /// ```text
 /// 项=SelfEnemyInfo +0x10=0x4c0[i32=1216] +0x18=String「enemy_1223_dmech_2」 +0x20=0x0 …
 /// ```
-/// → **`instId@0x10`、`actionIndex@0x14`、`enemyId@0x18`** —— 和 `dump.cs` 那份
+/// → **`instId@0x10`、`actionIndex@0x14`、`enemyId@0x18`** —— 和 `旧版取证资料` 那份
 /// `enemyId@0x10 / actionIndex@0x18 / instId@0x1C` **整组都不一样**（这一版字段重排了）。
 /// 所以排布必须整组一起试：以前只挪 `enemyId` 的偏移、`inst/action` 仍按「紧跟 +8/+12」读，
 /// 会读到 0，映射就一直是空。
 #[cfg(target_os = "windows")]
 const SELF_ENEMY_LAYOUTS: [(usize, usize, usize); 3] = [
     (0x18, 0x10, 0x14), // 2026-12-01 21:28 实机：inst / action / enemyId
-    (0x10, 0x1C, 0x18), // dump.cs 2.7.91 那一版
+    (0x10, 0x1C, 0x18), // 旧版取证资料 2.7.91 那一版
     (0x20, 0x28, 0x24), // 兜底：整体再后移 8 字节
 ];
 
@@ -5183,7 +5508,7 @@ fn chain_sig(h: w::Handle, data: usize) -> Vec<(usize, usize, i32)> {
 ///
 /// 结构（2026-12-01 06:04 那局 `[selfdict]` 实机摊开）：
 /// `enemyInfos` 是 **`ListDict<int uid, List<SelfEnemyInfo>>`**（4 条，键 = 玩家序号），
-/// 不是 dump.cs 说的 `List<SelfEnemyInfo>`；`SelfEnemyInfo{enemyId@…, actionIndex@…,
+/// 不是 旧版取证资料 说的 `List<SelfEnemyInfo>`；`SelfEnemyInfo{enemyId@…, actionIndex@…,
 /// instId@…}` **一只一条** —— 所以按 `(enemyId, action)` 合并只数。
 ///
 /// 为什么映射要收 4 个人的：实例号整场唯一，`337`/联防流水里只给 inst，
@@ -5228,7 +5553,7 @@ fn bounty_enemies_of_chain(
             }
         }
     }
-    // 老路兜底：`+0x10` 直接就是 `List<SelfEnemyInfo>`（dump.cs 那一版排布）
+    // 老路兜底：`+0x10` 直接就是 `List<SelfEnemyInfo>`（旧版取证资料 那一版排布）
     if !got_any {
         let lp = w::rd_u64(h, data + 0x10).unwrap_or(0);
         for (id, action, inst) in self_enemy_infos_of(h, lp) {
@@ -5501,7 +5826,7 @@ fn bounty_raw_dump(h: w::Handle, va: usize, round: i32, state: i32) -> String {
 /// `effectId` 应当就是 `autochess_bounties.json` 里那条悬赏的 `key`（`enemyInitial_1`）——
 /// 2026-11-25 的探针只在结算局抓到过空表，等实机 R3 再核一次映射（ADR-0048 §9）。
 ///
-/// ⚠️ **这一格搬过家**（2026-11-27 用 `scripts/mini_il2cpp_dump.py` 从现行 `GameAssembly.dll` 读出来的）：
+/// ⚠️ **这一格搬过家**（2026-11-27 按现行客户端核对）：
 /// 09-24 构建是 `+0x68 specialEffects`；10-23 构建变成 `+0x68 lastBattleResult`（`List<…LastBattleResult>`）、
 /// `+0x70 settleBattleResult`、**`+0x78 globalBattleEffects`**。所以 0x68 已经不是它了 ——
 /// 现在先按「第一个元素的类名」找，找不到才退回 0x78。
@@ -5695,7 +6020,7 @@ fn status_list_by_elem_class(h: w::Handle, va: usize, elem: &str) -> Option<usiz
 /// 的 `LevelData` 上**：`levelId` 直接就是 `Activities/ACT3AUTOCHESS/level_act3autochess_m03`
 /// 这种（= 本局是哪张地形板）。
 ///
-/// ⚠️ 偏移是**实机核过的**（`.data/trace_level2.py` 在一份 R3 堆转储上按类名走链）：
+/// ⚠️ 偏移是**实机核过的**（在一份 R3 堆转储上按类名走链）：
 ///
 /// | 字段 | dump | 实机 |
 /// |---|---|---|
@@ -5942,113 +6267,60 @@ fn saved_seed_remember(dir: &std::path::Path, seed: i32, path: &str) {
     }
 }
 
-/// **进结算时把这一局落成 JSON**（ADR-0050）：对局记录 + 本局状态（场景 / 战场 / 那一拍的配置）
-/// + **整局出怪排期**（ADR-0154：历史里要能对着布阵看出「这一回合本来出什么」）。
-///
-/// 落在 `<appdata>/matches/<本地时间>-<场景地址>.json`：`%APPDATA%\com.arknights.strongholdhud\matches\`。
-/// 写失败只返回 None（不影响 HUD），下一次 poll 会再试一次 —— 但一局只会成功写一次。
+/// 游戏数据目录下的 `matches`（adapter：不归 `settlement` 模块管）。
 #[cfg(target_os = "windows")]
-fn save_match_json(
-    app: &tauri::AppHandle,
-    rec: &Records,
-    scene: Option<&LiveScene>,
-    status: Option<&LiveStatus>,
-    // **整局出怪排期**（ADR-0154：历史详情「每回合出怪配置」的来源）。
-    // 传**累计**那份（`saved_schedule_now`），不是这一拍现读的 —— 结算那几拍表可能已经拆了。
-    schedule: &BTreeMap<u32, Vec<LiveRound>>,
-    started_at: i64,
-    ended_at: i64,
-    seed_fallback: i32,
-    addr_fallback: &str,
-    end_reason: &str,
-) -> Option<String> {
+fn matches_dir(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
     use tauri::Manager;
-    // 盟约层数探针：这一局到此为止，把还没刷的「末拍」补进 app.log（R15 没有下一回合可触发）
-    flush_prep_bonds(app);
-    // **空记录不落盘**：结算那几拍偶尔会把记录本当成「新的一局」重建（2026-11-30 04:00 那局
-    // 落出来 `startedAt == endedAt`、4 人 0 回合），写出去只会污染历史、还会把 seed 记进
-    // `saved-seeds.tsv`，让真正的这份永远写不进来。
-    let has_data = !rec.escapes.is_empty()
-        || rec.players.iter().any(|p| !p.rounds.is_empty() || !p.escaped.is_empty());
-    if !has_data {
-        // 限流：同一个 `startedAt` 只写一行（这一支以前每 500 ms 写一次，`app.log` 一天能涨几十 MB）
-        if LAST_EMPTY_SETTLE.swap(started_at, Ordering::SeqCst) != started_at {
-            crate::log_line(
-                app,
-                &format!(
-                    "记录是空的（startedAt={started_at} endedAt={ended_at} reason={end_reason}）→ 不落盘"
-                ),
-            );
-        }
-        return None;
-    }
-    let dir = app.path().app_data_dir().ok()?.join("matches");
-    if std::fs::create_dir_all(&dir).is_err() {
-        return None;
-    }
-    // `hudRun` 是前端拥有的那份「本局配置」（首领 / 3 类 / 禁用盟约 / 战场）—— 落盘时从配置里读，
-    // 免得 Rust 再复制一份同样的状态（两边各存一份一定会漂）。
-    let hud_run = app
-        .path()
+    app.path().app_data_dir().ok().map(|d| d.join("matches"))
+}
+
+/// 从 `config.json` 读前端拥有的 `hudRun`（ADR-0050 §5：不做第二份存储）。
+#[cfg(target_os = "windows")]
+fn load_hud_run(app: &tauri::AppHandle) -> serde_json::Value {
+    use tauri::Manager;
+    app.path()
         .app_data_dir()
         .ok()
         .map(|d| d.join("config.json"))
         .filter(|p| p.exists())
         .map(|p| crate::config::Config::load(&p).hud_run)
-        .unwrap_or(serde_json::Value::Null);
-    // 这一局已经落过盘了吗（App 重启过 / 同一局又点了「启动」）—— 有就直接返回那份路径，
-    // 不再写第二份（见 `saved_seed_lookup` 的注释）
-    // 种子兜底：`scene` 在对局中段可能已经读不到了（这一局就是这样，落盘成了 `-0-`），
-    // 而记录本从第一拍就记着它 —— 用 `seed_fallback` 补上。
-    let seed = match scene.map(|s| s.stage_seed).unwrap_or(0) {
-        0 => seed_fallback,
-        s => s,
-    };
-    if let Some(existing) = saved_seed_lookup(&dir, seed) {
+        .unwrap_or(serde_json::Value::Null)
+}
+
+/// 写一份已经判定好的对局文件（ADR-0214）：目录、pretty JSON、`saved-seeds.tsv`。
+///
+/// 写前再查一次磁盘索引（最后一道保险）：同一个 seed 已有文件就返回旧路径，不再写第二份。
+#[cfg(target_os = "windows")]
+fn write_match_plan(
+    app: &tauri::AppHandle,
+    plan: &crate::settlement::SavePlan,
+) -> Option<String> {
+    let dir = matches_dir(app)?;
+    if std::fs::create_dir_all(&dir).is_err() {
+        return None;
+    }
+    if let Some(existing) = saved_seed_lookup(&dir, plan.stage_seed) {
         return Some(existing);
     }
-    // 文件名里的地址：`scene` 在对局末段可能已经读不到了（R15 首领战 / 结算），
-    // 这时用**这一局场景对象的地址**（`addr_fallback`）补上 —— 否则就是 `match-…-0-0.json`。
-    let addr = match scene.map(|s| s.addr.clone()).unwrap_or_default() {
-        a if a.is_empty() => addr_fallback.to_string(),
-        a => a,
-    };
-    let addr = if addr.is_empty() { "0x0".to_string() } else { addr };
-    let name = format!(
-        "match-{}-{}-{}.json",
-        local_time_text().replace(' ', "_").replace(':', "-"),
-        seed,
-        addr.trim_start_matches("0x")
-    );
-    let payload = serde_json::json!({
-        "savedAt": now_secs(),
-        "startedAt": started_at,
-        "endedAt": ended_at,
-        // `settle` = 正常走到结算；`abandoned` = 中途退出（队友全退 / 自己退，客户端没给 state=7）
-        "endReason": end_reason,
-        // 这一局的种子（`SceneGameData.stageSeed`）单独放一份：`scene` 读不到时（对局中段对象消失）
-        // 也不会丢 —— 用户 2026-11-26：「每局的种子也要记录」
-        "stageSeed": seed,
-        "phase": session_phase_of(status),
-        "scene": scene,
-        // **整局不变的常量再放一份抓包原值**（用户 2026-11-28：模式 / 首领 / 禁用盟约这类
-        // 「抓到就该记录下来」）：`300` 的服务端原值是权威，内存 `scene` 结算时可能已经没了。
-        // 只写这一次，不参与每拍运算。
-        "netScene": crate::netsniff::snapshot(),
-        "status": status,
-        "hudRun": hud_run,
-        "records": rec,
-        // **整局出怪排期**（ADR-0154）：历史详情的「每回合出怪配置」只从这里来。
-        // 以前不落这一份，历史里只剩「这回合漏了什么」，看不到「这回合本来出什么」。
-        "rounds": schedule,
-    });
-    let path = dir.join(name);
-    let text = serde_json::to_string_pretty(&payload).ok()?;
+    let path = dir.join(&plan.file_name);
+    let text = serde_json::to_string_pretty(&plan.document).ok()?;
     std::fs::write(&path, text).ok()?;
     let out = path.to_string_lossy().to_string();
-    // 记住「这一局已经落过盘」，重启 App 之后也不会再写第二份
-    saved_seed_remember(&dir, seed, &out);
+    saved_seed_remember(&dir, plan.stage_seed, &out);
     Some(out)
+}
+
+/// 空局不落盘日志（限流：同一个 `startedAt` 只写一行）。
+#[cfg(target_os = "windows")]
+fn log_empty_settle(app: &tauri::AppHandle, started_at: i64, ended_at: i64, reason: &str) {
+    if LAST_EMPTY_SETTLE.swap(started_at, Ordering::SeqCst) != started_at {
+        crate::log_line(
+            app,
+            &format!(
+                "记录是空的（startedAt={started_at} endedAt={ended_at} reason={reason}）→ 不落盘"
+            ),
+        );
+    }
 }
 
 fn read_scene(h: w::Handle, va: usize) -> Option<LiveScene> {
@@ -6077,7 +6349,7 @@ fn read_scene(h: w::Handle, va: usize) -> Option<LiveScene> {
 //   sd+0x30 playerRunTimeData → +0x18 ScenePlayerRunTimeData（`data@0x10` = Dictionary<int, …>）
 //   sd+0x50 helpBattleData    → +0x18 HelpBattleData（`escapedEnemyInfos@0x18`）
 //
-// 字段偏移全部来自仓库里的 Il2Cpp dump（`.data/il2cppdump/output/dump.cs`），
+// 字段偏移随客户端构建变化；取证细节在私有取证仓。
 // 与生产代码原本就在用的 `playerRunTimeData@0x30 → +0x18 → +0x10` 一致。
 // 这样**一拍十几个点读**就有全部数据：不扫堆、也不会拿到上一局的表。
 // ---------------------------------------------------------------------------
@@ -6205,45 +6477,6 @@ pub fn dump_data_center() -> String {
     out
 }
 
-/// 读 `AutoChessLevelEnemyManager`：`m_roundEnemyData@0x18`（回合 → 行）+
-/// `m_allBattleLevelIds@0x20`（回合 → 关卡 id）。地址传 manager 本身。
-#[cfg(target_os = "windows")]
-fn dump_enemy_manager(h: w::Handle, mgr: usize, out: &mut String) {
-    use std::fmt::Write as _;
-    if mgr == 0 {
-        let _ = writeln!(out, "    manager 为空");
-        return;
-    }
-    let mname = w::rd_u64(h, mgr)
-        .and_then(|k| w::class_name(h, k))
-        .unwrap_or_default();
-    let dict = w::rd_u64(h, mgr + 0x18).unwrap_or(0) as usize;
-    let lv = w::rd_u64(h, mgr + 0x20).unwrap_or(0) as usize;
-    let _ = writeln!(out, "    manager 0x{mgr:X}（{mname}）dict=0x{dict:X} levels=0x{lv:X}");
-    if dict != 0 {
-        let mut rounds = 0;
-        for (r, l) in dict_pairs(h, dict, 32) {
-            let rows = list_items(h, l, 64);
-            let mut txt = String::new();
-            for it in rows.iter().take(6) {
-                let it = *it as usize;
-                let key = read_str(h, w::rd_u64(h, it + 0x18).unwrap_or(0)).unwrap_or_default();
-                let ty = w::rd_i32(h, it + 0x10).unwrap_or(0);
-                let cnt = w::rd_i32(h, it + 0x24).unwrap_or(0);
-                let _ = write!(txt, "{key}×{cnt}({}) ", type_name_live(ty));
-            }
-            let _ = writeln!(out, "      R{r:<2} {} 行：{txt}", rows.len());
-            rounds += 1;
-        }
-        let _ = writeln!(out, "      共 {rounds} 个回合");
-    }
-    if lv != 0 {
-        for (r, s) in dict_pairs(h, lv, 32) {
-            let _ = writeln!(out, "      R{r:<2} → 关卡 {:?}", read_str(h, s).unwrap_or_default());
-        }
-    }
-}
-
 /// **临时诊断**（ADR-0056 / 0047§7 / 0048 / 0055 / 0057 一次性体检）：
 /// 一条命令把「下一局要实测的五件事」全打出来 ——
 ///   ① 排期有没有混类型（含当前回合与权威行是否一致）
@@ -6251,7 +6484,6 @@ fn dump_enemy_manager(h: w::Handle, mgr: usize, out: &mut String) {
 ///   ③ 道具棋子（记录板那一格的名字与 carrier，图标是前端渲染，靠截图看）
 ///   ④ 自战计数（`SelfBattleRoundStatus` 的原始字，0/0 时用来校准）
 ///   ⑤ 本局 3 类特训（按排期投票，排除特异）
-///   ⑥ 顺带找 `AutoChessGameManager` → `levelEnemyManager.m_roundEnemyData`（整局排期的字典宿主）
 #[cfg(target_os = "windows")]
 pub fn dump_live_check() -> String {
     use std::collections::{BTreeMap, BTreeSet};
@@ -6269,9 +6501,7 @@ pub fn dump_live_check() -> String {
     };
     let _ = writeln!(
         out,
-        "缓存：re_class=0x{:X} 排期行={} sd={:?} scene={:?} status={:?} center={:?}",
-        c.re_class,
-        c.addrs.len(),
+        "缓存：sd={:?} scene={:?} status={:?} center={:?}",
         c.sd.map(|v| format!("0x{v:X}")),
         c.scene_addr.map(|v| format!("0x{v:X}")),
         c.status_addr.map(|v| format!("0x{v:X}")),
@@ -6304,12 +6534,7 @@ pub fn dump_live_check() -> String {
             }
         }
     }
-    let anchor = if (1..=15).contains(&cur_round) && !auth.is_empty() {
-        Some((cur_round as u32, auth.as_slice()))
-    } else {
-        None
-    };
-    let snap = read_snapshot(h, &c.addrs, &c.keymap, c.re_class, anchor);
+    let snap = snapshot_now().rounds;
 
     // ---------- ① 排期：混类型检查 ----------
     let _ = writeln!(
@@ -6497,81 +6722,6 @@ pub fn dump_live_check() -> String {
         None => {
             let _ = writeln!(out, "  （缓存里没有 SelfBattleRoundStatus 地址）");
         }
-    }
-
-    // ---------- ⑥ 排期字典宿主（AutoChessGameManager / AutoChessLevelEnemyManager） ----------
-    let _ = writeln!(out, "\n== ⑥ 排期字典宿主");
-    let regions = w::regions(h);
-    // 先用「值等于 DataCenter 地址的槽 − 0x38」这条便宜的路（GameManager.dataCenter@0x38）
-    let mut done = false;
-    if let Some(center) = c.center_addr {
-        let hits = for_each_chunk(h, &regions, |hh, part| {
-            let mut found: Vec<usize> = Vec::new();
-            let mut buf = vec![0u8; 1 << 20];
-            for &(base, size) in part {
-                let mut off = 0usize;
-                while off + 8 <= size {
-                    let n = (buf.len().min(size - off)) & !7;
-                    if n == 0 {
-                        break;
-                    }
-                    let Some(got) = w::read(hh, base + off, &mut buf[..n]) else {
-                        off += n;
-                        continue;
-                    };
-                    let got = got & !7;
-                    let mut p = 0usize;
-                    while p < got {
-                        let v = u64::from_le_bytes(buf[p..p + 8].try_into().unwrap());
-                        if v == center as u64 {
-                            found.push(base + off + p);
-                        }
-                        p += 8;
-                    }
-                    off += n;
-                }
-            }
-            found
-        });
-        for slot in hits {
-            let Some(obj) = slot.checked_sub(0x38) else { continue };
-            let Some(name) = w::rd_u64(h, obj).and_then(|k| w::class_name(h, k)) else {
-                continue;
-            };
-            if !name.contains("AutoChessGameManager") {
-                continue;
-            }
-            let _ = writeln!(out, "  GameManager 0x{obj:X}（{name}）← 值等于 DataCenter 的槽 − 0x38");
-            dump_enemy_manager(h, obj + 0x78, &mut out);
-            done = true;
-        }
-    }
-    if !done {
-        // 退路：直接按类名找两个类（拿 AutoChessBattleRoundEnemyInfo 的类指针当元数据区间锚点）
-        let meta_lo = c.re_class.saturating_sub(0x2000_0000);
-        let meta_hi = c.re_class.saturating_add(0x2000_0000);
-        for (needle, off) in [
-            ("AutoChessGameManager", Some(0x78usize)),
-            ("AutoChessLevelEnemyManager", None),
-        ] {
-            let (inst, classes) = find_instances_by_class(h, &regions, meta_lo, meta_hi, needle, 4);
-            let _ = writeln!(out, "  按类名找 {needle}：类 {classes} 个 → 实例 {} 个", inst.len());
-            for (obj, cls) in inst.iter().take(3) {
-                let name = w::class_name(h, *cls).unwrap_or_default();
-                let _ = writeln!(out, "    0x{obj:X}（{name}）");
-                match off {
-                    Some(o) => dump_enemy_manager(h, obj + o, &mut out),
-                    None => dump_enemy_manager(h, *obj, &mut out),
-                }
-                done = true;
-            }
-            if done {
-                break;
-            }
-        }
-    }
-    if !done {
-        let _ = writeln!(out, "  两个类都没找到（GameManager 可能只在 BattleController 存活期间存在）");
     }
 
     // ---------- ⑦ 悬赏 / 机变（本回合真实排期 + 选择阶段 + 已生效） ----------
@@ -6812,7 +6962,7 @@ pub fn dump_live_check() -> String {
             }
         }
     }
-    // DataCenter 上也有一份：`<globalBattleEffects>k__BackingField@0x48`（2.8.01 的 `pnpm dump`）。
+    // DataCenter 上也有一份：`<globalBattleEffects>k__BackingField@0x48`（2.8.01 的构建资料）。
     // 注意 `+0x40` 是 `<lastBattleResult>`（`Dictionary<int,int>`）—— 按 List 读会拿到垃圾条数。
     if let Some(center) = c.center_addr {
         let lp = w::rd_u64(h, center + 0x48).unwrap_or(0);
@@ -6890,6 +7040,239 @@ pub fn dump_live_check() -> String {
     out
 }
 
+// ---------------------------------------------------------------------------
+// 整局排期宿主（ADR-0208）：`AutoChessBattleSceneLoadingReadyUp.roundEnemies@0x18`
+//
+// 客户端在 LoadingReadyUp 时把 15 回合排期转成这份 `List<AutoChessBattleRoundEnemyInfo>` 发出，
+// 协议对象被 `ProtocolRegistry` 缓存（ADR-0151 §2）。`AutoChessGameManager` 的
+// `levelEnemyManager.m_roundEnemyData` 是逐回合填充的工作字典，不是整局表（ADR-0207 的候选）；
+// 旧扫堆 + 累计拼接已由 ADR-0209 删除。
+// ---------------------------------------------------------------------------
+
+/// 现构建 `AutoChessGameManager.dataCenter`（其他诊断用；旧 dump：0x38）。
+#[cfg(target_os = "windows")]
+const GM_DATA_CENTER_OFF: usize = 0x40;
+/// `AutoChessBattleSceneLoadingReadyUp` 的类指针（现构建进程内缓存；换 pid 重认）。
+#[cfg(target_os = "windows")]
+static LRU_CLASS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 上面那个类指针属于哪个游戏 pid。
+#[cfg(target_os = "windows")]
+static LRU_CLASS_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// LoadingReadyUp 整局表的尝试次数 / 上次尝试时刻（节流用；不设次数上限，冻结后自然不再试）。
+#[cfg(target_os = "windows")]
+static LRU_TRY_STATE: std::sync::Mutex<(u32, u64)> = std::sync::Mutex::new((0, 0));
+
+/// 读一张 `List<AutoChessBattleRoundEnemyInfo>`（`AutoChessBattleSceneLoadingReadyUp.roundEnemies@0x18`）。
+/// 返回 `(对象地址, 回合, 行, 异常说明)`；行字段与 `RoundEnemy` 同形（type@0x10 / key@0x18 /
+/// action@0x20 / count@0x24 / round@0x28）。
+#[cfg(target_os = "windows")]
+fn read_round_info_list(
+    h: w::Handle,
+    list: u64,
+) -> (Vec<(usize, u32, LiveRound)>, Vec<String>) {
+    let mut rows = Vec::new();
+    let mut notes = Vec::new();
+    for it in list_items(h, list, 1024) {
+        let it = it as usize;
+        let kind = w::rd_i32(h, it + 0x10).unwrap_or(-1);
+        let key = read_str(h, w::rd_u64(h, it + 0x18).unwrap_or(0)).unwrap_or_default();
+        let action = w::rd_i32(h, it + 0x20).unwrap_or(0);
+        let count = w::rd_i32(h, it + 0x24).unwrap_or(-1);
+        let round = w::rd_i32(h, it + 0x28).unwrap_or(-1);
+        if !(1..=15).contains(&round) {
+            notes.push(format!("行 round={round} 越界（{key:?}）"));
+            continue;
+        }
+        if !is_enemy_key(&key) {
+            notes.push(format!("R{round} 非敌人键 {key:?}"));
+            continue;
+        }
+        if !(0..=50).contains(&count) {
+            notes.push(format!("R{round} {key} 只数越界 {count}"));
+            continue;
+        }
+        rows.push((
+            it,
+            round as u32,
+            LiveRound {
+                key,
+                count,
+                action,
+                kind,
+            },
+        ));
+    }
+    (rows, notes)
+}
+
+/// 一次拿全本局排期（ADR-0208）：`AutoChessBattleSceneLoadingReadyUp.roundEnemies@0x18`
+/// 是客户端 LoadingReadyUp 时把 `m_roundEnemyData` 全 15 回合转成的请求列表，协议对象一直留在
+/// `ProtocolRegistry` 里。用「当前回合的服务端权威行」校验它属于本局（旧局的表对不上当前回合），
+/// 拿到就整份返回。间隔 10 s 节流（要扫堆找类/实例，不能每拍做）、不设次数上限（冻结后自然停）；
+/// 每次尝试的输入、候选与被拒原因写 `[lru]`。
+#[cfg(target_os = "windows")]
+fn try_lru_schedule(
+    app: &tauri::AppHandle,
+    h: w::Handle,
+    auth: &[LiveRound],
+    cur_round: i32,
+) -> Option<BTreeMap<u32, Vec<LiveRound>>> {
+    let now = now_ms();
+    let attempt = {
+        let mut g = LRU_TRY_STATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if now.saturating_sub(g.1) < 10_000 {
+            return None;
+        }
+        g.0 += 1;
+        g.1 = now;
+        g.0
+    };
+    let sig = |rows: &[LiveRound]| -> std::collections::BTreeSet<(i32, String, i32)> {
+        display_round_of(rows)
+            .into_iter()
+            .map(|r| (r.action, r.key, r.kind))
+            .collect()
+    };
+    let sig_text = |s: &std::collections::BTreeSet<(i32, String, i32)>| -> String {
+        s.iter()
+            .map(|(a, k, t)| format!("{a}:{k}:t{t}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let want_sig = sig(auth);
+    let t0 = Instant::now();
+    crate::log_line(
+        app,
+        &format!(
+            "[lru] 尝试#{attempt} R{cur_round} auth={} 行 [{}]",
+            auth.len(),
+            sig_text(&want_sig)
+        ),
+    );
+    let round = cur_round as u32;
+    let Some(pid) = w::find_pid(GAME_EXE) else {
+        crate::log_line(app, "[lru]   失败：没找到 Arknights.exe");
+        return None;
+    };
+    let mut cls = LRU_CLASS.load(Ordering::SeqCst);
+    let mut class_text = "缓存".to_string();
+    if cls == 0 || LRU_CLASS_PID.load(Ordering::SeqCst) != pid {
+        let regions = w::regions(h);
+        let module = w::regions_module(h);
+        let name = "AutoChessBattleSceneLoadingReadyUp";
+        let mut classes = class_from_names_split(h, &module, &regions, &[name]);
+        if classes.is_empty() {
+            classes = class_from_names_split(h, &regions, &regions, &[name]);
+        }
+        cls = classes.first().map(|(c, _)| *c).unwrap_or(0);
+        if cls == 0 {
+            crate::log_line(
+                app,
+                &format!(
+                    "[lru]   失败：类名解析不到 LoadingReadyUp（{} ms）",
+                    t0.elapsed().as_millis()
+                ),
+            );
+            return None;
+        }
+        class_text = "新认".to_string();
+        LRU_CLASS.store(cls, Ordering::SeqCst);
+        LRU_CLASS_PID.store(pid, Ordering::SeqCst);
+    }
+    let regions = w::regions(h);
+    let mut slots = 0usize;
+    let mut valid_class = 0usize;
+    let mut fifteen = 0usize;
+    let mut rejects: Vec<String> = Vec::new();
+    let mut best: Option<(BTreeMap<u32, Vec<LiveRound>>, usize, usize)> = None;
+    for slot in instances_of_class(h, &regions, cls, usize::MAX) {
+        slots += 1;
+        let head = w::rd_u64(h, slot).unwrap_or(0);
+        if w::class_name(h, head).as_deref() != Some("AutoChessBattleSceneLoadingReadyUp") {
+            continue;
+        }
+        valid_class += 1;
+        let list = w::rd_u64(h, slot + 0x18).unwrap_or(0);
+        let (rows, notes) = read_round_info_list(h, list);
+        if rows.is_empty() {
+            continue;
+        }
+        let mut map: BTreeMap<u32, Vec<LiveRound>> = BTreeMap::new();
+        let mut n = 0usize;
+        for (_, r, row) in rows {
+            n += 1;
+            map.entry(r).or_default().push(row);
+        }
+        if map.len() < 15 {
+            if rejects.len() < 4 {
+                rejects.push(format!("@0x{slot:X} 只有 {} 回合（{} 行）", map.len(), n));
+            }
+            continue;
+        }
+        fifteen += 1;
+        let cur_raw = map.get(&round).cloned().unwrap_or_default();
+        let got_sig = sig(&cur_raw);
+        if got_sig.is_empty()
+            || !(want_sig.is_subset(&got_sig) || got_sig.is_subset(&want_sig))
+        {
+            if rejects.len() < 4 {
+                rejects.push(format!(
+                    "@0x{slot:X} R{round} 校验不符：LRU[{}] auth[{}]{}",
+                    sig_text(&got_sig),
+                    sig_text(&want_sig),
+                    if notes.is_empty() {
+                        String::new()
+                    } else {
+                        format!("（{} 条读行异常）", notes.len())
+                    }
+                ));
+            }
+            continue;
+        }
+        let norm: BTreeMap<u32, Vec<LiveRound>> = map
+            .iter()
+            .map(|(r, rows)| (*r, display_round_of(rows)))
+            .collect();
+        if best.as_ref().map(|(_, t, _)| n > *t).unwrap_or(true) {
+            best = Some((norm, n, slot));
+        }
+    }
+    match &best {
+        Some((m, n, slot)) => crate::log_line(
+            app,
+            &format!(
+                "[lru]   成功 @0x{slot:X}：{n} 行 / {} 回合（类{} 0x{cls:X}；槽 {slots}，类校验过 {valid_class}，15 回合 {fifteen}；{} ms）",
+                m.len(),
+                class_text,
+                t0.elapsed().as_millis()
+            ),
+        ),
+        None => {
+            crate::log_line(
+                app,
+                &format!(
+                    "[lru]   失败：类{} 0x{cls:X}；槽 {slots}，类校验过 {valid_class}，15 回合 {fifteen}（{} ms）",
+                    class_text,
+                    t0.elapsed().as_millis()
+                ),
+            );
+            for r in rejects.iter() {
+                crate::log_line(app, &format!("[lru]   {r}"));
+            }
+        }
+    }
+    best.map(|(m, _, _)| m)
+}
+
+/// 一回合的展示口径：主类型（SPECIAL 不投票）+ 只留同类型行 —— 和 HUD 累计 / 上屏那份一致。
+#[cfg(target_os = "windows")]
+pub(crate) fn display_round_of(rows: &[LiveRound]) -> Vec<LiveRound> {
+    let kind = dominant_round_kind(rows);
+    union_round_rows(&[], rows, kind)
+}
+
 /// `enemyType` 下标 → 人话（取自 `autochess_enemies.json` 的 `typeIdentifier`，1 起）。
 /// 只给临时诊断看，不进业务逻辑。
 #[cfg(target_os = "windows")]
@@ -6920,8 +7303,8 @@ fn type_name_live(k: i32) -> &'static str {
 /// 现在从 DataCenter 一路点读，用类名做校验，读不到就返回 None（退回原来那条扫堆路）。
 #[cfg(target_os = "windows")]
 /// `AutoChessDataCenter` 里 `battleStatus` 的真实偏移：**`+0xF0`**。
-/// 09-24 那份 `dump.cs` 写 `+0xE0`（那格是 `AutoChessDataLockModel`），实机（2026-11-25）与
-/// 2.8.01 的 `pnpm dump` 都是 `+0xF0`。两个都试只是兼顾客端换版，用类名收口。
+/// 旧版资料写 `+0xE0`，实机（2026-11-25）与
+/// 2.8.01 的构建资料都是 `+0xF0`。两个都试只是兼顾客端换版，用类名收口。
 #[cfg(target_os = "windows")]
 fn battle_status_model(h: w::Handle, center: usize) -> Option<usize> {
     for off in [0xF0usize, 0xE0] {
@@ -6941,7 +7324,7 @@ fn battle_status_model(h: w::Handle, center: usize) -> Option<usize> {
 
 /// **首领回合的干员输出**（`AutoChessBattleStatusDataModel.bossDamageList`，ADR-0116）。
 ///
-/// 2026-11-24 客户端新加的模型（09-24 的 `dump.cs` 里没有）：领袖战右侧那块「伤害排行」
+/// 2026-11-24 客户端新加的模型（09-24 的 `旧版取证资料` 里没有）：领袖战右侧那块「伤害排行」
 /// 就是它排序后画的 —— 对领袖伤害最高的三名干员、各自占**领袖总生命**的百分比。所以这里读到
 /// 的就是**游戏自己认的那个数**，不需要我们另算伤害。
 ///
@@ -7009,21 +7392,55 @@ fn log_boss_damage(app: &tauri::AppHandle, st: &LiveStatus, scene: Option<&LiveS
         .iter()
         .map(|p| format!("P{} {:.1}%", p.uid, p.ratio * 100.0))
         .collect();
+    // 服务端自己算的「每人领袖伤害」（ADR-0204 §16）：与上行那行并排看，差就是客户端没上报的部分
+    let per_damage: Vec<String> = st
+        .players
+        .iter()
+        .map(|p| format!("P{}={}", p.uid, p.boss_damage))
+        .collect();
     crate::log_line(
         app,
         &format!(
-            "[bossdmg] R{} state={} mode={} boss={} hp={} n={} total={} | {} | 每人 {}",
+            "[bossdmg] R{} state={} mode={} boss={} hp={} 血条左={} n={} total={} | {} | 每人 {} | 服务端 {}",
             st.round,
             st.state,
             scene.and_then(|s| s.mode_id.as_deref()).unwrap_or("-"),
             scene.and_then(|s| s.boss_id.as_deref()).unwrap_or("-"),
             st.boss_hp,
+            if st.boss_hp_ratio >= 0.0 {
+                format!("{:.1}%", st.boss_hp_ratio * 100.0)
+            } else {
+                "—".to_string()
+            },
             st.boss_damage.len(),
             st.boss_total,
             top.join(" · "),
-            if per_player.is_empty() { "—".to_string() } else { per_player.join(" · ") }
+            if per_player.is_empty() { "—".to_string() } else { per_player.join(" · ") },
+            if per_damage.is_empty() { "—".to_string() } else { per_damage.join(" · ") }
         ),
     );
+}
+
+/// **领袖血条的剩余比例**（`AutoChessBattleStatusDataModel.bossBattleStatus@0x40` →
+/// `BossBattleRoundStatus.bossHpRatio@0x1c`，0~1；`-1` = 没读到）。
+///
+/// 面板上每行的百分比就是拿同一份「总生命」做分母，所以这一格和面板是**同一本账**；
+/// 但它只记「打掉了多少」，不记是谁打的 —— 见 ADR-0204 §4。
+#[cfg(target_os = "windows")]
+fn boss_hp_ratio_of(h: w::Handle, center: usize) -> f32 {
+    let Some(model) = battle_status_model(h, center) else {
+        return -1.0;
+    };
+    let st = w::rd_u64(h, model + 0x40).unwrap_or(0) as usize;
+    if st == 0 {
+        return -1.0;
+    }
+    let r = rd_f32(h, st + 0x1c).unwrap_or(f32::NAN);
+    if r.is_finite() && (0.0..=1.01).contains(&r) {
+        r
+    } else {
+        -1.0
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -7100,28 +7517,7 @@ fn read_boss_players(h: w::Handle, center: usize, boss_hp: i32) -> Vec<LiveBossP
 /// **`ListDict<string, T>`**：与 int 键同一套头，每条 16 字节（`String* key@0`、`value@8`）。
 #[cfg(target_os = "windows")]
 fn list_dict_str_pairs(h: w::Handle, lp: u64, max: usize) -> Vec<(String, u64)> {
-    if lp == 0 {
-        return Vec::new();
-    }
-    let Some(n) = w::rd_i32(h, lp as usize + 0x18) else { return Vec::new() };
-    if !(0..=512).contains(&n) {
-        return Vec::new();
-    }
-    let Some(arr) = w::rd_u64(h, lp as usize + 0x10) else { return Vec::new() };
-    if arr == 0 {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for i in 0..(n as usize).min(max) {
-        let e = arr as usize + 0x20 + i * 16;
-        let Some(k) = w::rd_u64(h, e).and_then(|p| read_str(h, p)) else { continue };
-        let Some(v) = w::rd_u64(h, e + 8) else { continue };
-        if k.is_empty() || v == 0 {
-            continue;
-        }
-        out.push((k, v));
-    }
-    out
+    crate::memread::list_dict_str_pairs(&LiveMem(h), lp, max)
 }
 
 /// **每名干员的总输出**（`BattleLogger.BattleStats.charAdvancedStats`，实验性，ADR-0116 §6）。
@@ -7237,43 +7633,7 @@ fn battle_logger_of(h: w::Handle, st: usize) -> Option<usize> {
 /// `ListDict` 那套布局兜一遍（两套都试过才判「没有」）。
 #[cfg(target_os = "windows")]
 fn dict_int_entries(h: w::Handle, dict: usize, max: usize) -> Vec<(i32, usize)> {
-    let mut out = dict_int_entries_layout(h, dict, max, 0x18, 8, 0x10);
-    if out.is_empty() {
-        out = dict_int_entries_layout(h, dict, max, 0x10, 0, 8);
-    }
-    out
-}
-
-/// 上面那两套布局的公共读法：`stride` / `key_off` / `val_off` 都是相对一条 Entry 的偏移。
-#[cfg(target_os = "windows")]
-fn dict_int_entries_layout(
-    h: w::Handle,
-    dict: usize,
-    max: usize,
-    stride: usize,
-    key_off: usize,
-    val_off: usize,
-) -> Vec<(i32, usize)> {
-    if dict == 0 {
-        return Vec::new();
-    }
-    let entries = w::rd_u64(h, dict + 0x18).unwrap_or(0) as usize;
-    let count = w::rd_i32(h, dict + 0x20).unwrap_or(0).clamp(0, 64) as usize;
-    if entries == 0 || count == 0 {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for i in 0..count.min(max) {
-        let e = entries + 0x20 + i * stride;
-        let (Some(k), Some(v)) = (w::rd_i32(h, e + key_off), w::rd_u64(h, e + val_off)) else {
-            continue;
-        };
-        if v == 0 {
-            continue;
-        }
-        out.push((k, v as usize));
-    }
-    out
+    crate::memread::dict_int_entries(&LiveMem(h), dict, max)
 }
 
 /// **自己那条 `SelfBattleRoundStatus`**（`m_selfBattleStatusInfo@0x20`，ADR-0123）。
@@ -7290,21 +7650,13 @@ fn self_battle_status(h: w::Handle, center: usize) -> Option<(usize, i32)> {
     if dict == 0 {
         return None;
     }
-    let mut pairs: Vec<(i32, usize)> = dict_int_entries(h, dict, 8)
-        .into_iter()
-        .filter(|(_, v)| w::class_name(h, class_of(h, *v)).as_deref() == Some("SelfBattleRoundStatus"))
-        .collect();
+    // 字典布局读出来不一定是对的：两套布局依次读，每个值按类名过滤；都试过才判「没有」
+    let pairs: Vec<(i32, usize)> =
+        crate::memread::dict_int_entries_validated(&LiveMem(h), dict, 8, |v| {
+            w::class_name(h, class_of(h, v)).as_deref() == Some("SelfBattleRoundStatus")
+        });
     if pairs.is_empty() {
-        // 字典布局读不出值时退回 `ListDict` 那套（两套都试过才判「没有」）
-        pairs = dict_int_entries_layout(h, dict, 8, 0x10, 0, 8)
-            .into_iter()
-            .filter(|(_, v)| {
-                w::class_name(h, class_of(h, *v)).as_deref() == Some("SelfBattleRoundStatus")
-            })
-            .collect();
-        if pairs.is_empty() {
-            return None;
-        }
+        return None;
     }
     let me = w::rd_i32(h, center + 0x38).unwrap_or(0);
     // ① 1 基（本仓其它玩家序号都是 1~4）；② 0 基字典的兜底；③ 序号读不到时退回第一条
@@ -7723,21 +8075,7 @@ const DAMAGE_TYPE_SLOTS: usize = 6;
 /// 直接拿 `List + 0x20` 读出来的是相邻对象的字节（ADR-0135）。
 #[cfg(target_os = "windows")]
 fn list_f32_of(h: w::Handle, obj: usize, off: usize, n: usize) -> Vec<f32> {
-    let lp = w::rd_u64(h, obj + off).unwrap_or(0) as usize;
-    if lp == 0 {
-        return Vec::new();
-    }
-    let size = w::rd_i32(h, lp + 0x18).unwrap_or(0);
-    if size <= 0 {
-        return Vec::new();
-    }
-    let arr = w::rd_u64(h, lp + 0x10).unwrap_or(0) as usize;
-    if arr == 0 {
-        return Vec::new();
-    }
-    (0..(size as usize).min(n))
-        .map(|i| rd_f32(h, arr + 0x20 + i * 4).unwrap_or(f32::NAN))
-        .collect()
+    crate::memread::list_f32_of(&LiveMem(h), obj, off, n)
 }
 
 /// **单次最高的一击**（`CharAdvancedStats.outputDamageRange@0x10`，`Vector2` 两个 `f32`）。
@@ -7757,7 +8095,56 @@ fn peak_of(h: w::Handle, val: usize) -> f64 {
     }
 }
 
+/// `token_10009_weedy_cannon` → `Some("weedy")`：召唤物键里带着**召唤者的代号**。
+///
+/// 游戏就是按 `token_<数字>_<召唤者代号>_<种类>` 起名的（同一套约定也用来给漏怪里的召唤物
+/// 反查名字，ADR-0153）；`trap_*`（道具 / 装置）没有召唤者代号 → `None`。
+///
+/// 例：`token_10009_weedy_cannon` → `weedy`、`token_10037_mitm_trshrb` → `mitm`、
+/// `trap_1132_acarm132` → `None`。
+fn token_owner_code(key: &str) -> Option<&str> {
+    let rest = key.strip_prefix("token_")?;
+    let rest = rest.split_once('_')?.1; // 去掉开头那一段数字
+    let code = rest.split('_').next().unwrap_or("");
+    (!code.is_empty()).then_some(code)
+}
+
+/// `char_400_weedy` → `weedy`：干员键的**代号**，用来和召唤物键里的代号对。
+fn char_code(char_id: &str) -> &str {
+    char_id.rsplit('_').next().unwrap_or(char_id)
+}
+
+/// 把召唤物的分桶并进干员行（长度不够就补 0；两边都空就还是空）。
+fn merge_by_type(dst: &mut Vec<f32>, src: &[f32]) {
+    if src.is_empty() {
+        return;
+    }
+    if dst.len() < src.len() {
+        dst.resize(src.len(), 0.0);
+    }
+    for (i, v) in src.iter().enumerate() {
+        if v.is_finite() {
+            dst[i] += *v;
+        }
+    }
+}
+
 /// 从一个已经认好的 `BattleLogger` 读 `charAdvancedStats`（[`read_char_output`] 的实体）。
+///
+/// **`token_*` / `trap_*` 不再整行丢掉**（ADR-0203）：召唤物（温蒂水炮、迷迭香垃圾桶…）和
+/// 装置各占一行、键不是干员，以前被 `!key.starts_with("char_")` 直接跳过，于是「我方合计」
+/// 少了这一截。现在按 `token_<数字>_<代号>_` 把召唤物并回**召唤者**那一行（`summon` 里单独留一份），
+/// 认不出归属的（如 `trap_*`）自己占一行、由前端标成「召唤物 / 道具」。
+///
+/// ⚠️ 这一格仍然是**客户端自己那份统计**，不是游戏榜单：2026-12-13 那局艾丽妮对领袖 622.8w、
+/// 这份表只有 429.4w —— 差的不是召唤物（实测整表只有 `char_*`），是榜单口径里另算的伤害。
+/// 可判读的伊比利亚回合全部「表 < 榜」、非伊比利亚回合全部「表 > 榜」（ADR-0203 §5）；
+/// `[outgap]` / `[charraw]` 就是给这件事对账用的。
+///
+/// 为什么会少（ADR-0204 §2/§3）：
+/// 这张表只在「一份伤害落到实体上」那一拍写，且只统计**来源是己方干员**的伤害；
+/// 召唤物 / 装置 / 环境 / 持续伤害一个键都不会建。
+/// 客户端没有第二本账能补；榜单前三由服务端算，拿不到第四名。
 #[cfg(target_os = "windows")]
 fn char_output_of_logger(h: w::Handle, lg: usize) -> Vec<LiveCharOutput> {
     let stats = w::rd_u64(h, lg + 0x30).unwrap_or(0) as usize;
@@ -7765,28 +8152,76 @@ fn char_output_of_logger(h: w::Handle, lg: usize) -> Vec<LiveCharOutput> {
         return Vec::new();
     }
     let lp = w::rd_u64(h, stats + 0x30).unwrap_or(0);
-    let mut out: Vec<LiveCharOutput> = Vec::new();
+    let mut chars: Vec<LiveCharOutput> = Vec::new();
+    let mut others: Vec<(String, f64, f64, Vec<f32>)> = Vec::new();
     for (key, val) in list_dict_str_pairs(h, lp, 128) {
-        if !key.starts_with("char_") {
-            continue;
-        }
         // 客户端这一格存的是**负数**（掉血的符号约定），取绝对值才是「输出」。
         let raw = rd_f32(h, val as usize + 0x20).unwrap_or(f32::NAN);
         let dmg = f64::from(raw.abs());
-        if dmg.is_finite() && dmg > 0.0 && dmg < 1e10 {
-            out.push(LiveCharOutput {
+        if !(dmg.is_finite() && dmg > 0.0 && dmg < 1e10) {
+            continue;
+        }
+        let peak = peak_of(h, val as usize);
+        let by_type = list_f32_of(h, val as usize, 0x38, DAMAGE_TYPE_SLOTS);
+        if key.starts_with("char_") {
+            chars.push(LiveCharOutput {
                 char_id: key,
                 damage: dmg,
-                max_hit: peak_of(h, val as usize),
-                by_type: list_f32_of(h, val as usize, 0x38, DAMAGE_TYPE_SLOTS),
+                max_hit: peak,
+                by_type,
+                summon: 0.0,
             });
+        } else {
+            others.push((key, dmg, peak, by_type));
         }
     }
-    out.sort_by(|a, b| b.damage.partial_cmp(&a.damage).unwrap_or(std::cmp::Ordering::Equal));
-    out
+    // 召唤物 / 装置：先按代号**精确**认领，再退一步按前缀唯一匹配
+    // （`weedy` 对 `weedy2` 这种改版后缀；只在前缀只命中一个干员时才认，避免瞎并）。
+    for (key, dmg, peak, by_type) in others {
+        let exact = token_owner_code(&key).and_then(|c| {
+            chars
+                .iter()
+                .position(|r| char_code(&r.char_id) == c)
+        });
+        let owner = exact.or_else(|| {
+            let c = token_owner_code(&key)?;
+            let mut hit = chars.iter().enumerate().filter(|(_, r)| {
+                let cc = char_code(&r.char_id);
+                cc.starts_with(c) || c.starts_with(cc)
+            });
+            let first = hit.next().map(|(i, _)| i);
+            // 只认「唯一命中」：两个候选都像就不猜
+            if hit.next().is_none() {
+                first
+            } else {
+                None
+            }
+        });
+        match owner {
+            Some(i) => {
+                chars[i].damage += dmg;
+                chars[i].summon += dmg;
+                merge_by_type(&mut chars[i].by_type, &by_type);
+            }
+            // 认不出归属（`trap_*` 装备、或召唤者这一拍不在表里）→ 自己一行，
+            // 前端按 `token_` / `trap_` 前缀给它一个「召唤物 / 道具」的名字。
+            None => chars.push(LiveCharOutput {
+                char_id: key,
+                damage: dmg,
+                max_hit: peak,
+                by_type,
+                summon: dmg,
+            }),
+        }
+    }
+    chars.sort_by(|a, b| b.damage.partial_cmp(&a.damage).unwrap_or(std::cmp::Ordering::Equal));
+    chars
 }
 
 /// **每名干员总输出**（实验性）写一行 [`bossout`] 日志：有数据才写，5 s 节流。
+///
+/// 2026-12-13 起：**整张表都打**（不再只取前 8 行），召唤物并进干员行的部分单独标 `+召`，
+/// 卡头写合计 —— 和 `[bossdmg]` 的「我榜」并排看，一眼就知道这一拍差多少（ADR-0203）。
 #[cfg(target_os = "windows")]
 fn log_char_output(app: &tauri::AppHandle, round: i32, rows: &[LiveCharOutput]) {
     if rows.is_empty() {
@@ -7803,14 +8238,153 @@ fn log_char_output(app: &tauri::AppHandle, round: i32, rows: &[LiveCharOutput]) 
         }
         *g = Some((round, now));
     }
-    let top: Vec<String> = rows
+    let total: f64 = rows.iter().map(|r| r.damage).sum();
+    let body: Vec<String> = rows
         .iter()
-        .take(8)
-        .map(|r| format!("{}={:.0}/{:.0}", r.char_id, r.damage, r.max_hit))
+        .map(|r| {
+            let summon = if r.summon > 0.0 {
+                format!("+召{:.0}", r.summon)
+            } else {
+                String::new()
+            };
+            format!("{}={:.0}/{:.0}{}", r.char_id, r.damage, r.max_hit, summon)
+        })
         .collect();
     crate::log_line(
         app,
-        &format!("[bossout] R{round} n={} | {}", rows.len(), top.join(" · ")),
+        &format!(
+            "[bossout] R{round} n={} 合计={total:.0} | {}",
+            rows.len(),
+            body.join(" · ")
+        ),
+    );
+}
+
+/// **整张 `charAdvancedStats` 原样摊开**（ADR-0203）：键 + 总输出，**一条都不筛**。
+///
+/// 输出卡画的是「并完召唤物之后的干员行」，看不到原键；这条日志是唯一能回答
+/// 「`token_*` / `trap_*` 各是多少、有没有没认到 owner 的」的东西。只在首领战（R14/R15）
+/// 里写，5 s 节流 —— 一局几十行。
+#[cfg(target_os = "windows")]
+fn log_char_raw(app: &tauri::AppHandle, round: i32, h: w::Handle, center: usize) {
+    static LAST: Mutex<Option<(i32, Instant)>> = Mutex::new(None);
+    let now = Instant::now();
+    {
+        let mut g = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((r, at)) = *g {
+            if r == round && now.duration_since(at) < Duration::from_secs(5) {
+                return;
+            }
+        }
+        *g = Some((round, now));
+    }
+    let Some(lg) = battle_logger(h, center) else { return };
+    let stats = w::rd_u64(h, lg + 0x30).unwrap_or(0) as usize;
+    if stats == 0 {
+        return;
+    }
+    let lp = w::rd_u64(h, stats + 0x30).unwrap_or(0);
+    let mut rows: Vec<(String, f64)> = Vec::new();
+    for (key, val) in list_dict_str_pairs(h, lp, 128) {
+        let raw = rd_f32(h, val as usize + 0x20).unwrap_or(f32::NAN);
+        let dmg = f64::from(raw.abs());
+        if dmg.is_finite() && dmg > 0.5 {
+            rows.push((key, dmg));
+        }
+    }
+    rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let body: Vec<String> = rows
+        .iter()
+        .map(|(k, d)| {
+            let tag = if k.starts_with("char_") {
+                ""
+            } else if token_owner_code(k).is_some() {
+                "召"
+            } else if k.starts_with("trap_") {
+                "具"
+            } else {
+                "?"
+            };
+            format!("{tag}{k}={d:.0}")
+        })
+        .collect();
+    crate::log_line(
+        app,
+        &format!("[charraw] R{round} n={} | {}", rows.len(), body.join(" · ")),
+    );
+}
+
+/// **输出表 vs 游戏榜单**（ADR-0203）：同一拍里「我方表合计」和「榜单上我自己那几行」并排写。
+///
+/// **判读：差正常为负** —— 表是「打所有敌人」、还多出没进前三的棋子；榜只是自己那几行
+/// **对领袖**伤害。差**转正**才异常（表反而比榜少），说明那局有客户端表没记的伤害来源。
+///
+/// 2026-12-13 三局对照：16:20（伊比利亚 7 层）R15 表 6,193,444、艾丽妮一个人的榜行
+/// 6,228,336，差转正；18:50（无伊比利亚）R15 表 9,464,300 / 榜 4,604,668（差 -486w），
+/// 回到正常形态；19:53（伊比利亚 6 层）R14 表 2,138,335 / 榜 3,295,804（差 +116w）**再次转正**，
+/// 而整表只有 `char_*`、蓝毒的法术桶只 14% —— 缺口不在客户端表里任何一格。
+///
+/// ⚠️ **判读前提：我方那行得还在动**。榜单只留前三：掉出去之后行会先冻结、再整行消失
+/// （19:53 的 R15 就是这样），那之后写 `差=—`，不给「正常 / 异常」的结论。
+#[cfg(target_os = "windows")]
+fn log_output_gap(
+    app: &tauri::AppHandle,
+    round: i32,
+    state: i32,
+    self_idx: i32,
+    rows: &[LiveCharOutput],
+    boss: &[LiveBossDamageRow],
+) {
+    if boss.is_empty() {
+        return;
+    }
+    static LAST: Mutex<Option<(i32, i32, Instant)>> = Mutex::new(None);
+    let now = Instant::now();
+    {
+        let mut g = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((r, s, at)) = *g {
+            if r == round && s == state && now.duration_since(at) < Duration::from_secs(5) {
+                return;
+            }
+        }
+        *g = Some((round, state, now));
+    }
+    let table: f64 = rows.iter().map(|r| r.damage).sum();
+    let mine: i64 = boss
+        .iter()
+        .filter(|r| r.uid == self_idx)
+        .map(|r| r.damage)
+        .sum();
+    let mine_n = boss.iter().filter(|r| r.uid == self_idx).count();
+    // **我方那行还在不在动**（ADR-0203 §4.2）：榜单只维护前三，掉出去之后行会先冻结、再整行消失
+    // （2026-12-13 19:53 的 R15：723,676 连续六拍不变，然后整行没了，而表还在涨）。
+    // 那之后的「差」是拿一张冻结的榜去比，不能再判正常 / 异常 —— 这里直接标出来。
+    let frozen = {
+        static LAST_MINE: Mutex<Option<(i32, i64, Instant)>> = Mutex::new(None);
+        let mut g = LAST_MINE.lock().unwrap_or_else(|e| e.into_inner());
+        match *g {
+            Some((r, m, at)) if r == round && m == mine && mine > 0 => {
+                now.duration_since(at).as_secs()
+            }
+            _ => {
+                *g = Some((round, mine, now));
+                0
+            }
+        }
+    };
+    let verdict = if mine_n == 0 {
+        "差=—（我方不在榜：榜单只留前三，这之后不可比）".to_string()
+    } else if frozen >= 15 {
+        format!("差=—（我方行已 {frozen}s 没动：被挤出前三后冻结，别拿来比）")
+    } else {
+        format!("差={:.0}（正=表比榜少，正常为负）", mine as f64 - table)
+    };
+    crate::log_line(
+        app,
+        &format!(
+            "[outgap] R{round} self=P{self_idx} 表合计={table:.0}（{} 行）我榜={mine}（{mine_n} 行）{verdict}",
+            rows.len()
+        ),
     );
 }
 
@@ -7827,7 +8401,7 @@ fn log_char_output(app: &tauri::AppHandle, round: i32, rows: &[LiveCharOutput]) 
 /// 就是把 float 时间戳当成枚举了（12-07 06:0x 这局 `m_logs=31` 但全是垃圾值，就是这条）。
 #[cfg(target_os = "windows")]
 fn verbose_recorder(h: w::Handle, lg: usize) -> Option<usize> {
-    // `m_verboseRecorder` 在 2.8.01 的 `pnpm dump` 里仍是 +0x38（BattleLogger 的最后一格实例字段），
+    // `m_verboseRecorder` 在 2.8.01 里仍是 +0x38（BattleLogger 的最后一格实例字段），
     // 后面几格只是兜底。2026-12-08 整局 57 次 `[bcprobe] detail=-2` 说明**这一版多人局里 recorder
     // 根本没建**（偏移没错，`_CreateVerboseRecorder` 没被调）—— 别再把它当偏移问题查。
     for off in [0x38usize, 0x30, 0x40, 0x48, 0x28] {
@@ -8312,18 +8886,14 @@ fn read_help_chain(h: w::Handle, center: usize) -> Option<(i32, i32, i32)> {
 }
 
 /// **服务端这一拍出怪批次的权威行**：服务端 `AutoChessBattleSceneStatus.roundEnemies@0x30`
-/// （`List<AutoChessBattleRoundEnemyInfo>`，字段和扫堆那批一样：enemyType@0x10 / enemyKey@0x18 /
-/// actionIndex@0x20 / count@0x24 / round@0x28）。
+/// （`List<AutoChessBattleRoundEnemyInfo>`：enemyType@0x10 / enemyKey@0x18 / actionIndex@0x20 /
+/// count@0x24 / round@0x28）。
 ///
-/// 为什么需要它：扫堆拿到的是「整局 15 回合」，但上一局的表对象可能还活着，两批行会混在一起
-/// （2026-11-25 实机：第 1 回合卡上同时出现潜水员 type4 与磨砻 type3）。这一份是服务端按本局下发的，
-/// 正好用来**认出哪一段堆区是本局的表**，并直接覆盖当前回合。
+/// 用途：校验 LoadingReadyUp 整局表属于本局，并直接覆盖当前回合（ADR-0208 / 0209）。
 ///
 /// **按行自己的 `round` 分桶，不按 `status.round` 归**（ADR-0090）：这一份是「这一拍准备出哪一批」，
 /// 客户端换回合前会先把下一回合的行填进来 —— 2026-12-05 R14 实测：`status.round` 还是 14，
 /// 批次已经是 R15 的 `深池侦察犬×30 / 假想敌：丛生×6`，两拍之后 0.5 s 回合号才翻。
-/// 早先整批挂到当前回合，这一拍的错位就把 R14 的类型从 FLY 换成 REFLECTION，而且
-/// `auth_rounds` 整份替换之后不会自行纠正。
 #[cfg(target_os = "windows")]
 fn read_status_round_enemies(h: w::Handle, va: usize) -> BTreeMap<u32, Vec<LiveRound>> {
     let mut out: BTreeMap<u32, Vec<LiveRound>> = BTreeMap::new();
@@ -8408,39 +8978,12 @@ fn log_foreign_status_rounds(
     );
 }
 
-/// **一回合只允许一个 `type`**（一回合就是一类特训；用户 2026-11-25：「潜水员和磨砻不是一类，
-/// 不可能在同一回合出现」）。混了就只留「只数总和最大」的那一类，平票取行数多的，再平票取 type 小的
-/// —— 结果永远确定，且绝不会出现「两个类型同回合」这种不可能的显示。
-#[cfg(target_os = "windows")]
-fn clean_round_types(rounds: &mut BTreeMap<u32, Vec<LiveRound>>) {
-    for rows in rounds.values_mut() {
-        let mut kinds: Vec<i32> = rows.iter().map(|r| r.kind).collect();
-        kinds.sort_unstable();
-        kinds.dedup();
-        if kinds.len() <= 1 {
-            continue;
-        }
-        let mut best: Option<(i32, i32, i32)> = None; // (总只数, 行数, kind)
-        for k in kinds {
-            let total: i32 = rows.iter().filter(|r| r.kind == k).map(|r| r.count).sum();
-            let n = rows.iter().filter(|r| r.kind == k).count() as i32;
-            if best.map(|b| (total, n) > (b.0, b.1)).unwrap_or(true) {
-                best = Some((total, n, k));
-            }
-        }
-        if let Some((_, _, keep)) = best {
-            rows.retain(|r| r.kind == keep);
-        }
-    }
-}
-
 /// 这一回合的**主类型**（`enemyType` 下标）：按累计只数投票，`SPECIAL` 不参与
 /// （ADR-0056 §5：特异会串场到别的回合；整回合只有 SPECIAL 时才认它是特异）。
 ///
-/// 平票取小的 `kind` —— 和 `clean_round_types` / 前端 `roundTypeOf` 同一条口径，
-/// 同一份输入永远给同一个结果。
+/// 平票取小的 `kind` —— 和前端 `roundTypeOf` 同一条口径，同一份输入永远给同一个结果。
 #[cfg(target_os = "windows")]
-fn dominant_round_kind(rows: &[LiveRound]) -> Option<i32> {
+pub(crate) fn dominant_round_kind(rows: &[LiveRound]) -> Option<i32> {
     let mut tally: BTreeMap<i32, i32> = BTreeMap::new();
     for r in rows {
         if !(0..=50).contains(&r.count) || !is_enemy_key(&r.key) {
@@ -8468,7 +9011,11 @@ fn dominant_round_kind(rows: &[LiveRound]) -> Option<i32> {
 /// `kind` 给了就只收这一类的行 —— 一回合就是一类特训，别的类混进来只可能是串场 / 另一张表的
 /// 残留（`baseForceLevel` 那类非敌人键在 `is_enemy_key` 也一起挡掉了）。
 #[cfg(target_os = "windows")]
-fn union_round_rows(prev: &[LiveRound], next: &[LiveRound], kind: Option<i32>) -> Vec<LiveRound> {
+pub(crate) fn union_round_rows(
+    prev: &[LiveRound],
+    next: &[LiveRound],
+    kind: Option<i32>,
+) -> Vec<LiveRound> {
     let mut map: BTreeMap<(i32, String, i32), i32> = BTreeMap::new();
     for r in prev.iter().chain(next.iter()) {
         if let Some(k) = kind {
@@ -8490,207 +9037,6 @@ fn union_round_rows(prev: &[LiveRound], next: &[LiveRound], kind: Option<i32>) -
             kind,
         })
         .collect()
-}
-
-/// 扫到的那份**只有排期、没有强身份**吗（场景 / 状态 / 根对象一个都没有）。
-///
-/// 用户 2026-11-30 21:06：「第一回合还是跳了一下」——新局 300 后第一趟扫到
-/// `rows=115 scene=false status=false root=false center=true`，那是**上一局留在堆里的表**；
-/// 旧判据把 `center`（本局 DataCenter）也当身份，于是先画了 14 回合 / 111 行，
-/// 30 s 后才扫到本局的 108 行 / 15 回合 —— 两批行按回合并集，第一回合的列表当场跳变。
-///
-/// 所以 rows 必须有强身份才采用；只有 `AutoChessDataCenter` 的「匹配 / 选策略」那屏仍允许
-/// （那条路本该 `rows` 为空，见 `scan_scope` 的 `best.is_empty()` 分支）。
-#[cfg(any(target_os = "windows", test))]
-fn rows_weak_identity(has_rows: bool, has_scene: bool, has_status: bool, has_root: bool) -> bool {
-    has_rows && !has_scene && !has_status && !has_root
-}
-
-/// 锚点命中多段时挑哪一段：**覆盖回合数最多**的那段（平票取行数多的；再平票取地址序靠前的）。
-///
-/// 客户端会给当前回合另留一份副本（ADR-0056 §5）：副本和整局 15 回合的表**都含锚点行**。
-/// 以前取「地址序第一个命中段」——副本常常排在前，于是整张表被丢掉：
-/// 2026-11-30 22:21 实机 R1 备战先画 `2 行 / 1 回合`，进战斗才回到 `113 行 / 15 回合`，
-/// 用户看到「第一回合跳了一下」。现在副本只有 1 个回合，永远输给 15 回合的表。
-#[cfg(any(target_os = "windows", test))]
-fn pick_anchor_group(rounds_of: &[u32], hits: &[&Vec<usize>]) -> Option<usize> {
-    let mut best: Option<(usize, (usize, usize))> = None;
-    for (gi, g) in hits.iter().enumerate() {
-        let rounds: std::collections::BTreeSet<u32> = g.iter().map(|&i| rounds_of[i]).collect();
-        let key = (rounds.len(), g.len());
-        if best.map(|(_, k)| key > k).unwrap_or(true) {
-            best = Some((gi, key));
-        }
-    }
-    best.map(|(gi, _)| gi)
-}
-
-/// 把这一拍读到的排期并进**累计排期**：回合只增不减，每回合的行也只增不减。
-///
-/// 用户 2026-11-30：「每回合出怪还是不稳定，特别是前几个回合。这是核心功能，必须要稳定。」
-/// 两个来源的抖动都靠这一层吃掉：
-///   · 客户端在备战 / 换阶段会把出怪表整张重建，重建中的几拍扫出来只有几行（实机 R2 备战
-///     `排期8行/4回合`，进战斗才回到 `108行/15回合`）；以前按回合整份覆盖，碎片会把先读到
-///     的行冲掉，看板跟着缩水 / 跳变；
-///   · 前几个回合 `stageSeed` 可能还没读出来，旧判据「两边 seed 都非 0 才叫同一局」会把每拍
-///     都当成换局、整份换掉。现在 seed = 0 按同一局处理，只有**两个非 0 且不同**才换局。
-///
-/// 每回合只留一个类型：主类型优先取当前回合的**权威行**（服务端下发，读错过能纠正），
-/// 其次取已有累计行（先到先得，之后不再改），最后才用这一拍定；之后只接受同类型的行。
-///
-/// 返回 `(累计排期, 这份排期属于哪一局)`。
-#[cfg(target_os = "windows")]
-fn merge_round_snapshot(
-    prev: &BTreeMap<u32, Vec<LiveRound>>,
-    prev_seed: i32,
-    next: &BTreeMap<u32, Vec<LiveRound>>,
-    next_seed: i32,
-    // 当前回合的权威行：`(回合号, 行)`；空 = 这一拍没读到
-    auth: Option<(u32, &[LiveRound])>,
-    // **本拍哪几个回合的行来自权威来源**（链上 `SceneRoundEnemyData` / 服务端当前回合行）。
-    // 这些回合在 `next` 里是完整的一份，合并时整份替换，不和累计那份取并集。
-    auth_rounds: &std::collections::BTreeSet<u32>,
-    // 这一拍扫到的是**整份排期**（15 个回合齐全）且根对象认出来了（ADR-0132）。
-    // 这种时候它比「累计并集」可信：并集里混进来的别的表的行会被它顶掉。
-    fresh_complete: bool,
-) -> (BTreeMap<u32, Vec<LiveRound>>, i32) {
-    let same_match = prev_seed == 0 || next_seed == 0 || prev_seed == next_seed;
-    let seed = if next_seed != 0 { next_seed } else { prev_seed };
-    // 换局 / 第一拍：整份换掉，但每一回合也过一遍「只留一个类型」。
-    if prev.is_empty() || !same_match {
-        let mut out = BTreeMap::new();
-        for (&round, rows) in next {
-            if !(1..=15).contains(&round) {
-                continue;
-            }
-            let kind = auth
-                .filter(|(ar, _)| *ar == round)
-                .and_then(|(_, a)| dominant_round_kind(a))
-                .or_else(|| dominant_round_kind(rows));
-            let merged = union_round_rows(&[], rows, kind);
-            if !merged.is_empty() {
-                out.insert(round, merged);
-            }
-        }
-        return (out, seed);
-    }
-    // 同一局：在累计那份上只补不删。
-    let mut out = prev.clone();
-    for (&round, rows) in next {
-        if !(1..=15).contains(&round) {
-            continue;
-        }
-        let prev_rows: &[LiveRound] = out.get(&round).map(|v| v.as_slice()).unwrap_or(&[]);
-        let kind = auth
-            .filter(|(ar, _)| *ar == round)
-            .and_then(|(_, a)| dominant_round_kind(a))
-            .or_else(|| dominant_round_kind(prev_rows))
-            .or_else(|| dominant_round_kind(rows));
-        // 权威来源覆盖的回合：整份替换。
-        //
-        // 「只补不删」对扫堆那条路是必需的（客户端重建表时那几拍只有几行），但它有个副作用：
-        // 别的表漏进来的一行一旦进了累计就**永远留在那儿**（2026-12-02 实机 R3：另一局的
-        // `enemy_1116_liprr×5 / enemy_1116_liprr_2×2` 和本局的 `enemy_1071_dftman×5 /
-        // enemy_1010_demon×2` 并在一起，两边类型都是 SPECIAL，第三道闸拦不住）。链上那份是
-        // 「本局根对象」下面的表、按回合一整份给全，所以它覆盖的回合以它为准。
-        let merged = if auth_rounds.contains(&round) || fresh_complete {
-            union_round_rows(&[], rows, kind)
-        } else {
-            union_round_rows(prev_rows, rows, kind)
-        };
-        if merged.is_empty() {
-            continue;
-        }
-        out.insert(round, merged);
-    }
-    (out, seed)
-}
-
-/// **临时诊断**：把「这一局的出怪排期」两个来源的**原始行**打出来 ——
-/// 链上那份 `SceneRoundEnemyData.roundEnemies`（逐条：对象地址 / 类名 / 键指针 / 键文本 / 字段）
-/// 和扫堆那份（逐条：对象头 / 键指针 / 键文本）。用来查「界面上多出非敌人名字」这类问题
-/// （实机 2026-11-25 第 1 回合的 `baseForceLevel` / `epDamageResistance`）。
-#[cfg(target_os = "windows")]
-pub fn dump_round_rows() -> String {
-    use std::fmt::Write as _;
-    let Some(pid) = w::find_pid(GAME_EXE) else {
-        return "没找到 Arknights.exe".into();
-    };
-    let Some(proc) = w::open(pid) else {
-        return "打不开进程（要提权）".into();
-    };
-    let h = proc.handle;
-    let Some(cache) = cache_get() else {
-        return "还没有缓存（先点「启动」扫一次）".into();
-    };
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "缓存：sd={:?} re_class=0x{:X} addrs={} strings={}",
-        cache.sd.map(|v| format!("0x{v:X}")),
-        cache.re_class,
-        cache.addrs.len(),
-        cache.strings.len()
-    );
-
-    // ---- ① 扫堆那份（`AutoChessBattleRoundEnemyInfo`）----
-    let _ = writeln!(out, "\n== 扫堆快照（{} 条）", cache.addrs.len());
-    let mut hb = [0u8; 0x30];
-    for &va in &cache.addrs {
-        let Some(got) = w::read(h, va, &mut hb) else {
-            let _ = writeln!(out, "  0x{va:X} 读不到");
-            continue;
-        };
-        if got < 0x30 {
-            let _ = writeln!(out, "  0x{va:X} 只读到 {got}");
-            continue;
-        }
-        let head = u64::from_le_bytes(hb[0..8].try_into().unwrap());
-        let ty = i32::from_le_bytes(hb[0x10..0x14].try_into().unwrap());
-        let action = i32::from_le_bytes(hb[0x20..0x24].try_into().unwrap());
-        let count = i32::from_le_bytes(hb[0x24..0x28].try_into().unwrap());
-        let round = i32::from_le_bytes(hb[0x28..0x2c].try_into().unwrap());
-        let keyptr = cache.keymap.get(&va).copied().unwrap_or(0);
-        let key = read_str(h, keyptr).unwrap_or_else(|| "<读不到>".into());
-        let _ = writeln!(
-            out,
-            "  0x{va:X} 头{} type={ty} action={action} count={count} round={round} 键@0x{keyptr:X} 「{key}」{}",
-            if head == cache.re_class { "✓" } else { "✗" },
-            if is_enemy_key(&key) { "" } else { " ← 非敌人键" }
-        );
-    }
-
-    // ---- ② 链上那份（`sd+0x20` → data+0x10 = List<RoundEnemy>）----
-    let _ = writeln!(out, "\n== 链上 roundEnemies");
-    let Some(sd) = cache.sd else {
-        let _ = writeln!(out, "  （缓存里没有 sd）");
-        return out;
-    };
-    let Some(d) = module_data(h, sd, 0x20) else {
-        let _ = writeln!(out, "  sd+0x20 没有 module.data");
-        return out;
-    };
-    let list = w::rd_u64(h, d + 0x10).unwrap_or(0);
-    let _ = writeln!(out, "  sd=0x{sd:X} data=0x{d:X} list=0x{list:X}");
-    let items = list_items(h, list, 512);
-    let _ = writeln!(out, "  条目 {} 条", items.len());
-    for it in items {
-        let it = it as usize;
-        let cls = w::rd_u64(h, it).unwrap_or(0);
-        let cname = w::class_name(h, cls).unwrap_or_else(|| format!("0x{cls:X}"));
-        let keyptr = w::rd_u64(h, it + 0x18).unwrap_or(0);
-        let key = read_str(h, keyptr).unwrap_or_else(|| "<读不到>".into());
-        let ty = w::rd_i32(h, it + 0x10).unwrap_or(-1);
-        let action = w::rd_i32(h, it + 0x20).unwrap_or(-1);
-        let count = w::rd_i32(h, it + 0x24).unwrap_or(-1);
-        let round = w::rd_i32(h, it + 0x28).unwrap_or(-1);
-        let _ = writeln!(
-            out,
-            "  0x{it:X} 类={cname} type={ty} action={action} count={count} round={round} 键@0x{keyptr:X} 「{key}」{}",
-            if is_enemy_key(&key) { "" } else { " ← 非敌人键" }
-        );
-    }
-    out
 }
 
 /// **临时诊断**：把链上 4 个 `RunTimeScenePlayerData` 的原始字打出来 ——
@@ -9763,7 +10109,7 @@ fn spawn_settle_titles_probe(app: tauri::AppHandle, path: String) {
 
 /// 把 `records.titles` **就地**写进已经落盘的那份 JSON（ADR-0192）。
 ///
-/// `save_match_json` 一定会写 `"titles": []`（`Records` 这一格没有 skip），所以这里只替换
+/// `write_match_plan` 落盘的那份一定会写 `"titles": []`（`Records` 这一格没有 skip），所以这里只替换
 /// 方括号里的内容；`pic` 里没有 `]`，找第一个 `]` 就够。
 #[cfg(target_os = "windows")]
 fn patch_saved_titles(path: &str, titles: &[RecTitle]) -> bool {
@@ -10282,6 +10628,8 @@ fn read_chain(h: w::Handle, sd: usize) -> Option<Chain> {
                 finish,
                 state,
                 connect: connect_raw == 1,
+                // 客户端这条链上没有「服务端算的领袖伤害」，留给 `poll` 用服务端状态对象补
+                boss_damage: 0,
             });
         }
         players.sort_by_key(|p| p.uid);
@@ -10366,7 +10714,7 @@ fn read_chain(h: w::Handle, sd: usize) -> Option<Chain> {
 
 /// `Dictionary<int, T>`（T 是引用类型）的条目：`(键, 值对象)`。
 ///
-/// ⚠️ **布局不能只看 `il2cpp.h`**。2026-11-24 01:37 的实机探针（`.data/scene_probe.log`）把
+/// ⚠️ **布局不能只看 `il2cpp.h`**。2026-11-24 01:37 的实机探针（私有取证记录）把
 /// `ScenePlayerStaticData.data` 的裸字打出来是：
 /// `+0x10=0x41D9C1F50（buckets） · +0x18=0x0000_0004_0000_0004（count=4 / version=4） ·
 ///  +0x20=0 · +0x24=0（freeList / freeCount） · +0x28=0x334A651B0（comparer） · +0x30=0 ·
@@ -10383,51 +10731,13 @@ fn read_chain(h: w::Handle, sd: usize) -> Option<Chain> {
 /// 读不懂就返回空。**正式链路不依赖字典**（策略走 `band_*` 槽、布阵走形状扫），只有探针用它。
 #[cfg(target_os = "windows")]
 fn dict_ref_entries(h: w::Handle, dict: usize, max: usize) -> Vec<(i32, u64)> {
-    // (count 偏移, entries 偏移, 条目步长)：见上面那段实机裸字
-    const LAYOUTS: [(usize, usize, usize); 3] =
-        [(0x18, 0x40, 0x18), (0x20, 0x18, 0x28), (0x18, 0x28, 0x18)];
-    if dict < 0x1_0000 {
-        return Vec::new();
-    }
-    for (cnt_off, ent_off, stride) in LAYOUTS {
-        let Some(count) = w::rd_i32(h, dict + cnt_off) else { continue };
-        if !(1..=32).contains(&count) {
-            continue;
-        }
-        let Some(arr) = w::rd_u64(h, dict + ent_off) else { continue };
-        if !(0x1_0000..0x8000_0000_0000).contains(&arr) {
-            continue;
-        }
-        let mut out = Vec::new();
-        let mut ok = true;
-        for i in 0..(count as usize).min(max) {
-            let e = arr as usize + 0x20 + i * stride;
-            let (Some(hash), Some(k), Some(v)) =
-                (w::rd_i32(h, e), w::rd_i32(h, e + 8), w::rd_u64(h, e + 0x10))
-            else {
-                ok = false;
-                break;
-            };
-            if hash < 0 {
-                continue; // 空槽（删过的条目留 -1）
-            }
-            if !(0..=64).contains(&k) || !(0x1_0000..0x8000_0000_0000).contains(&v) {
-                ok = false;
-                break;
-            }
-            out.push((k, v));
-        }
-        if ok && !out.is_empty() {
-            return out;
-        }
-    }
-    Vec::new()
+    crate::memread::dict_ref_entries(&LiveMem(h), dict, max)
 }
 
 /// 从 `ScenePlayerRunTimeData.data`（`dict_pairs` 那一套布局）读 4 位玩家的布阵。
 ///
 /// 为什么改从字典读：实机探针（2026-11-24 14:3x）里按形状扫 `RunTimeScenePlayerData` 一份都没认出来
-/// —— 这一版的字段顺序和 `dump.cs` 不一致（`+0x10` 不是 index、布阵在 `+0x28`），形状判据必错。
+/// —— 这一版的字段顺序和 `旧版取证资料` 不一致（`+0x10` 不是 index、布阵在 `+0x28`），形状判据必错。
 /// 字典的键就是**玩家序号**（1..=4），比从对象里找 index 可靠。
 /// `RunTimeScenePlayerData` 里「这一位玩家的状态」。两套布局都试：
 ///
@@ -10436,7 +10746,7 @@ fn dict_ref_entries(h: w::Handle, dict: usize, max: usize) -> Vec<(i32, u64)> {
 /// - **09-24 及更早**：直接铺在 `RunTimeScenePlayerData` 上
 ///   （`hp@0x14 gameFinish@0x18 shopLv@0x1C gameState@0x28 connectStateType@0x2C`）。
 ///
-/// 为什么要两套：`dump.cs` 是 09-24 的，而客户端 10-23 改过这一层（`scripts/mini_il2cpp_dump.py`
+/// 为什么要两套：`旧版取证资料` 是 09-24 的，而客户端 10-23 改过这一层（`私有取证脚本`
 /// 从现行 `GameAssembly.dll` 读出来的就是新布局）。判断只看**自洽性**：序号 1~4、生命 0~99、
 /// 商店等级 0~9 —— 旧偏移在新构建上读到的是「金币 / 指针高半段」，过不了闸。
 #[cfg(target_os = "windows")]
@@ -10504,7 +10814,7 @@ fn read_players_from_dict(h: w::Handle, dict: usize) -> Vec<RecBoard> {
 
 /// 当前「指令」（`RunTimeScenePlayerData.skillStatus@0x50` → `PlayerSkillStatus.skillId@0x10`）。
 ///
-/// 只有 10-23 构建有这一格（偏移来自 `scripts/mini_il2cpp_dump.py` 读现行 `GameAssembly.dll`：
+/// 只有 10-23 构建有这一格（偏移来自 `私有取证脚本` 读现行 `GameAssembly.dll`：
 /// `playerStatus@0x20 / playerBattleData@0x28 / effectEnemies@0x30 / … / skillStatus@0x50`）。
 /// 09-24 那版 `+0x50` 是别的字段 → 用**形状**挡：长度 ≤ 64、可见 ASCII、且长得像
 /// autochess 的 id（`skill_` / `aceffect_` / `band_` 前缀），否则当没读到，绝不往记录里写垃圾。
@@ -10650,7 +10960,7 @@ fn read_player_battle(h: w::Handle, pbd: usize) -> (Vec<RecChess>, Vec<RecBond>)
     chess.retain(|c| c.inst <= 0 || seen.insert((c.kind, c.inst)));
     // 盟约：`GarrisonBond`。槽位按 `bondId@0x10 / 人数@0x18 / 激活@0x1C / 持久层数@0x20` 读 ——
     // 键名还是老的 `stack`/`chars`（含义是人数/激活，见 `RecBond` 注释）；0x20 现在是持久层数，
-    // 这里没有用它（层数以服务端为准，兜底见 ADR-0151 §9）。
+    // 这里没有用它（层数以服务端为准，兜底见 ADR-0151 §3）。
     let mut bonds = Vec::new();
     for b in list_items(h, w::rd_u64(h, pbd + 0x30).unwrap_or(0), 40) {
         let Some(id) = read_str(h, w::rd_u64(h, b as usize + 0x10).unwrap_or(0)) else { continue };
@@ -11521,27 +11831,7 @@ fn probe_lists(h: w::Handle, obj: usize, label: &str, out: &mut String) {
 /// —— 键值直接交错，没有 .NET 那套 `Entry{hashCode,next,key,value}`。
 #[cfg(target_os = "windows")]
 fn dict_pairs(h: w::Handle, dict: usize, max: usize) -> Vec<(i32, u64)> {
-    if dict < 0x1_0000 {
-        return Vec::new();
-    }
-    let Some(arr) = w::rd_u64(h, dict + 0x10) else { return Vec::new() };
-    if !(0x1_0000..0x8000_0000_0000).contains(&arr) {
-        return Vec::new();
-    }
-    let Some(len) = w::rd_i32(h, arr as usize + 0x18) else { return Vec::new() };
-    if !(1..=64).contains(&len) {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for i in 0..(len as usize).min(max) {
-        let e = arr as usize + 0x20 + i * 0x10;
-        let (Some(k), Some(v)) = (w::rd_i32(h, e), w::rd_u64(h, e + 8)) else { return Vec::new() };
-        if !(0..=64).contains(&k) || !(0x1_0000..0x8000_0000_0000).contains(&v) {
-            return Vec::new();
-        }
-        out.push((k, v));
-    }
-    out
+    crate::memread::dict_pairs(&LiveMem(h), dict, max)
 }
 
 /// `Dictionary<int, T>` 的**候选布局暴力试**（探针用）：每个候选都拿「值对象是不是 `needle` 类」验，
@@ -11803,6 +12093,12 @@ struct RecBook {
     /// (回合, 玩家序号) → 那一回合**最后看到的**「策略 / 指令」
     /// （策略被道具换掉、追随者们每回合换指令 —— 都是按回合记，导出时再压成变化点）
     bands: std::collections::BTreeMap<(i32, i32), (Option<String>, Option<String>)>,
+    /// **上一局每个座位最后读到的指令**（只用来挡「换局开头那几拍读到的是上一局那条指令」）。
+    ///
+    /// 用户 2026-12-14 23:5x：「追随者们前三回合的策略为什么遗漏了」—— 原来挡脏数据用的是
+    /// 「开局 120 s 内不记 `skill`」，可 R1/R2 整个都落在这 120 s 里，追随者们（`band_random`）
+    /// 每回合换的指令就永远少前两三条。现在只挡**和上一局最后那条相同**的读数，其余照记。
+    prev_skill: std::collections::BTreeMap<i32, String>,
     /// 漏怪流水：**同一只怪（`enemyInstId`）只记一次**，值 = 第一次读到它的那一回合。
     ///
     /// 键里**不带回合**：客户端那份 `HelpBattleData.escapedEnemyInfos` 与服务端
@@ -11827,20 +12123,27 @@ struct RecBook {
     boss_damage_hp: std::collections::BTreeMap<i32, i32>,
     /// **回合 → 领袖总生命**（本回合见到的 `BossBattleData.bossHp` 最大值；百分比的分母）
     boss_hp: std::collections::BTreeMap<i32, i32>,
+    /// **回合 → (玩家, 棋子实例) → (对领袖伤害, 命中数, 单次最高)**：上行 `341` 的累加（ADR-0204 §17）。
+    ///
+    /// 同一回合内只增，取最大值。
+    boss_hits:
+        std::collections::BTreeMap<i32, std::collections::BTreeMap<(i32, i32), (i64, i64, i32)>>,
     /// **(回合, 玩家) → (占领袖比例, 伤害)**：每位玩家的总伤害（只增，取最大）
     boss_players: std::collections::BTreeMap<(i32, i32), (f64, i64)>,
     /// **回合 → [(干员, 目标) → 伤害]**：逐事件聚合（`BattleLogger.m_logs`，ADR-0116 §6）。
     ///
     /// 每拍整份替换（同一场战斗里只增），不跨回合合并。
     damage_pairs: std::collections::BTreeMap<i32, std::collections::BTreeMap<(String, String), f64>>,
-    /// **回合 → 干员 → (总输出, 按伤害类型分桶, 单次最高)**（`BattleStats.charAdvancedStats`，
-    /// ADR-0116 §6 / ADR-0136 / ADR-0146）。
+    /// **回合 → 干员 → (总输出, 按伤害类型分桶, 单次最高, 其中召唤物/装置)**（`BattleStats.charAdvancedStats`，
+    /// ADR-0116 §6 / ADR-0136 / ADR-0146 / ADR-0203）。
     ///
     /// 同一回合内只增（这一格是累计值）；换战斗后客户端会清表，所以「取最大值」而不是「整份替换」：
     /// 结算那一拍读到的常常已经是空的。分桶与单次最高跟总输出**同一行**记，取最大值时一起换 ——
     /// 不会出现「总数是 A 拍的、分桶是 B 拍的」那种拼不上的组合。
-    char_output:
-        std::collections::BTreeMap<i32, std::collections::BTreeMap<String, (f64, Vec<f32>, f64)>>,
+    char_output: std::collections::BTreeMap<
+        i32,
+        std::collections::BTreeMap<String, (f64, Vec<f32>, f64, f64)>,
+    >,
     /// **回合 → 自战漏掉的只数**（老采集端没有 `337` 正文时只有这个数，拿计数增量填）。
     /// 用户 2026-11-30：「我要的是自己漏的怪的」—— 联防那份不含自己作战漏的。
     self_leaks: std::collections::BTreeMap<i32, i32>,
@@ -11891,6 +12194,10 @@ struct RecBook {
     last_scene: Option<LiveScene>,
     /// 结算那份 JSON 的路径（一局只写一次）
     saved_path: Option<String>,
+    /// **正在落盘的认领号**（ADR-0214）：锁外读称号 / 写文件期间，防止同一局另一拍重复写。
+    ///
+    /// `None` = 没人在写；换局时随 `RecBook` 一起重置。
+    save_claim: Option<u64>,
     /// **回合 → 这一场战斗打到过的最大游戏时钟**（`BattleController.m_realPlayTime`，秒；ADR-0160）。
     /// 读到的就是精确的「从开打到现在」，取最大值即最终时长（不再按 poll 累加墙钟）。
     battle_secs: std::collections::BTreeMap<i32, f32>,
@@ -11907,9 +12214,10 @@ struct RecBook {
     game_seg: Option<(usize, i32, f32)>,
     /// 回合 → 已经结束的那几段游戏钟之和。
     game_base: std::collections::BTreeMap<i32, f32>,
-    /// 本局开始时的**赛季总奖杯**（`TROPHY_SNAP`，seasonId → trophyNum）。
-    trophy_base: Option<BTreeMap<String, i32>>,
-    /// 本局获得的奖杯 = 结算前后赛季总奖杯的差值。
+    /// **由对局结束状态推断的奖杯数**（`settlement::trophy_from_settle`，PRTS 奖杯表；ADR-0206）。
+    ///
+    /// 奖杯数不再读内存（赛季总奖杯差值那条路已经删掉，ADR-0206）—— 结算那拍按 `settle`
+    /// 的结论 + 难度查表，写进 `records.trophy`；老存档 `null` 的在读取时补。
     trophy: Option<i32>,
     /// **本局怎么结束的**（ADR-0174）：结算那一拍读到的 `settleState` + 逐首领死活。
     settle: Option<RecSettle>,
@@ -12163,13 +12471,16 @@ impl RecBook {
                 if b.band.is_some() {
                     slot.0 = b.band.clone();
                 }
-                // **换局头两分钟不记 `skill`**：那一段客户端 `skillStatus` 还是上一局的
-                // （2026-11-30 09:35 那局：R1/R2 被记成上一局的策略，还多挂一个 `⇄`）。
-                // 用**时间窗**而不是「前两回合」：时间窗只挡脏的那几十秒~几分钟，后面同一回合
-                // 再读到就照记，不会把整回合丢掉；`band` 本身有抓包 `300` 兜底，所以这段只少
-                // 一个「⇄」标注，不会错。
-                let fresh = self.started_at != 0 && now_secs() - self.started_at > 120;
-                if b.skill.is_some() && fresh {
+                // **只挡「还是上一局那条指令」**（2026-12-14 23:5x）：换局开头客户端 `skillStatus`
+                // 还是上一局的（2026-11-30 09:35 那局 R1/R2 被记成上一局的策略），原来用
+                // 「开局 120 s 内一律不记 `skill`」挡 —— 可 R1/R2 整个都在 120 s 里，
+                // 追随者们（每回合换指令）的前两回合就永远记不到。现在改成按**值**判：
+                // 开局 120 s 内、且读到的值和上一局该座位最后那条相同 → 当脏的跳过；其余照记。
+                let early = self.started_at != 0 && now_secs() - self.started_at <= 120;
+                let stale_skill = early
+                    && b.skill.is_some()
+                    && self.prev_skill.get(&b.index) == b.skill.as_ref();
+                if b.skill.is_some() && !stale_skill {
                     slot.1 = b.skill.clone();
                 }
             }
@@ -12494,6 +12805,23 @@ impl RecBook {
     /// **换战斗就整份顶掉**（ADR-0147）：`bossHp` 是这场首领的总生命、战斗期间恒定，换战斗就变。
     /// 回合号翻到下一回合时客户端还没清 `bossDamageList`，那几拍挂着的是**上一场**的榜 ——
     /// 只看「总量只增不减」的话，新一场的真榜（从小数往上长）永远顶不掉它。
+    /// **上行「每棋子实例对领袖伤害」**（ADR-0204 §17）：按 `(回合, 玩家, 实例)` 取最大值。
+    fn absorb_boss_hits(&mut self, round: i32, rows: &[LiveBossHit]) {
+        if !(1..=15).contains(&round) || rows.is_empty() {
+            return;
+        }
+        let e = self.boss_hits.entry(round).or_default();
+        for r in rows {
+            if r.inst <= 0 || r.damage <= 0 {
+                continue;
+            }
+            let v = e.entry((r.player, r.inst)).or_insert((0, 0, 0));
+            v.0 = v.0.max(r.damage);
+            v.1 = v.1.max(r.hits);
+            v.2 = v.2.max(r.max_hit);
+        }
+    }
+
     fn absorb_boss_damage(
         &mut self,
         round: i32,
@@ -12602,10 +12930,18 @@ impl RecBook {
             if r.damage <= 0.0 {
                 continue;
             }
-            let e = map.entry(r.char_id.clone()).or_insert((0.0, Vec::new(), 0.0));
+            let e = map
+                .entry(r.char_id.clone())
+                .or_insert((0.0, Vec::new(), 0.0, 0.0));
             if r.damage > e.0 {
                 e.0 = r.damage;
                 e.1 = r.by_type.clone();
+                // 召唤物那部分与总输出同一拍取：总数换了一份，它也得跟着换，
+                // 否则会出现「总数是后一拍的、召唤物是前一拍的」。
+                e.3 = r.summon;
+            } else if r.summon > e.3 {
+                // 总数没涨、召唤物更多（结算前最后几拍可能出现）→ 单独取最大
+                e.3 = r.summon;
             }
             // 单次最高也是只增的，但那与「总输出取哪一拍」无关 —— 两边各自取最大，
             // 免得漏掉「总输出没变、这一拍才读到更大的单次」这种情况。
@@ -12793,6 +13129,21 @@ impl RecBook {
             .iter()
             .map(|(round, hp)| RecBossHp { round: *round, hp: *hp })
             .collect();
+        let boss_hits: Vec<RecBossHit> = self
+            .boss_hits
+            .iter()
+            .flat_map(|(round, map)| {
+                map.iter()
+                    .map(move |((player, inst), (damage, hits, max_hit))| RecBossHit {
+                        round: *round,
+                        player: *player,
+                        inst: *inst,
+                        damage: *damage,
+                        hits: *hits,
+                        max_hit: *max_hit,
+                    })
+            })
+            .collect();
         let boss_players: Vec<RecBossPlayerDamage> = self
             .boss_players
             .iter()
@@ -12816,13 +13167,14 @@ impl RecBook {
         }
         let mut char_output: Vec<RecCharOutput> = Vec::new();
         for (round, map) in self.char_output.iter() {
-            for (char_id, (damage, by_type, max_hit)) in map {
+            for (char_id, (damage, by_type, max_hit, summon)) in map {
                 char_output.push(RecCharOutput {
                     round: *round,
                     char_id: char_id.clone(),
                     damage: *damage,
                     max_hit: *max_hit,
                     by_type: by_type.clone(),
+                    summon: *summon,
                 });
             }
         }
@@ -12838,6 +13190,7 @@ impl RecBook {
             bond_layers: prep_bond_layers(self.key),
             boss_damage,
             boss_hp,
+            boss_hits,
             boss_players,
             damage_pairs,
             char_output,
@@ -12852,6 +13205,61 @@ impl RecBook {
 /// 记录本（全局：要活过 `stop()` 与重扫，否则一收起 HUD 历史就没了）。
 #[cfg(target_os = "windows")]
 static RECORD_BOOK: OnceLock<Mutex<Option<RecBook>>> = OnceLock::new();
+
+/// 落盘认领号的发号器（ADR-0214）。
+#[cfg(target_os = "windows")]
+static SAVE_CLAIM_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 提交一次落盘认领：只有 token 仍属于当前这一局的 `RecBook` 时才写 `saved_path`。
+///
+/// 失败时传 `None`，只清掉认领；下一拍会再试。token 不匹配（换局了 / 别的 worker 接管）时
+/// 什么都不改，旧 worker 不能把新一局的 `saved_path` 写脏。
+#[cfg(target_os = "windows")]
+fn commit_save_claim(token: u64, saved_path: Option<&str>) {
+    let mut g = RECORD_BOOK
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(b) = g.as_mut() else { return };
+    if b.save_claim != Some(token) {
+        return;
+    }
+    b.save_claim = None;
+    if let Some(path) = saved_path {
+        b.saved_path = Some(path.to_string());
+    }
+}
+
+/// 落盘认领的 RAII guard：写失败 / panic 时自动清掉，避免同一局一直被锁在「正在写」。
+#[cfg(target_os = "windows")]
+struct SaveClaim {
+    token: u64,
+    finished: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl SaveClaim {
+    fn new(token: u64) -> Self {
+        Self {
+            token,
+            finished: false,
+        }
+    }
+
+    fn finish(mut self, saved_path: Option<&str>) {
+        commit_save_claim(self.token, saved_path);
+        self.finished = true;
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for SaveClaim {
+    fn drop(&mut self) {
+        if !self.finished {
+            commit_save_claim(self.token, None);
+        }
+    }
+}
 
 /// 客户端漏怪条目「认不出归属」的现场只写一次日志（不然每拍都刷）。
 #[cfg(target_os = "windows")]
@@ -13045,7 +13453,27 @@ fn record_book(key: Option<u64>, seed: i32) -> std::sync::MutexGuard<'static, Op
         // 换 seed 时**保留昵称与策略**：那 4 份（`StaticScenePlayerData`）在这一局里不变，
         // 而且比场景对象出现得早 —— 丢掉就会在「进对局那一拍」把 4 位玩家清空一次。
         let names = g.as_ref().map(|b| b.names.clone()).unwrap_or_default();
-        *g = Some(RecBook { key, seed, names, ..Default::default() });
+        // **上一局每座最后那条指令**带进来（挡换局开头的脏读数，见 `prev_skill`）
+        let mut last: std::collections::BTreeMap<i32, (i32, String)> = Default::default();
+        if let Some(old) = g.as_ref() {
+            for ((r, i), (_, sk)) in &old.bands {
+                if let Some(s) = sk {
+                    let e = last.entry(*i).or_insert((0, String::new()));
+                    if *r >= e.0 {
+                        *e = (*r, s.clone());
+                    }
+                }
+            }
+        }
+        let prev_skill: std::collections::BTreeMap<i32, String> =
+            last.into_iter().map(|(i, (_, s))| (i, s)).collect();
+        *g = Some(RecBook {
+            key,
+            seed,
+            names,
+            prev_skill,
+            ..Default::default()
+        });
     } else if let Some(b) = g.as_mut() {
         if seed != 0 && b.seed == 0 {
             b.seed = seed;
@@ -13947,7 +14375,7 @@ fn camera_from_plugin(h: w::Handle, plug: usize) -> Option<(usize, u64)> {
 /// 准备阶段开关商店，这个整数在 **`1` ↔ `5`** 之间翻，位姿同步换档：
 ///   `1` → pos=(-22.00,-20.31,-10.26)
 ///   `5` → pos=(-21.50,-22.31,-11.76)
-/// 哪边是「商店关」由两处对上：①`dump.cs` 的 `PositionType.LEFT_PREPARE = 1`；
+/// 哪边是「商店关」由两处对上：①旧版资料的 `PositionType.LEFT_PREPARE = 1`；
 /// ②截图 `shot_prep_shop.png`（**没有**商店面板）当时的机位是 `(13.000,-20.310,-10.260)`
 /// （`pose_now.txt` 同一分钟），与 `1` 那一档的 `(y,z)` 完全一致。
 pub fn camera_position_type() -> Option<i32> {
@@ -13967,34 +14395,45 @@ pub fn camera_position_type() -> Option<i32> {
 ///
 /// 所以单起一条线程：自己按 pid 开句柄（`Proc` 的 `Drop` 负责关）、自己节流，
 /// 与扫描 / 对局阶段彻底解耦。只读，不写游戏内存、不注入、不挂钩子。
-/// `PlayerData` 实例 + 类指针（奖杯探针；0 = 还没认出来）。
+/// **`PlayerData` 地址**（棋子图鉴的养成档位读它；0 = 还没认出来）。
+///
+/// 以前这条地址是奖杯探针在维护的（ADR-0164 / 0173）；奖杯改成按结算结论查表推之后（ADR-0206），
+/// 只剩 `read_player_chess_tiers` 还在用这条定位链，缓存文件名也从 `trophy.txt` 换成 `playerdata.txt`。
 #[cfg(target_os = "windows")]
-static TROPHY_PLAYER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PLAYER_DATA_VA: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// `PlayerData` 地址的跨 HUD 重启缓存：`pid addr`。
 #[cfg(target_os = "windows")]
-static TROPHY_PLAYER_CLASS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// 最近一次读到的「赛季 → 总奖杯」。
-#[cfg(target_os = "windows")]
-static TROPHY_SNAP: Mutex<Option<(u64, BTreeMap<String, i32>)>> = Mutex::new(None);
-/// 奖杯是**结算落盘之后**才由服务端写回的（实机 14~17 s，ADR-0173）。补记只认「刚结束、
-/// `ended_at` 还在这个窗口内」的那一局，避免把主界面的赛季重置 / 补偿算到某局头上。
-#[cfg(target_os = "windows")]
-const TROPHY_AWARD_WINDOW_SECS: i64 = 120;
-#[cfg(target_os = "windows")]
-static TROPHY_LAST_TRY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-#[cfg(target_os = "windows")]
-static TROPHY_LOGGED: Mutex<Option<String>> = Mutex::new(None);
-/// `PlayerData` 地址的跨 HUD 重启缓存：`pid addr`（地址每次游戏进程只认一次，实机要 3~4 分钟）。
-#[cfg(target_os = "windows")]
-const TROPHY_CACHE_FILE: &str = "trophy.txt";
+const PLAYER_DATA_CACHE_FILE: &str = "playerdata.txt";
 
 #[cfg(target_os = "windows")]
-fn trophy_cache_path() -> Option<std::path::PathBuf> {
-    crate::instance::paths().map(|p| p.dir.join(TROPHY_CACHE_FILE))
+fn player_data_cache_path() -> Option<std::path::PathBuf> {
+    crate::instance::paths().map(|p| p.dir.join(PLAYER_DATA_CACHE_FILE))
+}
+
+/// `PlayerData` 的形状自检：`+0x20 → PlayerDataModel`、`+0x140 → PlayerAutoChessPerm`。
+///
+/// 奖杯那套读法删了（ADR-0206），这里只留这两跳做「这个地址还是不是玩家数据」的判据。
+#[cfg(target_os = "windows")]
+fn player_data_ok(h: w::Handle, player: usize) -> bool {
+    let Some(data) = w::rd_u64(h, player + 0x20).map(|v| v as usize) else {
+        return false;
+    };
+    if data == 0
+        || w::class_name(h, w::rd_u64(h, data).unwrap_or(0)).as_deref() != Some("PlayerDataModel")
+    {
+        return false;
+    }
+    let Some(perm) = w::rd_u64(h, data + 0x140).map(|v| v as usize) else {
+        return false;
+    };
+    perm != 0
+        && w::class_name(h, w::rd_u64(h, perm).unwrap_or(0)).as_deref()
+            == Some("PlayerAutoChessPerm")
 }
 
 #[cfg(target_os = "windows")]
-fn trophy_cache_load(h: w::Handle, pid: u32) -> Option<usize> {
-    let path = trophy_cache_path()?;
+fn player_data_cache_load(h: w::Handle, pid: u32) -> Option<usize> {
+    let path = player_data_cache_path()?;
     let s = std::fs::read_to_string(path).ok()?;
     let mut it = s.split_whitespace();
     let cached_pid: u32 = it.next()?.parse().ok()?;
@@ -14005,15 +14444,12 @@ fn trophy_cache_load(h: w::Handle, pid: u32) -> Option<usize> {
     if w::class_name(h, w::rd_u64(h, va)?).as_deref() != Some("PlayerData") {
         return None;
     }
-    if read_trophy_map(h, va).is_none() {
-        return None;
-    }
-    Some(va)
+    player_data_ok(h, va).then_some(va)
 }
 
 #[cfg(target_os = "windows")]
-fn trophy_cache_save(pid: u32, va: usize) {
-    if let Some(path) = trophy_cache_path() {
+fn player_data_cache_save(pid: u32, va: usize) {
+    if let Some(path) = player_data_cache_path() {
         let _ = std::fs::write(path, format!("{pid} {va:X}\n"));
     }
 }
@@ -14036,64 +14472,6 @@ fn read_managed_string(h: w::Handle, s: usize) -> Option<String> {
     String::from_utf16(&units).ok()
 }
 
-/// 读 `PlayerData → PlayerDataModel.autochessPerm → PlayerAutoChessPerm.seasons`
-/// （`Dictionary<string, SeasonInfo>`）的 `SeasonInfo.trophyNum@0x38`。
-///
-/// 一次拿**所有赛季**的总奖杯；调用方按「哪一项变了」取本局增量，不用猜赛季 id。
-#[cfg(target_os = "windows")]
-fn read_trophy_map(h: w::Handle, player: usize) -> Option<BTreeMap<String, i32>> {
-    let data = w::rd_u64(h, player + 0x20)? as usize;
-    if data == 0 {
-        return None;
-    }
-    if w::class_name(h, w::rd_u64(h, data).unwrap_or(0)).as_deref() != Some("PlayerDataModel") {
-        return None;
-    }
-    let perm = w::rd_u64(h, data + 0x140)? as usize;
-    if perm == 0
-        || w::class_name(h, w::rd_u64(h, perm).unwrap_or(0)).as_deref()
-            != Some("PlayerAutoChessPerm")
-    {
-        return None;
-    }
-    let seasons = w::rd_u64(h, perm + 0x28)? as usize;
-    if seasons == 0 {
-        return None;
-    }
-    let entries = w::rd_u64(h, seasons + 0x18)? as usize;
-    let count = w::rd_i32(h, seasons + 0x20)?.clamp(0, 32) as usize;
-    if entries == 0 || count == 0 {
-        return None;
-    }
-    let alen = w::rd_i32(h, entries + 0x18)?.clamp(0, 32) as usize;
-    let mut map = BTreeMap::new();
-    for i in 0..count.min(alen) {
-        // .NET Dictionary Entry：hashCode@0 / next@4 / key@8 / value@0x10（0x18 一条）
-        let e = entries + 0x20 + i * 0x18;
-        let (Some(key), Some(val)) = (w::rd_u64(h, e + 8), w::rd_u64(h, e + 0x10)) else {
-            continue;
-        };
-        let (key, val) = (key as usize, val as usize);
-        if key == 0 || val == 0 {
-            continue;
-        }
-        if w::class_name(h, w::rd_u64(h, val).unwrap_or(0)).as_deref() != Some("SeasonInfo") {
-            continue;
-        }
-        let Some(sid) = read_managed_string(h, key) else {
-            continue;
-        };
-        if let Some(n) = w::rd_i32(h, val + 0x38) {
-            map.insert(sid, n);
-        }
-    }
-    if map.is_empty() {
-        None
-    } else {
-        Some(map)
-    }
-}
-
 /// 按类名找 `PlayerData` 实例：校验 `+0x20 → PlayerDataModel`、`+0x140 → PlayerAutoChessPerm`。
 ///
 /// 用 `find_instances_by_class` 一遍堆扫（按对象首字落在元数据区段里分组、再对类名），
@@ -14108,238 +14486,12 @@ fn locate_player_data(h: w::Handle, all: &[(usize, usize)]) -> Option<usize> {
         return None;
     }
     let (inst, _) = find_instances_by_class(h, all, lo as u64, hi as u64, "PlayerData", 8);
-    for (va, cls) in inst {
-        if read_trophy_map(h, va).is_some() {
-            TROPHY_PLAYER_CLASS.store(cls, Ordering::SeqCst);
+    for (va, _cls) in inst {
+        if player_data_ok(h, va) {
             return Some(va);
         }
     }
     None
-}
-
-/// 奖杯探针：独立线程每秒读一次玩家数据里的赛季总奖杯（不依赖对局扫描 / 结算界面）。
-///
-/// 地址只认一次（换游戏进程就重认）；之后只读 `PlayerData +0x20 → +0x140 → +0x28` 这条固定链。
-/// 赛季总奖杯一变就写一行 `[trophy]`，对局开始 / 结算时由 poll 取快照算差值。
-#[cfg(target_os = "windows")]
-pub fn spawn_trophy_probe(app: tauri::AppHandle) {
-    std::thread::spawn(move || {
-        let mut keep: Option<(u32, w::Proc)> = None;
-        // 上一拍读到的「赛季 → 总奖杯」：**这一份就是补记的判据**（ADR-0173）。
-        // 换游戏进程 / 读不到时清空 —— 换了进程的总值没有可比性。
-        let mut prev: Option<BTreeMap<String, i32>> = None;
-        loop {
-            std::thread::sleep(Duration::from_millis(1000));
-            let Some(pid) = w::find_pid(GAME_EXE) else {
-                keep = None;
-                prev = None;
-                TROPHY_PLAYER.store(0, Ordering::SeqCst);
-                TROPHY_PLAYER_CLASS.store(0, Ordering::SeqCst);
-                *TROPHY_SNAP.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                continue;
-            };
-            if keep.as_ref().map(|(p, _)| *p) != Some(pid) {
-                prev = None;
-                TROPHY_PLAYER.store(0, Ordering::SeqCst);
-                TROPHY_PLAYER_CLASS.store(0, Ordering::SeqCst);
-                *TROPHY_SNAP.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                keep = w::open(pid).map(|p| (pid, p));
-            }
-            let Some((_, proc)) = keep.as_ref() else {
-                continue;
-            };
-            let h = proc.handle;
-            if TROPHY_PLAYER.load(Ordering::SeqCst) == 0 {
-                if let Some(va) = trophy_cache_load(h, pid) {
-                    TROPHY_PLAYER.store(va, Ordering::SeqCst);
-                    crate::log_line(&app, &format!("[trophy] 地址从缓存读回 0x{va:X}"));
-                }
-            }
-            if TROPHY_PLAYER.load(Ordering::SeqCst) == 0 {
-                // 一次定位要扫元数据 + 全堆（实机几十秒）；失败退避 30 s，别把 CPU 打满。
-                let now = now_ms() as u64;
-                let last = TROPHY_LAST_TRY_MS.load(Ordering::SeqCst);
-                if last != 0 && now.saturating_sub(last) < 30_000 {
-                    continue;
-                }
-                TROPHY_LAST_TRY_MS.store(now, Ordering::SeqCst);
-                let t0 = Instant::now();
-                crate::log_line(&app, "[trophy] 开始定位 PlayerData（扫堆）");
-                let mut all = w::regions(h);
-                all.extend_from_slice(&w::regions_module(h));
-                if let Some(va) = locate_player_data(h, &all) {
-                    TROPHY_PLAYER.store(va, Ordering::SeqCst);
-                    trophy_cache_save(pid, va);
-                    crate::log_line(
-                        &app,
-                        &format!(
-                            "[trophy] PlayerData=0x{va:X}（用时 {} ms）",
-                            t0.elapsed().as_millis()
-                        ),
-                    );
-                } else {
-                    crate::log_line(
-                        &app,
-                        &format!("[trophy] 没定位到 PlayerData（用时 {} ms）", t0.elapsed().as_millis()),
-                    );
-                }
-                continue;
-            }
-            let va = TROPHY_PLAYER.load(Ordering::SeqCst);
-            let Some(map) = read_trophy_map(h, va) else {
-                continue;
-            };
-            // **值一变就补记给刚结算的那一局**（ADR-0173）。
-            //
-            // 为什么不挂在 `poll` 上：结算屏那十几秒里 `status` 往往 1 s 内就没了
-            // （2026-12-12 00:38 那局：`state=7` 只活了 0.3 s），而奖杯是 `state=7` 之后
-            // 14~17 s 才由服务端写回的 —— poll 早已落盘收工，那条差值分支永远等不到。
-            if let Some(old) = prev.as_ref() {
-                // 只算两边都有的赛季；新出现的赛季没有基线，算不出增量
-                let delta: i32 = map
-                    .iter()
-                    .filter_map(|(k, v)| old.get(k).map(|o| v - o))
-                    .sum();
-                if delta != 0 {
-                    note_trophy_award(&app, delta);
-                }
-            }
-            prev = Some(map.clone());
-            let text = map
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join(" ");
-            {
-                let mut last = TROPHY_LOGGED.lock().unwrap_or_else(|e| e.into_inner());
-                if last.as_deref() != Some(text.as_str()) {
-                    *last = Some(text.clone());
-                    crate::log_line(&app, &format!("[trophy] 赛季总奖杯 {text}"));
-                }
-            }
-            *TROPHY_SNAP.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some((now_ms(), map));
-        }
-    });
-}
-
-/// 赛季总奖杯**变多** = 某一局发了奖（ADR-0164 的口径），补给「刚结束、已经落盘的那一局」。
-///
-/// 结算到写回之间有十几秒（实机 14~17 s，ADR-0173），那段里 `status` 早就没了、`poll` 也已经
-/// 收工，唯一还在读奖杯的就是这条探针。所以「算差值」这件事从 `poll` 挪到值变化这一刻：
-///
-/// - `ended_at` 必须在窗口内：还没结算就变化的是主界面的赛季重置 / 补偿，不算本局；
-/// - `trophy` 已经有值 = `poll` 那条路先记到了（结算那几拍正好拍到），不重复加；
-/// - 记录本已经落盘 → 只补 `records.trophy` 这一格，不重写整份文件。
-#[cfg(target_os = "windows")]
-fn note_trophy_award(app: &tauri::AppHandle, delta: i32) {
-    // 只认「变多」：赛季重置 / 回档也会改总值，那是减少，不是本局获得的
-    if delta <= 0 {
-        return;
-    }
-    let now = now_secs();
-    // 要用的东西先抄出来，**别在持有记录本锁的时候读盘**
-    let (round, saved) = {
-        let mut g = record_book(None, 0);
-        let Some(b) = g.as_mut() else { return };
-        if b.ended_at == 0 || now - b.ended_at > TROPHY_AWARD_WINDOW_SECS {
-            return;
-        }
-        if b.trophy.is_some() {
-            return;
-        }
-        b.trophy = Some(delta);
-        (b.max_round, b.saved_path.clone())
-    };
-    match saved {
-        Some(path) => {
-            let name = path
-                .rsplit(['\\', '/'])
-                .next()
-                .unwrap_or(path.as_str())
-                .to_string();
-            if patch_saved_trophy(&path, delta) {
-                crate::log_line(
-                    app,
-                    &format!("[trophy] R{round} 本局 +{delta}（已补写进 {name}）"),
-                );
-            } else {
-                crate::log_line(
-                    app,
-                    &format!("[trophy] R{round} 本局 +{delta}（落盘文件里没补上：{name}）"),
-                );
-            }
-        }
-        // 还没落盘（结算那一拍正好是本拍）：随记录一起写进去
-        None => crate::log_line(
-            app,
-            &format!("[trophy] R{round} 本局 +{delta}（还没落盘，随记录一起写）"),
-        ),
-    }
-}
-
-/// 把 `records.trophy` **就地**写进已经落盘的那份 JSON（ADR-0173）。
-///
-/// 只替换这一格的值、其余字节原样保留：文件是 `to_string_pretty` 写的，`"trophy"` 这个键整份
-/// 只出现一次（`Records` 的最后一格），所以不做整份反序列化再序列化 —— 那会把几十万字节的
-/// 键序、缩进全换掉，历史文件就没法对着看 diff 了。
-///
-/// 返回 `true` = 文件里现在就是 `trophy`（写成功 / 本来就是它）。
-#[cfg(target_os = "windows")]
-fn patch_saved_trophy(path: &str, trophy: i32) -> bool {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    let Some(key) = text.find("\"trophy\"") else {
-        return false; // 探针上线前的老记录没有这一格
-    };
-    let after_key = key + "\"trophy\"".len();
-    let Some(colon) = text[after_key..].find(':') else {
-        return false;
-    };
-    // 值的起点：冒号后第一个非空白字符；值的长度：`null` 或一个整数
-    let mut start = after_key + colon + 1;
-    while text.as_bytes().get(start) == Some(&b' ') {
-        start += 1;
-    }
-    let rest = &text[start..];
-    let len = if rest.starts_with("null") {
-        4
-    } else {
-        rest.find(|c: char| !(c.is_ascii_digit() || c == '-'))
-            .unwrap_or(rest.len())
-    };
-    if len == 0 {
-        return false;
-    }
-    let cur = &rest[..len];
-    let want = trophy.to_string();
-    if cur == want {
-        return true;
-    }
-    let mut out = String::with_capacity(text.len() + 4);
-    out.push_str(&text[..start]);
-    out.push_str(&want);
-    out.push_str(&text[start + len..]);
-    // 先写临时文件再整份改名：历史列表 / 详情可能正在读这一份
-    let tmp = format!("{path}.trophy.tmp");
-    if std::fs::write(&tmp, out).is_err() {
-        return false;
-    }
-    if std::fs::rename(&tmp, path).is_ok() {
-        return true;
-    }
-    let _ = std::fs::remove_file(&tmp);
-    false
-}
-
-/// 奖杯探针最近一次快照：`(读到的时刻 ms, 赛季 → 总奖杯)`。
-#[cfg(target_os = "windows")]
-pub fn trophy_snapshot() -> Option<(u64, BTreeMap<String, i32>)> {
-    TROPHY_SNAP
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
 }
 
 /// 读玩家 box 的干员养成档位：`PlayerData.m_charIdInstMap@0x30` → `charId → 0..3`。
@@ -14348,17 +14500,17 @@ pub fn trophy_snapshot() -> Option<(u64, BTreeMap<String, i32>)> {
 /// `cultivateNum = evolvePhase*1000 + level`，阈值 `1 / 1001 / 2001 / 2060`，
 /// 分别落到 `无加成 / 精一1级 / 精二1级 / 精二60级`。
 ///
-/// 只读；`PlayerData` 地址复用奖杯探针的缓存 / 定位，不另扫一遍堆。
+/// 只读；`PlayerData` 地址复用 `player_data_cache_load` / `locate_player_data`，不另扫一遍堆。
 #[cfg(target_os = "windows")]
 pub fn read_player_chess_tiers() -> Result<BTreeMap<String, i32>, String> {
     let pid = w::find_pid(GAME_EXE).ok_or_else(|| "没找到 Arknights.exe".to_string())?;
     let proc = w::open(pid).ok_or_else(|| "打不开游戏进程（要提权）".to_string())?;
     let h = proc.handle;
 
-    let mut player = TROPHY_PLAYER.load(Ordering::SeqCst);
+    let mut player = PLAYER_DATA_VA.load(Ordering::SeqCst);
     if player == 0 {
-        if let Some(va) = trophy_cache_load(h, pid) {
-            TROPHY_PLAYER.store(va, Ordering::SeqCst);
+        if let Some(va) = player_data_cache_load(h, pid) {
+            PLAYER_DATA_VA.store(va, Ordering::SeqCst);
             player = va;
         }
     }
@@ -14368,8 +14520,8 @@ pub fn read_player_chess_tiers() -> Result<BTreeMap<String, i32>, String> {
         let va = locate_player_data(h, &all).ok_or_else(|| {
             "没定位到 PlayerData（先等奖杯探针读完 / 进一次游戏）".to_string()
         })?;
-        TROPHY_PLAYER.store(va, Ordering::SeqCst);
-        trophy_cache_save(pid, va);
+        PLAYER_DATA_VA.store(va, Ordering::SeqCst);
+        player_data_cache_save(pid, va);
         player = va;
     }
     if w::class_name(h, w::rd_u64(h, player).unwrap_or(0)).as_deref() != Some("PlayerData") {
@@ -15247,7 +15399,7 @@ fn scan_scope(
     // 两个都是**全堆搜索**（前者找两遍，约 7 s），只有全量那一档才值得做
     full_scope: bool,
 ) -> Option<ScanOk> {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
     use std::sync::Arc;
 
     // ---- ① 字符串 ----
@@ -15454,142 +15606,6 @@ fn scan_scope(
     // 下面 ⑤ 选服务端状态对象时先对这三个数，对不上的一律不选（2026-12-02 反复踩）。
     let chain_head = sd.and_then(|sd| read_chain_head(handle, sd));
     let runtime_dict = sd.and_then(|sd| runtime_dict_of(handle, sd));
-
-    // ---- ③ 按对象头分组，挑「只数多在 1~5、覆盖 ≥3 回合」的最大组 ----
-    // (对象首址, enemyKey 指针, type, action, count, round)
-    let mut by_class: HashMap<u64, Vec<(usize, u64, i32, i32, i32, i32)>> = HashMap::new();
-    let mut hb = [0u8; 0x30];
-    for ptr_va in hits {
-        let obj = ptr_va - KEY_OFF as usize;
-        let Some(got) = w::read(handle, obj, &mut hb) else {
-            continue;
-        };
-        if got < 0x30 {
-            continue;
-        }
-        let class = u64::from_le_bytes(hb[0..8].try_into().unwrap());
-        let kind = i32::from_le_bytes(hb[0x10..0x14].try_into().unwrap());
-        let key = u64::from_le_bytes(hb[0x18..0x20].try_into().unwrap());
-        let action = i32::from_le_bytes(hb[0x20..0x24].try_into().unwrap());
-        let count = i32::from_le_bytes(hb[0x24..0x28].try_into().unwrap());
-        let round = i32::from_le_bytes(hb[0x28..0x2c].try_into().unwrap());
-        if class < 0x1_0000 || !strings.contains(&key) {
-            continue;
-        }
-        if !(1..=15).contains(&round) || !(0..=50).contains(&count) || !(-5..=60).contains(&kind) {
-            continue;
-        }
-        by_class
-            .entry(class)
-            .or_default()
-            .push((obj, key, kind, action, count, round));
-    }
-
-    let mut best_class = 0u64;
-    let mut best: Vec<(usize, u64, i32, i32, i32, i32)> = Vec::new();
-    for (class, items) in by_class {
-        if items.len() < 4 {
-            continue;
-        }
-        // **合理性闸**：15 个回合的排期正常是 60~200 行。2026-11-26 实机见过 226 行 ——
-        // 那是「两张表叠在同一组里」（上一局的行还没被回收 + 本局的行），选它就会把两局的怪
-        // 混在一张表里（用户当场指出「第二回合出怪错了」）。超过 200 行整组判废。
-        if items.len() > 200 {
-            continue;
-        }
-        let good = items.iter().filter(|it| (1..=5).contains(&it.4)).count();
-        let rounds: HashSet<i32> = items.iter().map(|it| it.5).collect();
-        if (good as f64) >= items.len() as f64 * 0.8 && rounds.len() >= 3 && items.len() > best.len() {
-            best_class = class;
-            best = items;
-        }
-    }
-    // 自检：刚挑出来的这一组必须**真读得出来**才算本局排期。
-    // 反例（2026-11-24 17:36 实测）：上一局的残留对象还在堆里，形状 / 类名 / 只数都对得上，
-    // 但字符串已经被 GC 走 —— `read_snapshot` 一条都解不出来，于是缓存里留下一份
-    // 「addrs 有、行全空」的表，poll 每 3 s 判一次换局、每次全量扫 6.2 s，永远在扫。
-    if !best.is_empty() {
-        // **逐条**验，只留还能读的那些：
-        //   · 对象头还是那个类（否则是 GC 回收 / 复用后的地儿）；
-        //   · `round` / `count` 在范围内（和 `read_snapshot` 同一套判据）。
-        // 只要求「能读出 ≥1 行」是不够的 —— 留下一个死对象在 `addrs[0]`，
-        // `cache_valid` 就会判缓存失效、直接全量重扫，poll 压根进不去（2026-11-24 17:41 实测）。
-        let mut keep: Vec<(usize, u64, i32, i32, i32, i32)> = Vec::with_capacity(best.len());
-        let mut hb = [0u8; 0x30];
-        for it in &best {
-            let Some(got) = w::read(handle, it.0, &mut hb) else { continue };
-            if got < 0x30 || u64::from_le_bytes(hb[0..8].try_into().unwrap()) != best_class {
-                continue;
-            }
-            let count = i32::from_le_bytes(hb[0x24..0x28].try_into().unwrap());
-            let round = i32::from_le_bytes(hb[0x28..0x2c].try_into().unwrap());
-            if !(1..=15).contains(&round) || !(0..=50).contains(&count) {
-                continue;
-            }
-            keep.push(*it);
-        }
-        // 剩不到 4 条 = 这组是上一局的残骸，当没找到（走场景数据 / 15 s 退让那条路）
-        best = if keep.len() >= 4 { keep } else { Vec::new() };
-    }
-
-    if best.is_empty() {
-        // 没有出怪表：
-        //   · 有 `SceneGameData`（进对局后的准备阶段）→ 用它；
-        //   · 只有 `AutoChessDataCenter`（确认本局信息 / 选策略，ADR-0055）→ **也用它** ——
-        //     那一屏已经把首领 / 隐藏首领 / 禁用盟约显示出来了，数据早就下发了；
-        //   · 两样都没有 → 才是真的「还没读到本局数据」。
-        let (scene_opt, scene_addr, scene_class) = match &scene {
-            Some((va, cls, sc)) => (Some(sc.clone()), Some(*va), *cls),
-            None => (None, None, 0),
-        };
-        let scene_val = scene_opt.or_else(|| center.as_ref().map(|(_, _, s)| s.clone()));
-        if scene_val.is_none() {
-            return None;
-        }
-        let center_addr = center.as_ref().map(|(va, _, _)| *va);
-        let center_class = center.as_ref().map(|(_, cls, _)| *cls).unwrap_or(0);
-        // 记录板那两类候选已经在上面那遍 `probes_in` 里收好了（ADR-0137）：这里不再重扫一遍。
-        let (runtime_c, self_c) = (probes.runtime, probes.selfb);
-        let runtime_players = pick_runtime_players(handle, runtime_c);
-        let self_battle = pick_self_battle(handle, self_c);
-        let hint = regions_of(
-            &scene_addr.or(center_addr).into_iter().collect::<Vec<_>>(),
-            all,
-        );
-        let found = Found {
-            class: 0,
-            status_addr: None,
-            status_class: 0,
-            proto_addr: None,
-            proto_class: 0,
-            proto_is_allstate: false,
-            self_addr: self_battle.map(|(va, _)| va),
-            self_class: self_battle.map(|(_, cls)| cls).unwrap_or(0),
-            scene: scene_val,
-            scene_addr,
-            scene_class,
-            battle_scene: sd,
-            battle_scene_class: sd.and_then(|a| w::rd_u64(handle, a)).unwrap_or(0),
-            center: center_addr,
-            center_class,
-            runtime_players,
-            static_players,
-            runtime_dict,
-            runtime_dict_class: runtime_dict
-                .and_then(|d| w::rd_u64(handle, d))
-                .unwrap_or(0),
-            addrs: Vec::new(),
-            keymap: HashMap::new(),
-        };
-        return Some((found, hint, strings, stat));
-    }
-
-    let mut addrs = Vec::with_capacity(best.len());
-    let mut keymap = HashMap::with_capacity(best.len());
-    for it in best {
-        addrs.push(it.0);
-        keymap.insert(it.0, it.1);
-    }
 
     // ---- ④ 战场状态对象（判据见 `status_shape_at`；候选已在 `probes_in` 收好）----
     //
@@ -15826,9 +15842,12 @@ fn scan_scope(
     let (runtime_c, self_c) = (probes.runtime, probes.selfb);
     let runtime_players = pick_runtime_players(handle, runtime_c);
     let self_battle = pick_self_battle(handle, self_c);
+    // 场景 / 本局信息 / 根对象 / 服务端状态一个都没有 = 还没有本局身份（大厅或刚换局）。
+    if scene.is_none() && center.is_none() && sd.is_none() && best_status.is_none() {
+        return None;
+    }
 
     let found = Found {
-        class: best_class,
         status_addr: best_status.as_ref().map(|(va, _)| *va),
         status_class: best_status
             .as_ref()
@@ -15850,16 +15869,20 @@ fn scan_scope(
         battle_scene_class: sd.and_then(|a| w::rd_u64(handle, a)).unwrap_or(0),
         center: center.as_ref().map(|(va, _, _)| *va),
         center_class: center.as_ref().map(|(_, cls, _)| *cls).unwrap_or(0),
-        addrs,
-        keymap,
     };
 
     // 下次「区域提示」：对象待过的区段（通常只有几个，几十 MB）
-    let mut probe_addrs: Vec<usize> = found.addrs.clone();
+    let mut probe_addrs: Vec<usize> = Vec::new();
     if let Some(a) = found.status_addr {
         probe_addrs.push(a);
     }
     if let Some(a) = found.scene_addr {
+        probe_addrs.push(a);
+    }
+    if let Some(a) = found.center {
+        probe_addrs.push(a);
+    }
+    if let Some(a) = found.battle_scene {
         probe_addrs.push(a);
     }
     let hint = regions_of(&probe_addrs, all);
@@ -15906,18 +15929,11 @@ fn widen_regions(
 
 /// 提示档 / 放宽档的结果够不够用（纯函数，单测直接对拍；ADR-0150）。
 ///
-/// 老口径：有身份、有行、行数没明显缩水就算命中。新口径多一条：**这一趟是为「没扫到服务端状态」
-/// 来的，就必须带回状态对象** —— 否则提示档会一直「命中」排期表，把重扫锁在原地。
+/// 有本局身份就算命中；**这一趟是为「没扫到服务端状态」来的，还必须带回状态对象** ——
+/// 否则提示档会一直「命中」，把重扫锁在原地。
 #[cfg(any(target_os = "windows", test))]
-fn hint_enough(
-    want_status: bool,
-    has_status: bool,
-    has_identity: bool,
-    rows: usize,
-    want_rows: usize,
-) -> bool {
-    let complete = want_rows == 0 || rows * 10 >= want_rows * 8;
-    has_identity && rows > 0 && complete && (!want_status || has_status)
+fn hint_enough(want_status: bool, has_status: bool, has_identity: bool) -> bool {
+    has_identity && (!want_status || has_status)
 }
 
 #[cfg(target_os = "windows")]
@@ -15932,9 +15948,6 @@ fn scan(
     // 收全之后跨扫描复用 —— 它是全局资源，只有在「连着两趟全量零命中」时才需要重收。
     cached_strings: &mut Option<std::sync::Arc<std::collections::HashSet<u64>>>,
     hint: Option<&[(usize, usize)]>,
-    // 上一次缓存里有多少行：提示区段扫出来的结果**明显比它少**就说明只盖住了一部分
-    // （对象搬到了别的区段 / 换了局），必须回退全量，不能拿半张表当本局排期。
-    want_rows: usize,
     // 上一轮认到的 `AutoChessDataCenter`（地址 + 类指针）：增量扫时 `mode_` 字符串对象
     // 可能不在这一轮扫的区段里 → 锚点扫不到它，但对象本身还在。类名还对就沿用它。
     prev_center: Option<(usize, u64)>,
@@ -16003,13 +16016,10 @@ fn scan(
                     eprintln!("[scan] {label}：状态对象已过期 → 再退一步");
                     continue;
                 }
-                // ⚠️ 只扫到排期表 / 只扫到场景都**不算**扫到了：
-                //   · 只有表（没有本局身份）= 上一局的残骸（worker 那边会拒掉）→ 回退全量；
-                //   · 只有场景、没有表（准备阶段）= 表可能在别的区段 → 回退全量（ADR-0045）；
-                //   · 行数明显比上次少 = 提示只盖住一部分 → 回退全量（别拿半张表当本局排期）。
-                let rows = r.0.addrs.len();
+                // 只扫到半份对象（没有场景 / 状态 / 根对象 / 本局信息）= 不算命中 → 回退全量。
                 let has_identity = r.0.scene_addr.is_some()
                     || r.0.status_addr.is_some()
+                    || r.0.battle_scene.is_some()
                     || r.0.center.is_some();
                 let has_status = r.0.status_addr.is_some();
                 if want_status && !has_status {
@@ -16017,19 +16027,18 @@ fn scan(
                     #[cfg(debug_assertions)]
                     eprintln!("[scan] {label}：没有服务端状态 → 必须退到全量");
                 }
-                if hint_enough(want_status, has_status, has_identity, rows, want_rows) {
+                if hint_enough(want_status, has_status, has_identity) {
                     #[cfg(debug_assertions)]
                     eprintln!(
-                        "[scan] {label}命中：{} 段 / {:.1} MB（全量 {} 段）· {} 行",
+                        "[scan] {label}命中：{} 段 / {:.1} MB（全量 {} 段）",
                         scope.len(),
                         scope.iter().map(|(_, s)| *s as f64).sum::<f64>() / 1e6,
-                        all.len(),
-                        rows
+                        all.len()
                     );
                     return Some(r);
                 }
                 #[cfg(debug_assertions)]
-                eprintln!("[scan] {label}不够：{rows}/{want_rows} 行 · 身份={has_identity} → 再退一步");
+                eprintln!("[scan] {label}不够：身份={has_identity} → 再退一步");
             }
         }
     }
@@ -16066,131 +16075,6 @@ fn scan(
     } else {
         None
     }
-}
-
-#[cfg(target_os = "windows")]
-fn read_snapshot(
-    handle: w::Handle,
-    addrs: &[usize],
-    keymap: &std::collections::HashMap<usize, u64>,
-    class: u64,
-    // 本局**权威**行（服务端 / 链上的当前回合）：用来认出「哪一段堆区是本局的表」
-    anchor: Option<(u32, &[LiveRound])>,
-) -> BTreeMap<u32, Vec<LiveRound>> {
-    let mut rows: BTreeMap<u32, Vec<LiveRound>> = BTreeMap::new();
-    // 行地址也要留着：两张表（本局 / 上一局）在堆里是两段，靠地址才能分开
-    let mut addrs_of: Vec<(usize, u32, LiveRound)> = Vec::new();
-    let mut hb = [0u8; 0x30];
-    let mut kb = [0u8; 96];
-    for &va in addrs {
-        let Some(got) = w::read(handle, va, &mut hb) else {
-            continue;
-        };
-        if got < 0x30 {
-            continue;
-        }
-        // ⚠️ 对象头必须还是那个类：对象被 GC 回收 / 复用后，`addrs` 里的地址会落到别的东西上，
-        // 读出来的 `count` 就是垃圾（用户 2026-11-24 实测：出怪卡片的 ×N 偶尔超过一千万）。
-        if class != 0 {
-            let head = u64::from_le_bytes(hb[0..8].try_into().unwrap());
-            if head != class {
-                continue;
-            }
-        }
-        let kind = i32::from_le_bytes(hb[0x10..0x14].try_into().unwrap());
-        let action = i32::from_le_bytes(hb[0x20..0x24].try_into().unwrap());
-        let count = i32::from_le_bytes(hb[0x24..0x28].try_into().unwrap());
-        let round = i32::from_le_bytes(hb[0x28..0x2c].try_into().unwrap());
-        if !(1..=15).contains(&round) {
-            continue;
-        }
-        // 一只怪一回合最多 5 只；`0` 表示这条本回合不生效。超出这个范围的一律当垃圾丢掉
-        // （宁可这一条不显示，也不要一个「×16777216」）。
-        if !(0..=50).contains(&count) {
-            continue;
-        }
-        let Some(&str_va) = keymap.get(&va) else {
-            continue;
-        };
-        let Some(key) = w::decode_string(handle, str_va, &mut kb) else {
-            continue;
-        };
-        // 和链上那条路同一个判据：非敌人键（属性名之类）不画（`is_enemy_key` 有实机反例）
-        if !is_enemy_key(&key) {
-            continue;
-        }
-        let row = LiveRound { key, count, action, kind };
-        rows.entry(round as u32).or_default().push(row.clone());
-        addrs_of.push((va, round as u32, row));
-    }
-    // 有锚点：只留锚点所在的那一段（间隔 > 256 KB 视为另一张表）。锚点没命中就保留全部 ——
-    // 宁可多留（后面还有「一回合只留一个类型」那道闸），也不能把本局的表切碎丢掉。
-    if let Some((ar, want)) = anchor {
-        if addrs_of.len() > 1 {
-            let mut idx: Vec<usize> = (0..addrs_of.len()).collect();
-            idx.sort_by_key(|&i| addrs_of[i].0);
-            let mut groups: Vec<Vec<usize>> = Vec::new();
-            for i in idx {
-                let ok = match groups.last() {
-                    Some(g) => addrs_of[i].0 - addrs_of[g[g.len() - 1]].0 <= 256 * 1024,
-                    None => false,
-                };
-                if ok {
-                    groups.last_mut().unwrap().push(i);
-                } else {
-                    groups.push(vec![i]);
-                }
-            }
-            if groups.len() > 1 {
-                // 命中锚点的**可能不止一段**：客户端给当前回合另留了一份副本（ADR-0056 §5），
-                // 它和整局 15 回合的表都会包含同一行。以前取「地址序第一个命中段」——
-                // 副本常常排在前，于是整张表被丢掉。2026-11-30 22:21 实机就是：
-                // R1 备战先画 `2 行/1 回合`，进战斗才回到 `113 行/15 回合`，
-                // 用户看到「第一回合跳了一下」。
-                // 现在在命中段里取**覆盖回合最多**的那一段（平票取行数多的）——那才是整局排期；
-                // 副本只有当前回合，一定会输给 15 回合的表。
-                let rounds_of: Vec<u32> = addrs_of.iter().map(|(_, r, _)| *r).collect();
-                let hits: Vec<&Vec<usize>> = groups
-                    .iter()
-                    .filter(|g| {
-                        g.iter().any(|&i| {
-                            let (_, r, row) = &addrs_of[i];
-                            *r == ar
-                                && want.iter().any(|w| {
-                                    w.key == row.key && w.kind == row.kind && w.action == row.action
-                                })
-                        })
-                    })
-                    .collect();
-                if let Some(gi) = pick_anchor_group(&rounds_of, &hits) {
-                    let g = hits[gi];
-                    let mut keep = vec![false; addrs_of.len()];
-                    for &i in g {
-                        keep[i] = true;
-                    }
-                    rows.clear();
-                    for (i, (_, r, row)) in addrs_of.iter().enumerate() {
-                        if keep[i] {
-                            rows.entry(*r).or_default().push(row.clone());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    for v in rows.values_mut() {
-        v.sort_by(|a, b| {
-            a.action
-                .cmp(&b.action)
-                .then_with(|| a.key.cmp(&b.key))
-                .then_with(|| a.kind.cmp(&b.kind))
-        });
-        // **去重**：同一回合里 `(enemyKey, type, actionIndex)` 是唯一条目 —— 出现两次只能是
-        // 「同一个回合的两份表」（客户端给当前回合留了一份正在改的副本，实机 2026-11-25 第 5 回合
-        // 6 行全成对出现，键指针地址分属两个堆区）。前端按 key 累计只数，重复一份就把 ×2 画成 ×4。
-        dedupe_rounds(v);
-    }
-    rows
 }
 
 /// 同一回合内按 `(key, kind, action)` 去重，重复时只数取大的（调用前必须已按这三项排序）。
@@ -16492,6 +16376,20 @@ mod w {
     }
 }
 
+/// 真实进程内存 → `memread::MemSource`（ADR-0212）：List / Dictionary 读取器的活适配器。
+#[cfg(target_os = "windows")]
+struct LiveMem(w::Handle);
+
+#[cfg(target_os = "windows")]
+impl crate::memread::MemSource for LiveMem {
+    fn read(&self, addr: usize, buf: &mut [u8]) -> Option<usize> {
+        w::read(self.0, addr, buf)
+    }
+    fn string(&self, va: u64) -> Option<String> {
+        read_str(self.0, va)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 探针 P0：`BattleController` 的静态单例（2026-11-25）
 // ---------------------------------------------------------------------------
@@ -16502,7 +16400,7 @@ mod w {
 // 依据是 Arknights_timer 在 Android 2.7.51 上的实测（`battle_lifecycle.py::_slot`）：
 //   klass(BattleController) + 0x58 → `Il2CppClass.parent`（= `SingletonMonoBehaviour<BattleController>`）
 //   parent + 0xB8                  → 静态字段块（`static_fields`），读 8 字节 = `s_instance`
-// 本仓库 dump.cs 侧证：`SingletonMonoBehaviour<T>` 的 `protected static T s_instance;` 静态偏移就是 0x0。
+// 本仓库 旧版取证资料 侧证：`SingletonMonoBehaviour<T>` 的 `protected static T s_instance;` 静态偏移就是 0x0。
 //
 // PC 客户端的 `Il2CppClass` 布局未必与 Android 相同（0xB8 vs 0xC0），所以这里**不写死 0xB8**：
 // 把 parent 结构里 0x80 起的每个 8 字节槽按两种假设试一遍 ——
@@ -16810,7 +16708,7 @@ pub fn probe_bc() -> String {
     };
     let cn = |p: u64| -> String { w::class_name(h, p).unwrap_or_default() };
 
-    // ③ 实例本身：状态机 / 三个关键指针（全部按 dump.cs 的 PC 偏移）。
+    // ③ 实例本身：状态机 / 三个关键指针（全部按 旧版取证资料 的 PC 偏移）。
     let state = w::rd_i32(h, bc + 0x220).unwrap_or(-1);
     let speed = w::rd_i32(h, bc + 0x228).unwrap_or(-1);
     let play = rd_f32(h, bc + 0x284).unwrap_or(f32::NAN);
@@ -16909,7 +16807,7 @@ pub fn probe_bc() -> String {
     }
 
     // ⑥ 模块表：卫戍协议的 `AutoChessGameManager` 如果注册成模块，这里能直接看到它 ——
-    //    看到就能读 `dataCenter@0x38` 与 `enemyPreviewer@0x80`（本回合出场表）。
+    //    看到就能读 `dataCenter@0x40` 与 `enemyPreviewer@0x88`（现构建；旧 dump 0x38 / 0x80）。
     let mut auto_chess = String::new();
     let mut gm = 0u64;
     if modules != 0 {
@@ -18627,7 +18525,7 @@ pub fn probe_auto(secs: u64) -> String {
         Some(t0 + Duration::from_secs(secs))
     };
     // 边跑边落盘的副本（提权进程的 stdout 被 PowerShell 缓冲，55 min 里看不到进度；
-    // 路径由 `scripts/probe_bc.ps1` 通过环境变量 `BC_LIVE_LOG` 传进来）。
+    // 路径由 `私有取证脚本` 通过环境变量 `BC_LIVE_LOG` 传进来）。
     let live = std::env::var("BC_LIVE_LOG").ok();
     let mut last_flush = Instant::now();
     let mut sd: Option<usize> = None;
@@ -18940,13 +18838,14 @@ fn bc_score(h: w::Handle, addr: usize) -> i32 {
         + (cls_of(0x2B8) == "UnitManager") as i32
 }
 
-/// 把 `AutoChessGameManager` 的两条下游打出来：`dataCenter@0x38` 与 `enemyPreviewer@0x80`。
+/// 把 `AutoChessGameManager` 的两条下游打出来：`dataCenter@0x40` 与 `enemyPreviewer@0x88`（现构建）。
 /// 返回 `(dataCenter, previewItems)`，供 `VERDICT` 一行用。
 #[cfg(target_os = "windows")]
 fn dump_autochess_manager(h: w::Handle, gm: usize, out: &mut String) -> (u64, i32) {
     use std::fmt::Write as _;
-    let dc = w::rd_u64(h, gm + 0x38).unwrap_or(0);
-    let pv = w::rd_u64(h, gm + 0x80).unwrap_or(0);
+    let dc = w::rd_u64(h, gm + GM_DATA_CENTER_OFF).unwrap_or(0);
+    // 现构建 enemyPreviewer@0x88（旧 dump 0x80）；别与 levelEnemyManager@0x80 混了
+    let pv = w::rd_u64(h, gm + 0x88).unwrap_or(0);
     let _ = writeln!(
         out,
         "   AutoChessGameManager 0x{gm:X}：dataCenter 0x{dc:X}，previewer 0x{pv:X}"
@@ -19125,7 +19024,7 @@ pub fn probe(poll_secs: u64) -> String {
         let t = Instant::now();
         let mut st = ScanStat::default();
     let mut none_strings = None;
-    let r = scan(proc.handle, 0, None, None, &mut none_strings, None, 0, None, true, false, &mut st);
+    let r = scan(proc.handle, 0, None, None, &mut none_strings, None, None, true, false, &mut st);
         let ms = t.elapsed().as_millis();
         std::env::remove_var("ROUNDS_SCAN_THREADS");
         (r, ms)
@@ -19133,7 +19032,7 @@ pub fn probe(poll_secs: u64) -> String {
     let t_multi = Instant::now();
     let mut st = ScanStat::default();
     let mut none_strings2 = None;
-    let multi = scan(proc.handle, 0, None, None, &mut none_strings2, None, 0, None, true, false, &mut st);
+    let multi = scan(proc.handle, 0, None, None, &mut none_strings2, None, None, true, false, &mut st);
     let multi_ms = t_multi.elapsed().as_millis();
     out.push_str(&format!(
         "单线程全量：{} ms ／ 多线程全量：{} ms ／ 区域提示：见下\n",
@@ -19145,7 +19044,7 @@ pub fn probe(poll_secs: u64) -> String {
             let t1 = Instant::now();
             let mut st2 = ScanStat::default();
             let mut cached_strings = Some(strings);
-            let again = scan(proc.handle, 0, None, None, &mut cached_strings, Some(&hint), f.addrs.len(), None, true, false, &mut st2);
+            let again = scan(proc.handle, 0, None, None, &mut cached_strings, Some(&hint), None, true, false, &mut st2);
             let hint_ms = t1.elapsed().as_millis();
             out.push_str(&format!(
                 "区域提示重扫：{hint_ms} ms（提示 {} 段 / {:.1} MB）\n",
@@ -19154,9 +19053,9 @@ pub fn probe(poll_secs: u64) -> String {
             ));
             match again {
                 Some((f2, _, _, _)) => out.push_str(&format!(
-                    "两次结果一致：cls {} / 对象 {} / 状态 {:?} vs {:?}\n",
-                    if f2.class == f.class { "相同" } else { "不同" },
-                    f2.addrs.len(),
+                    "两次结果：场景 {:?} vs {:?} / 状态 {:?} vs {:?}\n",
+                    f.scene_addr,
+                    f2.scene_addr,
                     f.status_addr,
                     f2.status_addr
                 )),
@@ -19165,16 +19064,11 @@ pub fn probe(poll_secs: u64) -> String {
             f
         }
         None => {
-            out.push_str(&format!("扫完 {} ms，没找到出怪表（要先进作战）\n", t0.elapsed().as_millis()));
+            out.push_str(&format!("扫完 {} ms，没找到本局对象（要先进对局）\n", t0.elapsed().as_millis()));
             return out;
         }
     };
-    out.push_str(&format!(
-        "扫完 {} ms，选中 cls=0x{:X}，{} 个对象\n",
-        t0.elapsed().as_millis(),
-        found.class,
-        found.addrs.len()
-    ));
+    out.push_str(&format!("扫完 {} ms\n", t0.elapsed().as_millis()));
     out.push_str(&format!(
         "战场状态对象={:?}  自战回合状态对象={:?}\n",
         found.status_addr.map(|a| format!("0x{a:X}")),
@@ -19196,7 +19090,7 @@ pub fn probe(poll_secs: u64) -> String {
     let mut last = String::new();
     let deadline = Instant::now() + Duration::from_secs(poll_secs.max(1));
     loop {
-        let table = read_snapshot(proc.handle, &found.addrs, &found.keymap, found.class, None);
+        let table: BTreeMap<u32, Vec<LiveRound>> = BTreeMap::new();
         let mut status = found.status_addr.and_then(|a| read_status(proc.handle, a));
         if let (Some(st), Some((total, killed, escaped))) =
             (&mut status, found.self_addr.and_then(|a| read_self(proc.handle, a)))
@@ -19401,26 +19295,7 @@ fn is_enemy_key(k: &str) -> bool {
 /// `List<T>`：`_items@0x10`（数组）、`_size@0x18`；数组数据在 `+0x20`。
 #[cfg(target_os = "windows")]
 fn list_items(h: w::Handle, list_va: u64, max: usize) -> Vec<u64> {
-    if list_va == 0 {
-        return Vec::new();
-    }
-    let Some(n) = w::rd_i32(h, list_va as usize + 0x18) else { return Vec::new() };
-    if !(0..=4096).contains(&n) {
-        return Vec::new();
-    }
-    let Some(arr) = w::rd_u64(h, list_va as usize + 0x10) else { return Vec::new() };
-    if arr == 0 {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for i in 0..(n as usize).min(max) {
-        if let Some(v) = w::rd_u64(h, arr as usize + 0x20 + i * 8) {
-            if v != 0 {
-                out.push(v);
-            }
-        }
-    }
-    out
+    crate::memread::list_items(&LiveMem(h), list_va, max)
 }
 
 /// `List<int>`：和 `List<T>` 同一套头（`_items@0x10` / `_size@0x18`，数组数据在 `+0x20`），
@@ -19429,24 +19304,7 @@ fn list_items(h: w::Handle, list_va: u64, max: usize) -> Vec<u64> {
 /// 用它读的只有 `CharChess.equipSlots`（「这件装备装在哪只干员身上」）。
 #[cfg(target_os = "windows")]
 fn list_i32(h: w::Handle, list_va: u64, max: usize) -> Vec<i32> {
-    if list_va == 0 {
-        return Vec::new();
-    }
-    let Some(n) = w::rd_i32(h, list_va as usize + 0x18) else { return Vec::new() };
-    if !(0..=512).contains(&n) {
-        return Vec::new();
-    }
-    let Some(arr) = w::rd_u64(h, list_va as usize + 0x10) else { return Vec::new() };
-    if arr == 0 {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for i in 0..(n as usize).min(max) {
-        if let Some(v) = w::rd_i32(h, arr as usize + 0x20 + i * 4) {
-            out.push(v);
-        }
-    }
-    out
+    crate::memread::list_i32(&LiveMem(h), list_va, max)
 }
 
 /// **站位表** → `[(instId, position)]`（ADR-0107）。
@@ -19478,51 +19336,11 @@ fn positions_of_list(h: w::Handle, lp: u64) -> Vec<(i32, i32)> {
 /// 字段布局**不要写死**：这台机器上实测是 `buckets@0x10 · count@0x18 · version@0x1C ·
 /// freeList@0x20 · freeCount@0x24 · comparer@0x28 · keys@0x30 · values@0x38 · entries@0x40`
 /// （2026-11-24 探针反推）；别的版本又是 `entries@0x18 · count@0x20`。
-/// 所以：count 试两个位置，entries 在 `+0x18..=+0x50` 里逐个指针试，并且**逐条验**（键小、值是指针）。
+/// count 试两个位置，entries 在 `+0x18..=+0x50` 里逐个指针试，并且逐条验（键小、值是指针）。
+/// 实现与其余 List / Dictionary 读取器都在 `memread.rs`（ADR-0212）。
 #[cfg(target_os = "windows")]
 fn dict_entries(h: w::Handle, dict_va: usize, max: usize) -> Vec<(i32, u64)> {
-    for cnt_off in [0x18usize, 0x20] {
-        let Some(count) = w::rd_i32(h, dict_va + cnt_off) else { continue };
-        if !(0..=64).contains(&count) {
-            continue;
-        }
-        if count == 0 {
-            return Vec::new();
-        }
-        // +0x10 是 `buckets`（int[]，长度也 ≥ count），必须跳过；剩下的指针逐个**验条目**
-        for ent_off in (0x18..=0x50usize).step_by(8) {
-            if ent_off == cnt_off || ent_off == cnt_off + 4 {
-                continue;
-            }
-            let Some(p) = w::rd_u64(h, dict_va + ent_off) else { continue };
-            if p < 0x1_0000 {
-                continue;
-            }
-            let Some(len) = w::rd_i32(h, p as usize + 0x18) else { continue };
-            if !(count..=4096).contains(&len) {
-                continue;
-            }
-            let mut rows = Vec::new();
-            let mut ok = true;
-            for i in 0..(count as usize).min(max) {
-                let e = p as usize + 0x20 + i * 0x18;
-                let (Some(k), Some(v)) = (w::rd_i32(h, e + 8), w::rd_u64(h, e + 0x10)) else {
-                    ok = false;
-                    break;
-                };
-                // 键（玩家序号 / 回合号）都很小；值必须是对象指针
-                if !(0..=64).contains(&k) || v < 0x1_0000 {
-                    ok = false;
-                    break;
-                }
-                rows.push((k, v));
-            }
-            if ok {
-                return rows;
-            }
-        }
-    }
-    Vec::new()
+    crate::memread::dict_entries(&LiveMem(h), dict_va, max)
 }
 
 /// 字典读不出来时把前几个字打出来 —— 便于判断是「布局猜错了」还是「根本还没填」。
@@ -20191,6 +20009,95 @@ fn render(table: &BTreeMap<u32, Vec<LiveRound>>) -> String {
     out
 }
 
+
+#[cfg(test)]
+mod worker_finish_tests {
+    use super::{finish_worker, DoneKind, LiveSession, Snapshot};
+
+    fn snap(saved: Option<&str>) -> Snapshot {
+        Snapshot {
+            phase: "live".into(),
+            running: true,
+            ended_seq: 7,
+            session: Some(LiveSession {
+                started_at: 1,
+                ended_at: 2,
+                phase: "结算".into(),
+                saved: saved.map(str::to_string),
+                seed: 42,
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// 正常结算的备注仍要带落盘路径，且 `ended_seq` 只加一次（ADR-0213）。
+    #[test]
+    fn 正常结算备注带落盘路径且只加一次序号() {
+        let out = finish_worker(snap(Some("matches/a.json")), DoneKind::Settled);
+        assert_eq!(out.phase, "done");
+        assert!(!out.running);
+        assert_eq!(out.ended_seq, 8);
+        assert!(out.session.is_some(), "收尾保留 session");
+        assert!(out
+            .note
+            .as_deref()
+            .unwrap_or_default()
+            .contains("matches/a.json"));
+    }
+
+    /// 中途退出 / 扫到已落盘局各有自己的备注，不会被通用结算文案盖掉（ADR-0213）。
+    #[test]
+    fn 中途退出与已落盘备注不会被通用结算盖掉() {
+        let out = finish_worker(snap(None), DoneKind::Abandoned);
+        assert!(out
+            .note
+            .as_deref()
+            .unwrap_or_default()
+            .contains("中途退出"));
+        assert_eq!(out.ended_seq, 8);
+
+        let out = finish_worker(snap(None), DoneKind::AlreadySaved { scanned_ms: 321 });
+        assert!(out
+            .note
+            .as_deref()
+            .unwrap_or_default()
+            .contains("已经结算并落盘"));
+        assert_eq!(out.scanned_ms, 321);
+        assert_eq!(out.ended_seq, 8);
+        assert!(out.session.is_some());
+    }
+}
+
+#[cfg(test)]
+mod char_output_merge_tests {
+    use super::{char_code, merge_by_type, token_owner_code};
+
+    /// 召唤物键里带召唤者代号（`token_<数字>_<代号>_*`），道具 / 装置没有（ADR-0203）。
+    #[test]
+    fn 召唤物键按代号认领干员() {
+        assert_eq!(token_owner_code("token_10009_weedy_cannon"), Some("weedy"));
+        assert_eq!(token_owner_code("token_10037_mitm_trshrb"), Some("mitm"));
+        assert_eq!(token_owner_code("token_10020_mons3tr"), Some("mons3tr"));
+        // 装备 / 装置：认不出归属，交给前端标「道具」
+        assert_eq!(token_owner_code("trap_1132_acarm132"), None);
+        // 干员键不是召唤物
+        assert_eq!(token_owner_code("char_400_weedy"), None);
+        assert_eq!(char_code("char_400_weedy"), "weedy");
+        assert_eq!(char_code("char_1027_greyy2"), "greyy2");
+    }
+
+    /// 召唤物的分桶并进干员行：短了就补 0，源为空不动。
+    #[test]
+    fn 召唤物的分桶并进干员行() {
+        let mut dst = vec![0.0, 100.0, 50.0];
+        merge_by_type(&mut dst, &[0.0, 30.0, 0.0, 7.0, 0.0, 0.0]);
+        assert_eq!(dst.len(), 6, "长度不够就补 0");
+        assert_eq!(dst[1], 130.0);
+        assert_eq!(dst[3], 7.0);
+        merge_by_type(&mut dst, &[]);
+        assert_eq!(dst.len(), 6, "源是空的就别动");
+    }
+}
 
 #[cfg(test)]
 mod stale_status_tests {
@@ -21007,6 +20914,7 @@ mod rec_round_tests {
             damage: total,
             max_hit: hit,
             by_type: vec![],
+            summon: 0.0,
         };
         let mut b = RecBook::default();
         b.note_char_output(14, &[row(1000.0, 900.0)]);
@@ -21141,7 +21049,7 @@ mod rec_round_tests {
 mod merge_rounds_tests {
     use std::collections::BTreeMap;
 
-    use super::{merge_round_snapshot, LiveRound};
+    use super::{display_round_of, union_round_rows, LiveRound};
 
     fn row(key: &str, count: i32, action: i32, kind: i32) -> LiveRound {
         LiveRound {
@@ -21156,231 +21064,31 @@ mod merge_rounds_tests {
         rows.into_iter().collect()
     }
 
-    /// 碎片拍（客户端重建表时的几行）**不能冲掉**先读到的行，只数取大
+    /// 展示归一：一回合只留主类型行；SPECIAL 串场不参与投票，别的类混进来被丢掉。
     #[test]
-    fn 碎片只补不删() {
-        let prev = map(vec![(
-            2,
-            vec![
-                row("enemy_a", 2, 0, 3),
-                row("enemy_b", 3, 0, 3),
-                row("enemy_c", 1, 1, 3),
-            ],
-        )]);
-        let next = map(vec![(2, vec![row("enemy_a", 2, 0, 3)])]);
-        let (out, seed) = merge_round_snapshot(&prev, 0, &next, 0, None, &Default::default(), false);
-        assert_eq!(seed, 0);
-        let rows = &out[&2];
-        assert_eq!(rows.len(), 3, "先读到的 b / c 不能被碎片删掉：{rows:?}");
-        assert!(rows.iter().any(|r| r.key == "enemy_b"));
-        assert!(rows.iter().any(|r| r.key == "enemy_c"));
+    fn 展示归一按主类型留行() {
+        let rows = vec![
+            row("enemy_special", 9, 0, 1),
+            row("enemy_a", 2, 0, 3),
+            row("enemy_b", 1, 1, 4),
+        ];
+        let out = display_round_of(&rows);
+        assert!(out.iter().all(|r| r.kind == 3), "{out:?}");
+        assert!(!out.iter().any(|r| r.key == "enemy_special"));
     }
 
-    /// **整份排期优先**（ADR-0132）：15 回合齐全且根对象认出来时，整份顶掉累计那份 ——
-    /// 别的表漏进来的行（用户 2026-12-08 看到的那条「猎狗」）必须被顶掉，不能永远留着。
+    /// 同一 (action,key,kind) 只数取大；非敌人键挡掉。
     #[test]
-    fn 整份排期顶掉累计里的残留() {
-        let prev = map(vec![
-            (2, vec![row("enemy_1000_gopro", 3, 0, 3)]),
-            (3, vec![row("enemy_old", 1, 0, 3)]),
-        ]);
-        // 15 个回合齐全的一份（这里只关心 R2 的内容，其余回合给一行占位）
-        let mut next_rows: Vec<(u32, Vec<LiveRound>)> = Vec::new();
-        for r in 1..=15u32 {
-            if r == 2 {
-                next_rows.push((r, vec![row("enemy_1305_mhslim", 4, 0, 3)]));
-            } else {
-                next_rows.push((r, vec![row("enemy_ok", 1, 0, 3)]));
-            }
-        }
-        let next = map(next_rows);
-        // 不整份优先时：只补不删，狗还留着
-        let (keep, _) = merge_round_snapshot(&prev, 0, &next, 0, None, &Default::default(), false);
-        assert!(keep[&2].iter().any(|r| r.key == "enemy_1000_gopro"));
-        // 整份优先：R2 只剩这份表里的怪
-        let (out, _) = merge_round_snapshot(&prev, 0, &next, 0, None, &Default::default(), true);
-        let r2 = &out[&2];
-        assert_eq!(r2.len(), 1, "R2 应被整份替换：{r2:?}");
-        assert_eq!(r2[0].key, "enemy_1305_mhslim");
-        assert!(!r2.iter().any(|r| r.key == "enemy_1000_gopro"), "狗不该还在");
-    }
-
-    /// 同一行两拍只数不同：取大（客户端先写模板数、后写换算数时不会上下跳）
-    #[test]
-    fn 同一行只数取大() {
-        let prev = map(vec![(4, vec![row("enemy_a", 5, 0, 2)])]);
-        let next = map(vec![(4, vec![row("enemy_a", 1, 0, 2)])]);
-        let (out, _) = merge_round_snapshot(&prev, 0, &next, 0, None, &Default::default(), false);
-        assert_eq!(out[&4][0].count, 5);
-    }
-
-    /// **前几个回合**：`stageSeed` 还没读出来（0）时不能判换局，否则每拍都整份换掉
-    #[test]
-    fn seed还没读出来时按同一局累计() {
-        let prev = map(vec![(1, vec![row("enemy_a", 2, 0, 3)])]);
-        let next = map(vec![(1, vec![row("enemy_b", 2, 0, 3)])]);
-        let (out, seed) = merge_round_snapshot(&prev, 0, &next, 0, None, &Default::default(), false);
-        assert_eq!(out[&1].len(), 2, "两个非 0 之前都按同一局累计");
-        // 后来读出 seed 了：同一份累计继续用，seed 记上
-        let (out2, seed2) = merge_round_snapshot(&out, seed, &map(vec![]), 12345, None, &Default::default(), false);
-        assert_eq!(seed2, 12345);
-        assert_eq!(out2[&1].len(), 2);
-
-        // 再来一拍 seed 仍为 0：不把已知 seed 清掉、也不整份换掉
-        let (out3, seed3) = merge_round_snapshot(&out2, seed2, &map(vec![]), 0, None, &Default::default(), false);
-        assert_eq!(seed3, 12345);
-        assert_eq!(out3[&1].len(), 2);
-    }
-
-    /// 换局（两个非 0 的 seed 不同）：整份换掉，上一局的行一个都不能带过来
-    #[test]
-    fn 换了局就整份换掉() {
-        let prev = map(vec![
-            (1, vec![row("enemy_a", 2, 0, 3)]),
-            (2, vec![row("enemy_b", 2, 0, 3)]),
-        ]);
-        let next = map(vec![(1, vec![row("enemy_c", 4, 0, 2)])]);
-        let (out, seed) = merge_round_snapshot(&prev, 111, &next, 222, None, &Default::default(), false);
-        assert_eq!(seed, 222);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[&1][0].key, "enemy_c");
-        assert!(!out.contains_key(&2));
-    }
-
-    /// 一回合只留一类：先定下来的类型之后不再改，别的类型的行（串场 / 另一张表的残留）丢掉
-    #[test]
-    fn 每回合类型先到先得() {
-        let prev = map(vec![(3, vec![row("enemy_a", 2, 0, 3)])]);
-        let next = map(vec![(
-            3,
-            vec![row("enemy_b", 5, 0, 4), row("enemy_c", 1, 1, 3)],
-        )]);
-        let (out, _) = merge_round_snapshot(&prev, 0, &next, 0, None, &Default::default(), false);
-        assert!(out[&3].iter().all(|r| r.kind == 3), "{:?}", out[&3]);
-        assert!(out[&3].iter().any(|r| r.key == "enemy_c"));
-        assert!(!out[&3].iter().any(|r| r.key == "enemy_b"));
-    }
-
-    /// 权威来源（链上那份）覆盖的回合**整份替换**：别的表漏进来的同行类型行也要删掉。
-    ///
-    /// 2026-12-02 实机 R3：`enemy_1071_dftman×5 / enemy_1010_demon×2`（本局）和
-    /// `enemy_1116_liprr×5 / enemy_1116_liprr_2×2`（另一局）并在一起，两边都是 SPECIAL，
-    /// 「一回合只留一类」拦不住；靠「权威回合整份替换」才能删掉。
-    #[test]
-    fn 权威回合整份替换() {
-        let prev = map(vec![(
-            3,
-            vec![row("enemy_a", 5, 0, 4), row("enemy_x", 5, 0, 4)],
-        )]);
-        let next = map(vec![(3, vec![row("enemy_a", 5, 0, 4)])]);
-        let mut auth_rounds = std::collections::BTreeSet::new();
-        auth_rounds.insert(3u32);
-        let (out, _) = merge_round_snapshot(&prev, 0, &next, 0, None, &auth_rounds, false);
-        let rows = &out[&3];
-        assert_eq!(rows.len(), 1, "enemy_x 是别的表漏进来的，权威回合里要删掉：{rows:?}");
-        assert_eq!(rows[0].key, "enemy_a");
-    }
-
-    /// 非权威回合仍然「只补不删」（客户端重建表时的碎片不能把先读到的行冲掉）
-    #[test]
-    fn 非权威回合仍然只补不删() {
-        let prev = map(vec![(2, vec![row("enemy_b", 2, 0, 3)])]);
-        let next = map(vec![(2, vec![row("enemy_c", 1, 1, 3)])]);
-        let (out, _) = merge_round_snapshot(&prev, 0, &next, 0, None, &Default::default(), false);
-        assert_eq!(out[&2].len(), 2, "{:?}", out[&2]);
-    }
-
-    /// 权威行（服务端下发的本回合）优先级最高：之前读错类型也能纠正回来
-    #[test]
-    fn 权威行可以纠正类型() {
-        let prev = map(vec![(7, vec![row("enemy_a", 2, 0, 3)])]);
-        let next = map(vec![(7, vec![row("enemy_b", 4, 0, 4)])]);
-        let auth = vec![row("enemy_b", 4, 0, 4)];
-        let (out, _) = merge_round_snapshot(&prev, 0, &next, 0, Some((7, auth.as_slice())), &Default::default(), false);
-        assert!(out[&7].iter().all(|r| r.kind == 4), "{:?}", out[&7]);
-        assert!(out[&7].iter().any(|r| r.key == "enemy_b"));
-        assert!(!out[&7].iter().any(|r| r.key == "enemy_a"));
-    }
-
-    /// SPECIAL 串场（非特异回合里混一条 SPECIAL）不能把这一回合投成特异
-    #[test]
-    fn 特异串场不参与类型() {
-        let prev = map(vec![(5, vec![row("enemy_a", 2, 0, 3)])]);
-        let next = map(vec![(
-            5,
-            vec![row("enemy_special", 9, 0, 1), row("enemy_a", 2, 0, 3)],
-        )]);
-        let (out, _) = merge_round_snapshot(&prev, 0, &next, 0, None, &Default::default(), false);
-        assert!(out[&5].iter().all(|r| r.kind == 3), "{:?}", out[&5]);
-        assert!(!out[&5].iter().any(|r| r.key == "enemy_special"));
-    }
-
-    /// 非敌人键（`baseForceLevel` 那类字段名）两批都挡掉
-    #[test]
-    fn 非敌人键不入累计() {
-        let prev = map(vec![(1, vec![row("enemy_a", 2, 0, 3)])]);
-        let next = map(vec![(
-            1,
-            vec![row("baseForceLevel", 2, 1, 3), row("enemy_b", 1, 2, 3)],
-        )]);
-        let (out, _) = merge_round_snapshot(&prev, 0, &next, 0, None, &Default::default(), false);
-        assert_eq!(out[&1].len(), 2, "{:?}", out[&1]);
-        assert!(!out[&1].iter().any(|r| r.key == "baseForceLevel"));
-    }
-
-    /// 行按 `(action, key)` 排好序（前端只做稳定展示，顺序要可复现）
-    #[test]
-    fn 合并后顺序确定() {
-        let next = map(vec![(
-            2,
-            vec![row("enemy_b", 1, 1, 3), row("enemy_a", 2, 0, 3)],
-        )]);
-        let (out, _) = merge_round_snapshot(&BTreeMap::new(), 0, &next, 0, None, &Default::default(), false);
-        let keys: Vec<&str> = out[&2].iter().map(|r| r.key.as_str()).collect();
-        assert_eq!(keys, vec!["enemy_a", "enemy_b"]);
-    }
-
-    /// **只有排期、没有强身份**的表不能采用（那多半是上一局留下的；用户「第一回合跳了一下」）
-    #[test]
-    fn 只有排期的扫描不采用() {
-        use super::rows_weak_identity;
-        // 新局第一趟：rows + DataCenter（center）—— 还是要拒
-        assert!(rows_weak_identity(true, false, false, false));
-        // 有强身份（场景 / 状态 / 根对象任一）就可以采用
-        assert!(!rows_weak_identity(true, true, false, false));
-        assert!(!rows_weak_identity(true, false, true, false));
-        assert!(!rows_weak_identity(true, false, false, true));
-        // 没有 rows（匹配 / 选策略那屏只有 DataCenter）不算「只有排期」
-        assert!(!rows_weak_identity(false, false, false, false));
-    }
-
-    /// 锚点命中多段：取**覆盖回合最多**的那段（当前回合副本只有 1 回合，整张表 14 回合）
-    #[test]
-    fn 锚点多段时取整张表() {
-        use super::pick_anchor_group;
-        // 行 → 回合号：前两条是「当前回合副本」（R1），后面是整表（R2~R15）
-        let mut rounds_of = vec![1u32, 1];
-        for r in 2..=15 {
-            rounds_of.push(r);
-        }
-        let copy: Vec<usize> = vec![0, 1];
-        let full: Vec<usize> = (2..=15).collect();
-        let hits = vec![&copy, &full];
-        assert_eq!(pick_anchor_group(&rounds_of, &hits), Some(1));
-        // 顺序反过来结果也一样（不是「取第一个命中的」）
-        let hits = vec![&full, &copy];
-        assert_eq!(pick_anchor_group(&rounds_of, &hits), Some(0));
-    }
-
-    /// 覆盖回合数打平：取行数多的那段
-    #[test]
-    fn 锚点平票取行数多的() {
-        use super::pick_anchor_group;
-        let rounds_of = vec![1u32, 1, 2, 2, 2];
-        let small: Vec<usize> = vec![0, 1]; // R1
-        let big: Vec<usize> = vec![2, 3, 4]; // R2
-        let hits = vec![&small, &big];
-        assert_eq!(pick_anchor_group(&rounds_of, &hits), Some(1));
+    fn 行并集去重且忽略非敌人键() {
+        let rows = vec![
+            row("baseForceLevel", 2, 1, 3),
+            row("enemy_a", 5, 0, 2),
+            row("enemy_a", 1, 0, 2),
+        ];
+        let out = union_round_rows(&[], &rows, Some(2));
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].key, "enemy_a");
+        assert_eq!(out[0].count, 5);
     }
 
     /// **换回合前客户端先把下一回合的行填进 `status.roundEnemies`**（ADR-0090）。
@@ -21388,7 +21096,7 @@ mod merge_rounds_tests {
     /// 2026-12-05 实机（seed -1952811857，boss_1 / 隐秘核心 boss_15，3 类 DOT / FLY / REFLECTION）：
     /// R14 备战 / 作战读到的都是 FLY 那批（`妖怪MKII×14` + `重装防御组长×14`）；R14 打完那一拍
     /// 批次已经换成 R15 的 `深池侦察犬×30 / 假想敌：丛生×6`，而 `status.round` 还是 14，0.5 s 后才翻。
-    /// 早先把整批挂到当前回合 + `auth_rounds` 整份替换，R14 的类型当场从 FLY 翻成 REFLECTION，
+    /// 早先把整批挂到当前回合，R14 的类型当场从 FLY 翻成 REFLECTION，
     /// 回合计数就成了「飞行 2/3、折射 4/3」（`hudRun.battleSig` 里 `14:REFLECTION|15:REFLECTION`）。
     #[test]
     fn 下一回合的批次不能当成本回合() {
@@ -21425,18 +21133,6 @@ mod merge_rounds_tests {
         // 没读到回合（0）/ 结算后越界：一条都不当权威，交给链上那份 / 累计那份
         assert!(auth_rows_of_round(&status, 0).is_empty());
         assert!(auth_rows_of_round(&status, 16).is_empty());
-
-        // 合并层面：R14 那两条（飞行 14 / 元素 14）不能被「这一拍只有 R15 批次」冲掉；
-        // 平票取小的 type，所以 R14 仍然判飞行（2）。
-        let prev = map(vec![(14, auth14.clone())]);
-        let (out, _) = merge_round_snapshot(&prev, 0, &map(vec![]), 0, None, &Default::default(), false);
-        let rows = &out[&14];
-        assert_eq!(rows.len(), 2, "R14 的两条都还在：{rows:?}");
-        assert_eq!(
-            super::dominant_round_kind(rows),
-            Some(2),
-            "R14 还是飞行：{rows:?}"
-        );
     }
 
     /// **首领输出按 `(回合, 玩家, 棋子)` 取最大值**（ADR-0116）。
@@ -21565,20 +21261,18 @@ mod merge_rounds_tests {
     /// 提示档够不够用（ADR-0150）：「没扫到服务端状态」时，只有排期表不算命中。
     ///
     /// 2026-12-10 04:10 那局：状态对象在提示窗口外，提示档每趟都扫到排期表就 return，
-    /// 整局 `status_addr=false` 253/290 拍 —— 这条判据就是堵它。
+    /// 提示档只认「有本局身份」；为「没扫到状态」来的这一趟还必须带回状态对象。
     #[test]
     fn 没扫到状态时提示档不算命中() {
         use super::hint_enough;
-        // 老口径：有身份 + 有行 = 命中
-        assert!(hint_enough(false, false, true, 100, 100));
+        // 有身份 = 命中
+        assert!(hint_enough(false, false, true));
         // 为「没扫到状态」来的：同一份结果（无状态）不能收 → 必须退全量
-        assert!(!hint_enough(true, false, true, 100, 100));
+        assert!(!hint_enough(true, false, true));
         // 带回状态就收
-        assert!(hint_enough(true, true, true, 100, 100));
-        // 行数明显缩水 / 空表 / 没身份：老口径也不收
-        assert!(!hint_enough(false, true, true, 10, 100));
-        assert!(!hint_enough(false, true, true, 0, 100));
-        assert!(!hint_enough(false, true, false, 100, 100));
+        assert!(hint_enough(true, true, true));
+        // 没身份：不收
+        assert!(!hint_enough(false, true, false));
     }
 
     /// **换一场战斗，榜单要整份顶掉**（ADR-0147）。
@@ -21607,57 +21301,6 @@ mod merge_rounds_tests {
         // R14 那份不受影响
         let r14: Vec<_> = rec.boss_damage.iter().filter(|r| r.round == 14).collect();
         assert_eq!(r14[0].damage, 9_000_000);
-    }
-}
-
-#[cfg(all(test, target_os = "windows"))]
-mod trophy_patch_tests {
-    use super::patch_saved_trophy;
-
-    fn tmp(name: &str, body: &str) -> std::path::PathBuf {
-        let p = std::env::temp_dir().join(name);
-        std::fs::write(&p, body).unwrap();
-        p
-    }
-
-    /// 落盘那一刻 `records.trophy` 还是 `null`；补写只动这一格，缩进 / 键序 / 其他字节都不变
-    #[test]
-    fn 补写奖杯只动那一格() {
-        let body = "{\n  \"records\": {\n    \"selfIndex\": 3,\n    \"players\": [],\n    \"trophy\": null\n  },\n  \"savedAt\": 1797007128\n}\n";
-        let p = tmp("hud-trophy-null.json", body);
-        assert!(patch_saved_trophy(p.to_str().unwrap(), 8));
-        let got = std::fs::read_to_string(&p).unwrap();
-        assert_eq!(got, body.replace("\"trophy\": null", "\"trophy\": 8"));
-        let v: serde_json::Value = serde_json::from_str(&got).unwrap();
-        assert_eq!(v["records"]["trophy"].as_i64(), Some(8));
-        assert_eq!(v["savedAt"].as_i64(), Some(1797007128));
-        let _ = std::fs::remove_file(p);
-    }
-
-    /// 已经是这个数 = 成功且不动文件；同一次补写重试要幂等
-    #[test]
-    fn 已经补过就幂等() {
-        let body = "{\"records\": {\"trophy\": 6}}";
-        let p = tmp("hud-trophy-set.json", body);
-        assert!(patch_saved_trophy(p.to_str().unwrap(), 6));
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), body);
-        // 换成别的数 = 覆盖（记录本累计 / 手工修数后重来）
-        assert!(patch_saved_trophy(p.to_str().unwrap(), 8));
-        assert_eq!(
-            std::fs::read_to_string(&p).unwrap(),
-            "{\"records\": {\"trophy\": 8}}"
-        );
-        let _ = std::fs::remove_file(p);
-    }
-
-    /// 探针上线前的老记录没有 `trophy` 这一格：不许瞎插，返回 false 让调用方写日志
-    #[test]
-    fn 老记录没有这一格就放弃() {
-        let body = "{\"records\": {\"selfIndex\": 3}}";
-        let p = tmp("hud-trophy-old.json", body);
-        assert!(!patch_saved_trophy(p.to_str().unwrap(), 8));
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), body);
-        let _ = std::fs::remove_file(p);
     }
 }
 

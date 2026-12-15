@@ -5,6 +5,10 @@
 > 界面按**这位玩家**的映射把自选棋子换成真实干员：头像 `/avatar/<charId>.png`，名字查
 > `operators.json`（473 人全量）；头像文件不存在就写名字前两个字，不摆破图标。
 
+> **注（2026-12-15，ADR-0211）**：查表口子的形状变了 —— `RecLook.charName`、`diyLook`、
+> `playerViewsOf` 的第四个参数已删，改为 `chessIdentity.ts` 的 `ChessResolver`（`chessById` /
+> `chessByIdent` / `charName`）。决定本身（按玩家的 squad 映射、名字查花名册）不变。
+
 ## 1. 需求
 
 用户 2026-12-06：「历史记录中，玩家自带的棋子好像识别不出来？」

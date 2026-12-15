@@ -57,6 +57,9 @@ pub struct Config {
     // 形状由前端 `src/types.ts` 的 `hotkeys` 拥有；写入口是 `hud_set_hotkeys`
     // （落盘 + 叫醒热键线程重新登记 + 广播 `hotkey-state`），见 docs/adr/0144。
     pub hotkeys: Value,
+    // 卫戍协议 HUD · 记录页「我方输出」用哪一档（ADR-0204 §17）：
+    // `false`（默认）= 对领袖（上行 `341` 逐击）；`true` = 客户端统计的总输出（含小怪）。
+    pub record_output_total: bool,
 }
 
 /// 桌宠窗口左上角位置（物理像素）。
@@ -93,6 +96,7 @@ impl Default for Config {
             live_width: Value::Null,
             live_cards: Value::Null,
             hotkeys: Value::Null,
+            record_output_total: false,
         }
     }
 }

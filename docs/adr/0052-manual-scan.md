@@ -2,6 +2,8 @@
 
 > **决定**：扫描生命周期与 HUD 可见性彻底解耦 —— 打开 / 收起 HUD 都不碰扫描；开关由抓到新对局的 `300` 包自动开、对局结束自动关（ADR-0060）；结算并把对局记录落盘后自己收工，同时清空对局状态与记录板。
 
+> **注（2026-12-15，ADR-0213）**：`AUTO_DONE` 布尔已删，worker 改为返回结束类型（`Settled` / `Abandoned` / `AlreadySaved` / `Stopped`），由线程外层统一发一次 `snapshot::finished`；`Poll::Done` / `DONE_SEED` / 结算只留 `session` 的口径不变，所有清场字段清单收进 `snapshot.rs`。
+
 原定的「启动 / 扫描中」手动按钮已由 ADR-0060 取代：按钮与 `toggleLive` 删除，开关搬进 Rust 的 `netsniff::spawn_auto`。仍然有效：
 
 - HUD 打开 / 收起都不碰扫描生命周期；

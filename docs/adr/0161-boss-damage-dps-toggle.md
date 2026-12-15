@@ -38,7 +38,7 @@ DPS 视图：  主数字 = damage / battleSecs（游戏时钟，ADR-0160），�
 - 卡头 `R<n> · 合计 X` 在 DPS 档写 `R<n> · DPS Y`（缺时钟写 `—`）；
 - 行主数字在 DPS 档 = `伤害 ÷ LiveStatus.battleSecs`（游戏时钟，ADR-0160）；
 - 百分比仍是「占本场」；
-- 时钟由 Rust `LiveStatus.battle_secs` 每拍下发（同一口 `m_realPlayTime`）。
+- 时钟由 Rust `LiveStatus.battle_secs` 每拍下发（同一口 游戏战斗时钟）。
 
 ## 4. 边界
 

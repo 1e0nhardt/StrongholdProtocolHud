@@ -9,7 +9,7 @@
 - 2026-12-11 用户：「实况窗的盟约卡，标题栏添加一个『可用/禁用』切换按钮，可用状态显示可用盟约，
   禁用状态显示禁用盟约。」
 - 以前实况窗只能看到可用那一半，被禁的 10 条在实况窗**无处可看** —— 而准备阶段最该确认的
-  恰恰是「这局禁了什么」（禁用集来自抓包 `300` / 内存 `SceneGameData.bannedBonds`）。
+  恰恰是「这局禁了什么」（禁用集来自抓包 `300` / 内存 `本局场景对象.bannedBonds`）。
   历史详情头已经两半都列（ADR-0154），实况窗缺这一块。
 
 ## 2. 显示
@@ -35,7 +35,7 @@
 ## 3. 数据：一份禁用集算两半
 
 ```
-HudRun.bannedBonds（记录板抄的，落盘） → 抓包 300.bannedBonds → 内存 SceneGameData.bannedBonds
+HudRun.bannedBonds（记录板抄的，落盘） → 抓包 300.bannedBonds → 内存 本局场景对象.bannedBonds
 ```
 
 `liveBans` 就是这三路的第一个非空值，`bondsReady`（读到了吗）、`usableBonds`（可用那一半）、

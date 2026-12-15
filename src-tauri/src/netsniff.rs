@@ -93,6 +93,9 @@ const RCVALL_ON: u32 = 1;
 const SOL_SOCKET_I: i32 = 0xFFFF;
 #[cfg(target_os = "windows")]
 const SO_RCVTIMEO_I: i32 = 0x1006;
+/// `SO_RCVBUF`（内核给这个 socket 的接收缓冲）—— 抓包丢帧的主要来源就是它。
+#[cfg(target_os = "windows")]
+const SO_RCVBUF_I: i32 = 0x1002;
 
 // ---------------------------------------------------------------------------
 // 对外形状（前端 `layers/net.ts` 一一对应）
@@ -752,8 +755,19 @@ fn thread_main(ip: Ipv4Addr) -> Result<(), String> {
             4,
         );
 
-        let mut addr: WinSock::SOCKADDR_IN = std::mem::zeroed();
-        addr.sin_family = WinSock::AF_INET as u16;
+        // 接收缓冲给到 8 MB（ADR-0204 §10）。丢帧的直接来源就是内核把这个 raw socket 的
+        // 缓冲填满：首领战一爆发每帧十几个包，再赶上 `300` 那种 36 KB 的整包就会溢出，
+        // 我们又不重传，丢了就永久少算 —— 2026-12-13 22:38 那局对领袖少算 3~9% 怀疑就是它。
+        let rcvbuf: u32 = 8 * 1024 * 1024;
+        WinSock::setsockopt(
+            s,
+            SOL_SOCKET_I,
+            SO_RCVBUF_I,
+            &rcvbuf as *const u32 as *const u8,
+            4,
+        );
+
+        let mut addr: WinSock::SOCKADDR_IN = std::mem::zeroed();        addr.sin_family = WinSock::AF_INET as u16;
         addr.sin_port = 0;
         addr.sin_addr.S_un.S_addr = u32::from_ne_bytes(ip.octets());
         if WinSock::bind(
@@ -879,6 +893,20 @@ fn thread_main(ip: Ipv4Addr) -> Result<(), String> {
                         STATS.lock().unwrap().ours += 1;
                     }
                     let Some(frame) = fr else { break };
+                    // 上行原始帧取证（ADR-0204 §9）：客户端 → 服务端的 step action 里带着**本机算的伤害**。
+                    // 上行消息是 `AutoChessBattleSceneActionUp { seq:int32, uidIndex:u8, actions:List }`，
+                    // 每个 action 是 `{ operate:int32, paramList:List<int> }`（`AutoChessBattleStepActionData.Write`
+                    // 在 RVA `0x0214ba00`）。count 的宽度（`WriteList2` 写 ushort）还没实机核过，
+                    // 所以先把**不认识的上行帧**原样留一份，离线再解 —— 按 id 去重，每个 id 最多 3 条。
+                    if is_game && !GAME_PORTS.contains(&sp) && frame.0 == ID_STEP_ACTION {
+                        on_step_action(&frame.1);
+                    }
+                    if is_game && !GAME_PORTS.contains(&sp)
+                        && frame.0 != ID_STEP_ACTION
+                        && !KNOWN_IDS.contains(&frame.0)
+                    {
+                        note_up_raw(frame.0, &frame.1);
+                    }
                     // 匹配服的逐帧取证（只写在匹配服那几条流上）
                     if is_match {
                         log_match_frame(key, frame.0, &frame.1);
@@ -929,10 +957,246 @@ fn thread_main(ip: Ipv4Addr) -> Result<(), String> {
     }
 }
 
+/// **上行原始帧取证**（ADR-0204 §9）：把不认识的上行帧留一份十六进制，离线按
+/// `AutoChessBattleSceneActionUp` 的布局解（`seq:int32 / uidIndex:u8 / actions:List`，
+/// 每个 action = `operate:int32 + paramList:List<int>`）。
+///
+/// 为什么只留「不认识」的 id：已知的那些（`337` / `369` …）都有各自的解码器，没必要再占日志；
+/// 而 step action 那条（每帧一次、带着本机算的伤害）目前还没对上号。按 id 去重，每个 id 最多 3 条，
+/// 5 s 内不重复写 —— 一局下来最多几十行。
+#[cfg(target_os = "windows")]
+fn note_up_raw(id: u32, body: &[u8]) {
+    static SEEN: Mutex<Option<HashMap<u32, (u32, u64)>>> = Mutex::new(None);
+    let now = now_millis();
+    let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(HashMap::new);
+    // 上限兜底：真遇到「每帧一个新 id」的怪流量也不至于把日志刷爆
+    if map.len() > 64 && !map.contains_key(&id) {
+        return;
+    }
+    let e = map.entry(id).or_insert((0, 0));
+    if e.0 > 0 && (now.saturating_sub(e.1) < 5_000 || e.0 >= 3) {
+        return;
+    }
+    e.0 += 1;
+    e.1 = now;
+    let hex: String = body.iter().take(160).map(|b| format!("{b:02x}")).collect();
+    crate::log_boot(&format!("[upraw] id={id} len={} hex={hex}", body.len()));
+}
+
+// ---------------------------------------------------------------------------
+// 上行 step action：对领袖的每一击（ADR-0204 §9）
+// ---------------------------------------------------------------------------
+
+/// `341`：上行 **step action 批**（`AutoChessBattleSceneActionUp`）。
+///
+/// 2026-12-13 21:5x 那局从 `[upraw]` 的十六进制里解出来的布局（**大端**）：
+///
+/// ```text
+/// seq:i32   uid:u8   n:u16
+/// 每个 action： operate:u8   k:u16   k × i32
+/// ```
+///
+/// `operate == 3` 就是「领袖挨了一下」，参数是
+/// `[伤害, attackerInstId, damageSrc, playerIndex]`（`AutoChessStepModeManager._OnBossEnemyTakeDamage`
+/// 造的，RVA `0x00c399f0`）。`attackerInstId` 与布阵里的 `chess[].inst` 同一套编号，
+/// `damageSrc` 分档：`0 UNKNOWN / 1 CHAR / 2 TRAP / 3 NOSOURCE_CHAR`。
+///
+/// ⚠️ **单次 ≥ 300,000 的伤害游戏直接判无效**：`_OnBossEnemyTakeDamage` 里
+/// `cmp ebp, 0x493e0 / jge` 之后走的是 `Modifier.Cancel`（RVA `0x951610`），
+/// 那一拍既不记账也不会造 action —— 所以这里也按同一道阈值兜底（正常一帧都不该出现）。
+const STEP_BIG_DAMAGE: i64 = 300_000;
+const ID_STEP_ACTION: u32 = 341;
+
+/// 一次「对领袖的伤害事件」按 `(player, attackerInstId)` 聚合后的一行。
+#[derive(Clone, Debug, Default)]
+pub struct BossHit {
+    pub player: i32,
+    pub inst: i32,
+    pub damage: i64,
+    pub hits: i64,
+    /// 按 `damageSrc` 分桶（0 UNKNOWN / 1 CHAR / 2 TRAP / 3 NOSOURCE_CHAR）
+    pub by_src: [i64; 4],
+    /// 单次最大的一击
+    pub max_hit: i32,
+    /// 每击伤害直方图（桶边界见 [`HIT_EDGES`]，共 16 桶，最后一个是 `>= 20000`）
+    pub buckets: [u64; 16],
+}
+
+/// 每击伤害的桶边界（16 个桶 = 15 个边界 + 溢出桶）。
+pub const HIT_EDGES: [i32; 15] = [
+    50, 100, 200, 400, 600, 800, 1200, 1600, 2000, 3000, 4000, 6000, 8000, 12000, 20000,
+];
+
+/// 一次伤害落在第几个桶。
+pub fn hit_bucket(dmg: i32) -> usize {
+    let mut i = 0;
+    while i < HIT_EDGES.len() && dmg >= HIT_EDGES[i] {
+        i += 1;
+    }
+    i
+}
+
+static BOSS_HITS: Mutex<Option<HashMap<(i32, i32), BossHit>>> = Mutex::new(None);
+static STEP_FRAMES: AtomicU64 = AtomicU64::new(0);
+static STEP_HITS: AtomicU64 = AtomicU64::new(0);
+static STEP_BAD: AtomicU64 = AtomicU64::new(0);
+/// 每种 `(operate, k)` 出现了多少次 —— 用来确认领袖伤害是不是只有 `op=3 k=4` 这一种形状。
+static STEP_SHAPES: Mutex<Option<HashMap<(u8, u16), u64>>> = Mutex::new(None);
+/// 每种形状留两条**样本参数**：确认 `1:5 / 11:3 / 12:5` 这些到底是不是伤害。
+static SHAPE_SAMPLES: Mutex<Option<HashMap<(u8, u16), Vec<Vec<i32>>>>> = Mutex::new(None);
+/// 抓包时见过的「TCP 空洞」（`seq > next`）次数 —— 丢帧的间接证据。
+static TCP_GAPS: AtomicU64 = AtomicU64::new(0);
+/// 见过多少「≥ 30 万、被游戏判无效」的击（正常恒 0；非 0 说明有东西没按预期被 Cancel）
+static STEP_BIG: AtomicU64 = AtomicU64::new(0);
+
+/// 取走并清空累计的「对领袖每一击」（`memrounds` 每拍取一次，按回合归并）。
+pub fn take_boss_hits() -> Vec<BossHit> {
+    let mut g = BOSS_HITS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = g.as_mut() else {
+        return Vec::new();
+    };
+    let mut v: Vec<BossHit> = map.drain().map(|(_, h)| h).collect();
+    v.sort_by(|a, b| {
+        a.player
+            .cmp(&b.player)
+            .then_with(|| b.damage.cmp(&a.damage))
+            .then_with(|| a.inst.cmp(&b.inst))
+    });
+    v
+}
+
+/// `(帧数, 记下的击数, 解不开的帧数, ≥30 万被判无效的击数)` —— 只给诊断日志用。
+pub fn step_stats() -> (u64, u64, u64, u64) {
+    (
+        STEP_FRAMES.load(Ordering::Relaxed),
+        STEP_HITS.load(Ordering::Relaxed),
+        STEP_BAD.load(Ordering::Relaxed),
+        STEP_BIG.load(Ordering::Relaxed),
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn be_i32(b: &[u8], o: usize) -> i32 {
+    i32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+
+#[cfg(target_os = "windows")]
+fn be_u16(b: &[u8], o: usize) -> usize {
+    u16::from_be_bytes([b[o], b[o + 1]]) as usize
+}
+
+/// 解一帧 step action，把 `operate == 3` 的那些累进 [`BOSS_HITS`]。
+#[cfg(target_os = "windows")]
+fn on_step_action(body: &[u8]) {
+    STEP_FRAMES.fetch_add(1, Ordering::Relaxed);
+    let mut bad = false;
+    // 这一帧里每种 `(operate, k)` 出现了几次：用来确认「领袖伤害是不是只有 op=3 k=4」，
+    // 以及有没有别的形状被我们漏掉（2026-12-13 22:38 那局上行比面板少 3~9%，先排除这一项）。
+    let mut shapes: HashMap<(u8, u16), u64> = HashMap::new();
+    if body.len() >= 7 {
+        let n = be_u16(body, 5);
+        let mut o = 7usize;
+        if n > 256 {
+            bad = true;
+        }
+        for _ in 0..n.min(256) {
+            if bad || o + 3 > body.len() {
+                bad = true;
+                break;
+            }
+            let op = body[o];
+            let k = be_u16(body, o + 1);
+            o += 3;
+            if k > 64 || o + 4 * k > body.len() {
+                bad = true;
+                break;
+            }
+            *shapes.entry((op, k as u16)).or_insert(0) += 1;
+            // 每条都留一份参数样本（除 `3:4` 这个已知形状）—— 用来确认别的 op 里有没有伤害。
+            if !(op == 3 && k == 4) && k > 0 {
+                let mut g = SHAPE_SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+                let map = g.get_or_insert_with(HashMap::new);
+                let e = map.entry((op, k as u16)).or_default();
+                if e.len() < 2 {
+                    e.push((0..k).map(|i| be_i32(body, o + 4 * i)).collect());
+                }
+            }
+            if op == 3 && k == 4 {
+                let dmg = be_i32(body, o) as i64;
+                let inst = be_i32(body, o + 4);
+                let src = be_i32(body, o + 8);
+                let pl = be_i32(body, o + 12);
+                if dmg >= STEP_BIG_DAMAGE {
+                    // 游戏侧这一击已经被 `Modifier.Cancel` 判无效，正常情况下不会走到这里
+                    STEP_BIG.fetch_add(1, Ordering::Relaxed);
+                } else if inst >= 0 && dmg >= 0 && (0..=8).contains(&pl) {
+                    // `pl == 0` / `inst == 0` 不再丢：那是「没归到玩家 / 没施放者」的击，
+                    // 丢掉就等于把缺口留在账外（先记着，看它有多大）。
+                    let mut g = BOSS_HITS.lock().unwrap_or_else(|e| e.into_inner());
+                    let map = g.get_or_insert_with(HashMap::new);
+                    let e = map.entry((pl, inst)).or_default();
+                    e.player = pl;
+                    e.inst = inst;
+                    e.damage += dmg;
+                    e.hits += 1;
+                    if dmg as i32 > e.max_hit {
+                        e.max_hit = dmg as i32;
+                    }
+                    e.buckets[hit_bucket(dmg as i32)] += 1;
+                    e.by_src[if (0..4).contains(&src) { src as usize } else { 0 }] += dmg;
+                    STEP_HITS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            o += 4 * k;
+        }
+    } else {
+        bad = true;
+    }
+    if bad {
+        STEP_BAD.fetch_add(1, Ordering::Relaxed);
+    }
+    if !shapes.is_empty() {
+        let mut g = STEP_SHAPES.lock().unwrap_or_else(|e| e.into_inner());
+        let map = g.get_or_insert_with(HashMap::new);
+        for (k, v) in shapes {
+            *map.entry(k).or_insert(0) += v;
+        }
+    }
+}
+
+/// 每种 `(operate, k)` 的累计次数（降序，最多 `n` 项）—— 只给诊断日志用。
+pub fn step_shapes(n: usize) -> Vec<((u8, u16), u64)> {
+    let g = STEP_SHAPES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = g.as_ref() else {
+        return Vec::new();
+    };
+    let mut v: Vec<((u8, u16), u64)> = map.iter().map(|(k, c)| (*k, *c)).collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    v.truncate(n);
+    v
+}
+
+/// 每种形状的样本参数（每形状最多两条）—— 用来判断「别的 op 里有没有伤害」。
+pub fn shape_samples() -> Vec<((u8, u16), Vec<Vec<i32>>)> {
+    let g = SHAPE_SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = g.as_ref() else {
+        return Vec::new();
+    };
+    let mut v: Vec<((u8, u16), Vec<Vec<i32>>)> =
+        map.iter().map(|(k, s)| (*k, s.clone())).collect();
+    v.sort_by_key(|(k, _)| *k);
+    v
+}
+
+/// TCP 空洞次数（丢帧的间接证据）。
+pub fn tcp_gaps() -> u64 {
+    TCP_GAPS.load(Ordering::Relaxed)
+}
+
 // ---------------------------------------------------------------------------
 // 以太网 / IPv4 / TCP 拆包
 // ---------------------------------------------------------------------------
-
 type StreamKey = (u32, u16, u32, u16);
 
 /// 一条流的 `"src:sport>dst:dport"`（诊断用；`u32` 是网络序转来的，`to_be_bytes` 还原）。
@@ -1081,6 +1345,8 @@ impl Stream {
             return;
         }
         if seq > next {
+            // 前面缺了一段：这条是「空洞之后的包」，丢帧的间接证据（TCP 重传会补上，但补不上就永久少一段）
+            TCP_GAPS.fetch_add(1, Ordering::Relaxed);
             self.pending.insert(seq, data.to_vec());
             return;
         }

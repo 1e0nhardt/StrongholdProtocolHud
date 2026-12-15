@@ -32,8 +32,10 @@ import { ACT3_STAGE_CALIBRATIONS } from "../stageCalibrations";
 import type { RouteOverlayMarker, RouteOverlayPayload, RouteOverlayStroke } from "../api";
 import type { PrepBondEntry, PrepBondProbe } from "../api";
 import type { HudState } from "../api";
+import { battleText, createOutputProjection, recSecs } from "../hudOutput";
+import { createChessResolver, type ChessResolver } from "../chessIdentity";
 import { dataApi } from "@kit/data";
-import { config, initConfig } from "../configStore";
+import { config, initConfig, saveConfig } from "../configStore";
 import {
   DEFAULT_POWER_FACTORS,
   DEFAULT_REPLACED_COUNT_RANGE,
@@ -61,6 +63,13 @@ import {
   type WaveMotion,
 } from "@kit/mapModel";
 import { compactStat, dataScaleOf, enemyScaleOf, fmtMul, scaledStats, scaleSourceLabel } from "../autochessScale";
+import {
+  OVERRIDE_BADGE,
+  enemyOverrideOf,
+  overrideSourceText,
+  overrideTipText,
+  type EnemyOverride,
+} from "../enemyOverrides";
 import {
   autoMarksOf,
   battleSignatureOf,
@@ -371,44 +380,31 @@ const recSelf = computed(() => {
 });
 /** 最近一次拉到的抓包状态（`null` = 还没拉到过，或老后端没有这条命令）。日志见下面「网络旁路」
  *
- * 放在这里（而不是网络旁路那一节）：下面 `recDiy` 先用到它，而 `recViews` 会被一支
+ * 放在这里（而不是网络旁路那一节）：下面 `chessResolver` 先用到它，而 `recViews` 会被一支
  * `immediate` 的 watch 在 setup 期就读到 —— 声明晚了就是 TDZ 报错，整页起不来。
  */
 const net = ref<NetState | null>(null);
 /** `300` 解出来的那一批里的「本局身份」（`net.scene`；`null` = 还没抓到） */
 const netScene = computed(() => net.value?.scene ?? null);
 /**
- * 每人一份「**自选（DIY）棋子 → 真实干员**」（ADR-0115）。
+ * 棋子身份 resolver（ADR-0211）：静态棋子表 + 花名册 + 本局/历史 `netScene` 的每人 DIY。
  *
- * 自选棋子在静态数据里是空壳，谁把哪个干员放进第几号自选位只有抓包 `300` 的 squad 知道。
- * 本局用内存里那份 `netScene`，历史详情用落盘 JSON 里那一份（老存档没有 → 自选位仍画裸 id）。
- *
- * **两种键都收**（2026-12-07 用户：「R15 榜单前三的莫菲丝没显示」）：
- * - squad 里记的是**基础阶** `chess_char_5_diy1_a`（identifier 288），
- *   而板上精英化之后变成 `chess_char_5_diy1_b`（identifier 300），精确查 `_b` 查不到 ——
- *   所以再按「去掉末尾 `_a/_b` 后的自选位」存一份，查的时候两种都试。
+ * 自选棋子（ADR-0115）在静态数据里是空壳：谁把哪个干员放进第几号自选位只有抓包 `300` 的
+ * squad 知道，而且**每人一份**。本局用内存里那份 `netScene`，历史详情用落盘 JSON 里那一份
+ * （老存档没有 → 自选位仍画裸 id）。squad 记的是基础阶 `_a`、板上精英化后是 `_b`，归一在
+ * `chessIdentity.ts` 里做，`HudApp` 不再自己收键。
  */
-const diySlotKey = (chessId: string) => chessId.replace(/_[a-z]$/i, "");
-
-const recDiy = computed<Map<number, Map<string, string>>>(() => {
-  const players =
-    recView.value === "detail"
-      ? (histFile.value?.netScene?.players ?? [])
-      : (netScene.value?.players ?? []);
-  const out = new Map<number, Map<string, string>>();
-  for (const p of players) {
-    const index = p.index ?? 0;
-    if (index <= 0) continue;
-    const m = new Map<string, string>();
-    for (const d of p.diy ?? []) {
-      if (!d.chessId || !d.charId) continue;
-      m.set(d.chessId, d.charId);
-      m.set(diySlotKey(d.chessId), d.charId);
-    }
-    if (m.size) out.set(index, m);
-  }
-  return out;
-});
+const chessResolver = computed<ChessResolver>(() =>
+  createChessResolver({
+    charChesses: chessFile.value?.charChesses ?? [],
+    trapChesses: chessFile.value?.trapChesses ?? [],
+    operators: rosterFile.value?.operators ?? [],
+    players:
+      recView.value === "detail"
+        ? (histFile.value?.netScene?.players ?? [])
+        : (netScene.value?.players ?? []),
+  }),
+);
 /** 历史详情这一局**被禁的盟约**（ADR-0154）：抓包 `300` 的 `bannedBonds` 优先（服务端权威），
  * 落盘里没有就退内存那份 `scene.bannedBonds`，再退记录板抄的 `hudRun.bannedBonds`。
  * 名字 / 字形从 `autochess_bonds.json` 查（查不到只写 id，不编）。
@@ -482,34 +478,11 @@ const recResetKey = computed(() =>
     : `live:${live.value?.status?.addr ?? ""}`,
 );
 
-/** id → 人话 的查表口子（内核 `hudRecords.ts` 只认这一个接口，不碰 fetch） */
+/**
+ * id → 人话 的查表口子（内核 `hudRecords.ts` 只认这一个接口，不碰 fetch）。
+ * **不含棋子身份**：棋子的名字 / 干员 / 等阶 / 道具位走 `chessResolver`（ADR-0211）。
+ */
 const recLook = computed<RecLook>(() => {
-  const chesses = new Map<
-    string,
-    { charId: string | null; name: string; tier: number; item: boolean; golden: boolean }
-  >();
-  for (const c of chessFile.value?.charChesses ?? []) {
-    chesses.set(c.chessId, {
-      charId: c.charId,
-      name: c.charName ?? c.chessId,
-      tier: c.tier,
-      item: false,
-      // **精锐**（集齐 3 名同名干员合成的那一态）：棋子数据里就是 `isGolden`
-      golden: c.isGolden === true,
-    });
-  }
-  // 道具 / 装备 / 法术棋子（`chess_item_*`，一季 116 枚）：**必须一起索引** ——
-  // 只查 `charChesses` 的话，布阵里的道具会退回原始 id（用户 2026-11-25 看到的就是
-  // 一串 `chess_item_3_04_e_b`），而它们其实在 `trapChesses` 里有中文名和等阶。
-  for (const c of chessFile.value?.trapChesses ?? []) {
-    chesses.set(c.chessId, {
-      charId: c.charId,
-      name: c.charName ?? c.chessId,
-      tier: c.tier ?? 0,
-      item: true,
-      golden: c.isGolden === true,
-    });
-  }
   const bondByName = new Map(bonds.value.map((b) => [b.bondId, b]));
   // **棋子 → 它属于哪些盟约**（`CharChess.bondIds`）：记录里每条盟约的悬停要靠它写「谁撑起来的」。
   // 用户 2026-12-02：「R2 根本没有独行干员，怎么激活了」——独行只要 1 人，卡片上只有一个数字，
@@ -552,19 +525,7 @@ const recLook = computed<RecLook>(() => {
   // 兜底：效果表没加载到（旧构建 / fetch 失败）时，仍能靠策略表把「自己的效果」对回策略，
   // 只是那 13 条等级变体会退成裸 id —— 不能因为一张表没来就整块策略名全丢。
   const bandByEffectId = new Map((bandsFile.value?.bands ?? []).map((b) => [b.effectId, b]));
-  // **干员 id → 名字**（`char_1035_wisdel` → 「维什戴尔」）：自选（DIY）棋子在静态数据里
-  // `charId` / `charName` 都是空的，靠抓包那份 `diy` 映射补出干员，名字从花名册查（ADR-0115）。
-  // 花名册是全量（473 人）；棋子表里那 121 名的名字覆盖上去（同一套写法，两边一致）。
-  const charNameById = new Map<string, string>();
-  for (const op of rosterFile.value?.operators ?? []) {
-    if (op.id && op.name) charNameById.set(op.id, op.name);
-  }
-  for (const c of [...(chessFile.value?.charChesses ?? []), ...(chessFile.value?.trapChesses ?? [])]) {
-    if (c.charId && c.charName) charNameById.set(c.charId, c.charName);
-  }
   return {
-    chess: (id) => chesses.get(id) ?? null,
-    charName: (charId) => charNameById.get(charId) ?? null,
     bond: (id) => {
       const b = bondByName.get(id);
       return b ? { name: b.name, iconId: b.iconId ?? null } : null;
@@ -611,7 +572,7 @@ function enemyTypeInfo(type: string): { type: string; name: string; short: strin
 
 /** 4 位玩家的展示行（自己第一、其余按序号；细节口径全在 `playerViewsOf`） */
 const recViews = computed(() =>
-  playerViewsOf(recRecords.value, recLook.value, recSelf.value, recDiy.value),
+  playerViewsOf(recRecords.value, chessResolver.value, recLook.value, recSelf.value),
 );
 
 /**
@@ -764,7 +725,7 @@ function recPickTip(k: RecPickView): string {
 
 /** 详情头最后一行用的规模摘要：「3 人 · 12 回合 · 漏 2」（历史那份记录） */
 const recSummary = computed(() => recordsSummaryOf(recViews.value));
-/** 本局获得的奖杯（ADR-0164；老存档没有 → 0，不画） */
+/** 本局获得的奖杯（ADR-0206；老存档没有 → 0，不画） */
 const recTrophy = computed(() => recRecords.value?.trophy ?? 0);
 
 // ---- 历史视图的动作：进列表 / 进详情 / 回列表 / 删除（ADR-0065、ADR-0108）----
@@ -1598,9 +1559,17 @@ const modeLabel = computed(() => modeLabelOf(modeId.value));
  * 普通回合每个模式只有一张；**首领关（14/15）有多张候选**，而每张 `h07_XX` / `h08_XX` 只对应
  * 一个首领 —— 本局首领是开局确定的，地图因此也跟着它（内核 `mapModel.levelForRound`）。
  */
-const roundLevel = computed<MapLevel | null>(() =>
-  levelForRound(rounds.value, modeId.value, run.value.round, run.value.bossId),
-);
+/**
+ * 某一回合该用哪张关卡（普通回合每模式一张；首领关 14/15 按本局首领挑，见 `mapModel.levelForRound`）。
+ *
+ * 抽成函数是因为**覆盖值跟着关卡走**（ADR-0205）：内存读数那个回合可能不是记录板选中的回合，
+ * 那边要算「那一回合的关卡」，不能永远拿 `run.round` 的那张。
+ */
+function levelAtRound(round: number): MapLevel | null {
+  return levelForRound(rounds.value, modeId.value, round, run.value.bossId);
+}
+
+const roundLevel = computed<MapLevel | null>(() => levelAtRound(run.value.round));
 /** 这张图的短名（`h07_04` / `04`）：首领关要说清是哪张图，否则看不出地图有没有跟着首领换 */
 const stageLabel = computed(() => stageShortId(roundLevel.value));
 
@@ -1638,22 +1607,57 @@ function scaleAtRound(round: number) {
 }
 
 /**
- * 悬赏卡上的**四维**（加成后；悬停给图鉴原值与倍数）。
+ * 某一回合、某只敌人的**关卡覆盖值**（ADR-0205，表在 `src/enemyOverrides.ts`）。
+ *
+ * 卫戍在关卡层改过几只的四维（`h07_08` 把队长生命覆盖成 24000、数值模板关卡把萨卡兹子裔攻击
+ * 下调到 900 等）；覆盖值是**白值**，要乘的仍是回合倍率。卡面与详情卡都按这一份算，
+ * 与 `[enemy-stat]` 的对表共用，免得两边各算一套。
+ */
+function overrideAt(enemyId: string, round: number): EnemyOverride | null {
+  return enemyOverrideOf(enemyId, levelAtRound(round)?.levelId ?? null);
+}
+
+/**
+ * 四维悬停里「白值那一段」：有覆盖时写覆盖值 + 来源，没有就是图鉴值（ADR-0205）。
+ *
+ * 例：`覆盖 生命 24000（关卡 h07_08；图鉴 10000）` / `图鉴 800`。
+ */
+function baseStatText(
+  lv: { maxHp: number; atk: number; def: number; magicResistance: number },
+  field: "hp" | "atk" | "def" | "res",
+  label: string,
+  override: EnemyOverride | null,
+): string {
+  const base =
+    field === "hp" ? lv.maxHp : field === "atk" ? lv.atk : field === "def" ? lv.def : lv.magicResistance;
+  const ov = override?.stats[field];
+  if (override && ov !== undefined) {
+    return `覆盖 ${label} ${ov}（${overrideSourceText(override)}；图鉴 ${Math.round(base)}）`;
+  }
+  return `图鉴 ${Math.round(base)}`;
+}
+
+/**
+ * 悬赏卡上的**四维**（加成后；悬停给白值与倍数）。
  *
  * 两张卡共用这一份：① 「本回合」那几只（内存 `effectEnemies`，ADR-0057）、
  * ② 识别出来的候选卡（ADR-0040）。同一只怪在两处显示成不同的数是最难查的那种错。
  *
  * 卡面写的是**简化值**（`2.32w`，`autochessScale.compactStat`）：三列里五位数的生命放不下；
  * 精确值缀在悬停末尾，免得「2.32w」变成一个查不到原数的数。
+ *
+ * 白值先吃**关卡覆盖**（ADR-0205）：悬赏怪的覆盖跟着**算数那一回合的关卡**走，
+ * 所以 `round` 要传进来（本回合 / 内存那回合各传各的），不能拿 `run.round` 一刀切。
  */
-function bountyStatsOf(enemyId: string, sc: ReturnType<typeof scaleAtRound>) {
+function bountyStatsOf(enemyId: string, sc: ReturnType<typeof scaleAtRound>, round: number) {
   const lv = enemyFile.value?.enemies?.[enemyId]?.levels?.[0];
-  const st = scaledStats(lv, sc);
+  const over = overrideAt(enemyId, round);
+  const st = scaledStats(lv, sc, over?.stats ?? null);
   // 卡上只写**四维**（用户 2026-11-23：「我要的数值是生命攻击防御法抗这基础四维，
   // 不要金币数，和几只这些游戏里有的东西」）—— 金币 / 只数 / 场次卡上本来就是游戏给的，
   // HUD 再抄一遍没有信息增量；四维才是「这一局要不要打它」的依据。
-  // 2026-11-23 起四维是**加成后**的值（模式 × 回合，`autochessScale`），悬停给图鉴原值；
-  // 加成来自 PRTS 表（客户端证不出这张表，ADR-0041 §8）→ 悬停里带上「估算」口径。
+  // 2026-11-23 起四维是**加成后**的值（模式 × 回合，`autochessScale`），悬停给白值；
+  // 加成来自实测表（ADR-0041 §11）→ 悬停里带上「实测 / 估算」口径。
   const cell = (k: string, exact: number | null, tip: string) => ({
     k,
     v: exact === null ? "—" : compactStat(exact),
@@ -1661,10 +1665,22 @@ function bountyStatsOf(enemyId: string, sc: ReturnType<typeof scaleAtRound>) {
     tip: exact === null || compactStat(exact) === String(exact) ? tip : `${tip} = ${exact}`,
   });
   return [
-    cell("生命", st ? st.hp : null, lv ? `图鉴 ${Math.round(lv.maxHp)} × ${fmtMul(sc?.hp ?? 1)} · ${scaleSourceLabel(sc)}` : ""),
-    cell("攻击", st ? st.atk : null, lv ? `图鉴 ${Math.round(lv.atk)} × ${fmtMul(sc?.atk ?? 1)} · ${scaleSourceLabel(sc)}` : ""),
-    cell("防御", st ? st.def : null, lv ? `图鉴 ${Math.round(lv.def)}（模式/回合加成表里没有防御）` : ""),
-    cell("法抗", st ? st.res : null, lv ? `图鉴 ${Math.round(lv.magicResistance)}（模式/回合加成表里没有法抗）` : ""),
+    cell(
+      "生命",
+      st ? st.hp : null,
+      lv ? `${baseStatText(lv, "hp", "生命", over)} × ${fmtMul(sc?.hp ?? 1)} · ${scaleSourceLabel(sc)}` : "",
+    ),
+    cell(
+      "攻击",
+      st ? st.atk : null,
+      lv ? `${baseStatText(lv, "atk", "攻击", over)} × ${fmtMul(sc?.atk ?? 1)} · ${scaleSourceLabel(sc)}` : "",
+    ),
+    cell("防御", st ? st.def : null, lv ? `${baseStatText(lv, "def", "防御", over)}（模式/回合加成表里没有防御）` : ""),
+    cell(
+      "法抗",
+      st ? st.res : null,
+      lv ? `${baseStatText(lv, "res", "法抗", over)}（模式/回合加成表里没有法抗）` : "",
+    ),
   ];
 }
 
@@ -1680,14 +1696,15 @@ const bountyOffer = computed(() =>
   bountyEntriesOf(bounties.value, run.value.bountyKeys).map((entry) => ({
     entry,
     fly: flyOf(entry.enemyId),
-    stats: bountyStatsOf(entry.enemyId, roundScale.value),
+    stats: bountyStatsOf(entry.enemyId, roundScale.value, run.value.round),
+    override: overrideAt(entry.enemyId, run.value.round),
   })),
 );
 
 /** 内存里**当前这一回合**的悬赏现场（`live.bounty`；没进对局 / 没读到 = null）。ADR-0057 */
 const liveBounty = computed(() => live.value?.bounty ?? null);
 
-// `net` / `netScene` 声明在记录块那边（`recDiy` 先用到它，见 ADR-0115 那条注释）
+// `net` / `netScene` 声明在记录块那边（`chessResolver` 先用到它，见 ADR-0115 / ADR-0211 那条注释）
 
 /**
  * 机变 / 悬赏决策的候选（`302` 的 `specialPreparation`，ADR-0061）。
@@ -1866,7 +1883,8 @@ const bountyNow = computed(() =>
         name: nameOf(e.enemyId),
         count: e.count,
         // 四维按**内存说的那一回合**算（不是记录板选中的回合）
-        stats: bountyStatsOf(e.enemyId, scaleAtRound(bountyRoundNow.value)),
+        stats: bountyStatsOf(e.enemyId, scaleAtRound(bountyRoundNow.value), bountyRoundNow.value),
+        override: overrideAt(e.enemyId, bountyRoundNow.value),
         title: `${nameOf(e.enemyId)} ×${e.count} · 本回合因悬赏额外加的怪`,
       })),
 );
@@ -1959,7 +1977,14 @@ const bountyMine = computed(() => {
   }
   const entry = unitId ? bountyEntriesOf(bounties.value, [unitId])[0] : undefined;
   if (!entry) return [];
-  return [{ entry, fly: flyOf(entry.enemyId), stats: bountyStatsOf(entry.enemyId, roundScale.value) }];
+  return [
+    {
+      entry,
+      fly: flyOf(entry.enemyId),
+      stats: bountyStatsOf(entry.enemyId, roundScale.value, run.value.round),
+      override: overrideAt(entry.enemyId, run.value.round),
+    },
+  ];
 });
 
 /** 要画的那张：本回合额外怪那一组已经画了同一只，就不重复画。 */
@@ -2374,412 +2399,57 @@ const statusCardTotal = computed(() => statusCards.value.reduce((n, c) => n + c.
 
 // ---- 首领回合的干员输出（ADR-0116）：与游戏领袖战右侧「伤害排行」同源 ----
 
-/** 棋子 `identifier`（数字）→ 干员：首领输出排行只给整数 id，靠它对回名字 / 头像。 */
-const chessByIdent = computed(() => {
-  const m = new Map<
-    number,
-    { charId: string | null; name: string; tier: number; golden: boolean; chessId: string }
-  >();
-  for (const c of chessFile.value?.charChesses ?? []) {
-    if (typeof c.identifier === "number") {
-      m.set(c.identifier, {
-        charId: c.charId,
-        name: c.charName ?? c.chessId,
-        tier: c.tier,
-        golden: c.isGolden === true,
-        // 自选（DIY）棋子在静态数据里 `charId` 是空的，只有这个字符串能把 `recDiy` 接上（ADR-0115）
-        chessId: c.chessId,
-      });
-    }
-  }
-  return m;
-});
+/**
+ * 输出投影器（ADR-0210）：`outputGuard` 基线状态在这里，**每个窗口各一份**。
+ * 两个窗口（实况窗 / 信息窗）各挂一份 `HudApp.vue`，所以这个实例必须在 `<script setup>` 顶层创建；
+ * 写进 `hudOutput.ts` 的 module 级变量会让两个窗口共用同一份基线。
+ */
+const outputProjection = createOutputProjection();
 
 /**
- * 这一回合**自己场上**每名干员有几只（ADR-0123 / ADR-0107 §2）。
- *
- * `null` = 这一回合的布阵还没记下来（或这一拍站位不可信）—— 调用方**不过滤**、退回老口径，
- * 免得因为读不到布阵把整块输出吞掉。空 Map = 布阵读到了、但场上确实一个干员都没有。
+ * 记录侧投影：`recRecords` 在两处来源之间切换（本局记录 / 历史详情），所以整份传进去。
+ * 只在这里调一次 `record()`，三个 computed 都从它派生。
  */
-function selfFieldChars(round: number): Map<string, number> | null {
-  const rec = recRecords.value;
-  const self = recSelf.value || rec?.selfIndex || 0;
-  const me = rec?.players.find((p) => p.index === self);
-  const r = me?.rounds.find((x) => x.round === round);
-  if (!r || !r.chess.length) return null;
-  if (!r.chess.some((c) => c.posKnown)) return null;
-  const placed = r.chess.some((c) => c.kind === 0 && c.posKnown && c.pos > 0);
-  const diy = recDiy.value.get(self);
-  const out = new Map<string, number>();
-  let unresolved = false;
-  for (const c of r.chess) {
-    // 只数**上阵**的干员：站位 0 = 没摆放、负数 = 整备区（ADR-0107 §2）
-    if (c.kind !== 0 || !c.posKnown || c.pos <= 0) continue;
-    const hit = recLook.value.chess(c.id);
-    const cid = hit?.charId ?? diy?.get(diySlotKey(c.id)) ?? null;
-    if (!cid) {
-      // 自选（DIY）棋子没抓到 squad 时 `charId` 是空的 —— 少一只就会把它的输出行也过滤掉
-      unresolved = true;
-      continue;
-    }
-    out.set(cid, (out.get(cid) ?? 0) + 1);
-  }
-  // 场上明明有棋子、却有一只对不上干员（或一只都没对上）= 这份布阵没法用，别拿它过滤
-  if (placed && (unresolved || out.size === 0)) return null;
-  return out;
-}
+const recordProjection = computed(() =>
+  outputProjection.record({
+    records: recRecords.value,
+    self: recSelf.value,
+    recordOutputTotal: config.recordOutputTotal === true,
+    resolver: chessResolver.value,
+  }),
+);
+const bossRoundViews = computed(() => recordProjection.value.bossRoundViews);
+const bossOutputByRound = computed(() => recordProjection.value.byRound);
+const recOutputBoss = computed(() => recordProjection.value.bossMode);
 
-/**
- * 这一回合**队友场上**的干员（只用来判断「这一行是不是联防过来的」）。
- *
- * 为什么不直接「不在我板上就标联防」：很多行是**召唤物 / 部署物**（Mon3tr、摆渡人、隐德来希…），
- * 它们本来就不在任何人的布阵里，标成联防是错的。只有**确实在队友板上**的干员才算联防。
- */
-function otherFieldChars(round: number): Set<string> {
-  const rec = recRecords.value;
-  const self = recSelf.value || rec?.selfIndex || 0;
-  const out = new Set<string>();
-  for (const p of rec?.players ?? []) {
-    if (p.index === self) continue;
-    const r = p.rounds.find((x) => x.round === round);
-    if (!r) continue;
-    const diy = recDiy.value.get(p.index);
-    for (const c of r.chess) {
-      if (c.kind !== 0 || !c.posKnown || c.pos <= 0) continue;
-      const hit = recLook.value.chess(c.id);
-      const cid = hit?.charId ?? diy?.get(diySlotKey(c.id)) ?? null;
-      if (cid) out.add(cid);
-    }
-  }
-  return out;
-}
+/** 实况侧投影：每拍只调一次 `live()`，guard 只在这次求值里推进（诊断也只生成一次） */
+const liveProjection = computed(() =>
+  outputProjection.live({
+    status: live.value?.status ?? null,
+    records: recRecords.value,
+    self: recSelf.value,
+    resolver: chessResolver.value,
+  }),
+);
+const bossDmgRows = computed(() => liveProjection.value.bossDmgRows);
+const bossHitMine = computed(() => liveProjection.value.bossHitMine);
+const bossRound = computed(() => liveProjection.value.bossRound);
+const liveOutputRows = computed(() => liveProjection.value.liveOutputRows);
+const liveOutputTotal = computed(() => liveProjection.value.liveOutputTotal);
+const liveOutputTotalDps = computed(() => liveProjection.value.liveOutputTotalDps);
+const liveOutputRound = computed(() => liveProjection.value.liveOutputRound);
+const liveBattleSecs = computed(() => liveProjection.value.liveBattleSecs);
 
-/**
- * 这一回合**自己场上**某个干员有几只（`×N` 用；0 = 查不到 / 不在场上）。
- *
- * 为什么要它：客户端的 `BattleStats.charAdvancedStats` 键是 **`charId` 字符串** ——
- * 「同一张卡上了两只」在客户端就并成一条了，我们拆不开（榜单 `bossDamageList` 是按棋子实例记的，
- * 但它只有前三）。所以至少把「这一行是 N 只的合计」标出来，别让人误以为是一只打出来的。
- * 布阵读不到时退回老口径（我的棋子全数，含备战区）。
- */
-function charCopiesOf(round: number, charId: string): number {
-  const field = selfFieldChars(round);
-  if (field) return field.get(charId) ?? 0;
-  const rec = recRecords.value;
-  const self = recSelf.value || rec?.selfIndex || 0;
-  const me = rec?.players.find((p) => p.index === self);
-  const r = me?.rounds.find((x) => x.round === round);
-  if (!r) return 0;
-  const diy = recDiy.value.get(self);
-  let n = 0;
-  for (const c of r.chess) {
-    if (c.kind !== 0) continue;
-    const hit = recLook.value.chess(c.id);
-    const cid = hit?.charId ?? diy?.get(diySlotKey(c.id)) ?? null;
-    if (cid === charId) n++;
-  }
-  return n;
-}
-
-/**
- * 棋子 id（`chessIdentifier`）→ 真实干员。
- *
- * 自选（DIY）棋子在静态数据里是空壳（`charId = null`，`chessId` 是 `chess_char_5_diy1_b`），
- * 谁把哪个干员放进第几号自选位只有抓包 `300` 的 squad 知道 —— 所以**按玩家**补（ADR-0115）。
- * 不补的话榜单里那行只能画 `#300` + 问号头像（用户 2026-12-07：「赤刃明霄陈还是问号」）。
- */
-function chessResolve(
-  ident: number,
-  owner: number,
-): { charId: string | null; name: string; golden: boolean; tier: number } {
-  const c = chessByIdent.value.get(ident);
-  let charId = c?.charId ?? null;
-  let name = c?.name ?? `#${ident}`;
-  if (!charId && c?.chessId) {
-    const perPlayer = recDiy.value.get(owner);
-    // 精确 `_b` 查不到就退回「自选位」键：squad 里记的是 `_a`（基础阶），板上是 `_b`（精英化）
-    const diy = perPlayer?.get(c.chessId) ?? perPlayer?.get(diySlotKey(c.chessId));
-    if (diy) {
-      charId = diy;
-      name = recLook.value.charName?.(diy) ?? diy;
-    }
-  }
-  return { charId, name, golden: c?.golden === true, tier: c?.tier ?? 0 };
-}
-
-/**
- * 首领回合的展示视图（对局记录顶部）：R14 / R15 各一段。
- *
- * 两段数据：**每位玩家**的总伤害（`Records.bossPlayers`，比例 × 领袖总生命）与
- * **干员榜单前三**（`Records.bossDamage`；客户端只保留前三，名单会随排名换人）。
- * 历史详情同一套（`recRecords` 在两处来源之间切换）。
- */
-const bossRoundViews = computed(() => {
-  const rec = recRecords.value;
-  const rows = rec?.bossDamage ?? [];
-  const hpByRound = new Map((rec?.bossHp ?? []).map((x) => [x.round, x.hp]));
-  const playerRows = rec?.bossPlayers ?? [];
-  // 战斗时长是「回合」属性，任一玩家的 round 里都有（ADR-0159）
-  const secsByRound = new Map<number, number>();
-  for (const p of rec?.players ?? []) {
-    for (const r of p.rounds ?? []) {
-      const secs = recSecs(r);
-      if (secs && !secsByRound.has(r.round)) secsByRound.set(r.round, secs);
-    }
-  }
-  const rounds = [
-    ...new Set([
-      ...rows.map((r) => r.round),
-      ...playerRows.map((p) => p.round),
-      ...(rec?.bossHp ?? []).map((h) => h.round),
-    ]),
-  ].sort((a, b) => a - b);
-  return rounds.map((round) => {
-    const hp = hpByRound.get(round) ?? 0;
-    const secs = secsByRound.get(round) ?? 0;
-    const items = rows
-      .filter((r) => r.round === round)
-      .sort((a, b) => b.damage - a.damage || a.owner - b.owner || a.chess - b.chess)
-      // 榜单只保留前三（老存档是「曾经上榜」的并集，多于 3 条时按伤害取前三）
-      .slice(0, 3)
-      .map((r) => {
-        const c = chessResolve(r.chess, r.owner);
-        const pct = hp > 0 ? (r.damage * 100) / hp : 0;
-        return {
-          key: `${round}-${r.owner}-${r.chess}`,
-          owner: r.owner,
-          name: c.name,
-          charId: c.charId,
-          golden: c.golden,
-          damage: r.damage,
-          dps: secs > 0 ? r.damage / secs : 0,
-          pct,
-        };
-      });
-    const players = playerRows
-      .filter((p) => p.round === round)
-      .sort((a, b) => a.owner - b.owner)
-      .map((p) => ({
-        owner: p.owner,
-        ratio: p.ratio,
-        damage: p.damage,
-        self: recSelf.value > 0 && p.owner === recSelf.value,
-      }));
-    return { round, hp, items, players, battleSecs: secs > 0 ? secs : undefined };
-  });
-});
-
-/** 战斗时长 `m:ss`（0 / 没读到 → 空串，不画） */
-function battleText(secs?: number): string {
-  if (!secs || secs <= 0) return "";
-  return `${Math.floor(secs / 60)}:${String(Math.floor(secs % 60)).padStart(2, "0")}`;
-}
-
-/** 历史首领段头的战斗时长：总秒数（`129秒`；DPS 换算不用再心算 m:ss） */
+/** 战斗时长 `m:ss` 之外的历史首领段文字（秒，`129秒`） */
 function battleSecsText(secs?: number): string {
   if (!secs || secs <= 0) return "";
   return `${Math.floor(secs)}秒`;
 }
 
-/**
- * 一回合用于 DPS / 时长显示的秒数：**优先游戏钟**（`gameSecs`，ADR-0163），
- * 老存档没有这一格时退回真实钟（`battleSecs`）。
- */
-function recSecs(r: { gameSecs?: number; battleSecs?: number }): number {
-  if (r.gameSecs && r.gameSecs > 0) return r.gameSecs;
-  if (r.battleSecs && r.battleSecs > 0) return r.battleSecs;
-  return 0;
-}
-
 /** 首领回合的数值视图：总伤害 / DPS（ADR-0161） */
 const bossMetric = ref<"damage" | "dps">("damage");
-
-/**
- * **伤害类型分桶**的显示口径（ADR-0136 / ADR-0140）。
- *
- * 槽位顺序 = `DamageType`：`0 NONE / 1 物理 / 2 法术 / 3 真实 / 4 治疗 / 5 元素`。
- * **`4 治疗` 不是伤害**（用户 2026-12-09）：那一格记的是治疗量，不进悬停；六格本身
- * 照旧读、照旧落盘（ADR-0136 §4），只是不上屏。
- * 其余只写**非零**的桶；一件都没打出去就返回空串。只进悬停，不进卡片正文。
- */
-const DMG_TYPE_NAMES = ["", "物理", "法术", "真实", "治疗", "元素"] as const;
-/** 上屏的槽位（按 `DMG_TYPE_NAMES` 的下标写死，剔掉 `4 治疗`） */
-const DMG_TYPE_ON_SCREEN = [1, 2, 3, 5] as const;
-function dmgSplitText(byType?: number[]): string {
-  if (!byType?.length) return "";
-  const parts: string[] = [];
-  for (const i of DMG_TYPE_ON_SCREEN) {
-    const v = byType[i] ?? 0;
-    if (!Number.isFinite(v) || v <= 0.5) continue;
-    parts.push(`${DMG_TYPE_NAMES[i]} ${Math.round(v).toLocaleString("en-US")}`);
-  }
-  return parts.join(" · ");
-}
-/** 拼在悬停末尾的那一段（没有分桶就什么都不加，悬停文案与老版本一致）。 */
-function dmgSplitSuffix(byType?: number[]): string {
-  const t = dmgSplitText(byType);
-  return t ? ` · 伤害构成 ${t}` : "";
-}
-
-/**
- * 「**单次最高**」那一段（`CharAdvancedStats.outputDamageRange`，ADR-0146）。
- *
- * 不叫「单次最高伤害」：治疗类干员记在 `max` 那格的是**治疗量**（ADR-0140 §4），
- * 对它们来说这仍是「最大的一次输出」，只是不是伤害。没读到就什么都不加。
- */
-function dmgPeakSuffix(v?: number): string {
-  if (!v || !Number.isFinite(v) || v <= 0.5) return "";
-  return ` · 单次最高 ${Math.round(v).toLocaleString("en-US")}`;
-}
-
-/**
- * **首领回合的我方干员输出**（`Records.charOutput`，ADR-0116 §8）。
- *
- * 来源是客户端 `BattleStats.charAdvancedStats`：每场战斗各自维护；**只在 R14 / R15 留档**
- * （记录里只保留首领回合的输出，其余回合的实时输出在实况窗「输出」卡上）。口径是「打所有敌人」
- * 含小怪，覆盖的是**本客户端模拟到的那套阵容**。老存档只有逐事件 `damagePairs` 时也并进来
- * （那个能拆「对首领」，但这个客户端恒为空）。
- *
- * **只留自己的干员**（ADR-0145）：同一份表里还夹着联防时队友的干员，实况卡上标「联防」有用，
- * 记录页不看 —— 那几行整行丢掉，占比也按丢完的重新算。
- */
-const bossOutputByRound = computed(() => {
-  const rec = recRecords.value;
-  // 战斗时长是「回合」属性（ADR-0160）：任一玩家的 round 里都有
-  const secsByRound = new Map<number, number>();
-  for (const p of rec?.players ?? []) {
-    for (const r of p.rounds ?? []) {
-      const secs = recSecs(r);
-      if (secs && !secsByRound.has(r.round)) secsByRound.set(r.round, secs);
-    }
-  }
-  type Cell = { damage: number; byType?: number[]; maxHit?: number };
-  const byRound = new Map<number, Map<string, Cell>>();
-  const put = (round: number, charId: string, damage: number, byType?: number[], maxHit?: number) => {
-    const m = byRound.get(round) ?? new Map<string, Cell>();
-    const old = m.get(charId);
-    // 这一格是累计值 → 取最大，别被半张表覆盖；单次最高与它各自取最大（ADR-0146）
-    const hit = Math.max(old?.maxHit ?? 0, maxHit ?? 0);
-    if (damage > (old?.damage ?? 0)) m.set(charId, { damage, byType, maxHit: hit });
-    else if (hit > (old?.maxHit ?? 0)) m.set(charId, { damage: old?.damage ?? 0, byType: old?.byType, maxHit: hit });
-    byRound.set(round, m);
-  };
-  for (const c of rec?.charOutput ?? []) {
-    if (c.round === 14 || c.round === 15) put(c.round, c.charId, c.damage, c.byType, c.maxHit);
-  }
-  for (const p of rec?.damagePairs ?? []) {
-    if (p.round === 14 || p.round === 15) put(p.round, p.source, p.damage);
-  }
-  type OutRow = {
-    charId: string;
-    name: string;
-    damage: number;
-    pct: number;
-    copies: number;
-    dps: number;
-    tip: string;
-  };
-  const out = new Map<number, { chars: OutRow[]; total: number; secs: number }>();
-  for (const [round, m] of byRound) {
-    const secs = secsByRound.get(round) ?? 0;
-    // **记录页只留自己的干员**（ADR-0145）：`charAdvancedStats` 记的是**这一场**参战单位的累计，
-    // 联防时队友的干员也在里面（实况卡上标「联防」，ADR-0123 §3.6）；但记录页看的是
-    // 「我这套阵容打了多少」，所以**确实在队友板上、不在我板上**的行整行丢掉，
-    // 而且**丢完再算总量与占比** —— 否则分母里留着队友那几十万，自己的百分比永远凑不满 100。
-    // 认不出我的布阵（`field` 为 `null`）时一行都不丢：分不清就不猜。
-    // 同一名干员我和队友都上了的话，客户端本来就并成一条，认不出来也只能整行算我的。
-    const field = selfFieldChars(round);
-    const others = otherFieldChars(round);
-    const kept = [...m.entries()].filter(([charId]) => {
-      if (!field) return true;
-      return (field.get(charId) ?? 0) > 0 || !others.has(charId);
-    });
-    const total = kept.reduce((n, [, v]) => n + v.damage, 0);
-    const chars = kept
-      .map(([charId, { damage, byType, maxHit }]) => {
-        const mine = field ? (field.get(charId) ?? 0) : 0;
-        const copies = field ? mine : charCopiesOf(round, charId);
-        const name = recLook.value.charName?.(charId) ?? charId;
-        const pct = total > 0 ? (damage * 100) / total : 0;
-        // DPS = 这一场的总输出 ÷ 游戏自己的战斗时钟（ADR-0160）；没读到时长就不画
-        const dps = secs > 0 ? damage / secs : 0;
-        return {
-          charId,
-          name,
-          copies,
-          damage,
-          pct,
-          dps,
-          tip:
-            // 分母是「我自己这几行」的和（ADR-0145 §4），所以这里写「占我方」，不写「占本场」
-            `${name} · 总输出 ${damage.toLocaleString("en-US")} · 占我方 ${pct.toFixed(1)}%` +
-            (dps > 0
-              ? ` · DPS ${Math.round(dps).toLocaleString("en-US")}（战斗 ${battleText(secs)}）`
-              : "") +
-            (copies > 1
-              ? ` · 场上 ${copies} 只，这一行是 ${copies} 只合计（客户端按干员合并）`
-              : "") +
-            dmgPeakSuffix(maxHit) +
-            dmgSplitSuffix(byType),
-        };
-      })
-      .sort((a, b) => b.damage - a.damage || a.name.localeCompare(b.name, "zh"));
-    out.set(round, { chars, total, secs });
-  }
-  return out;
-});
-
-/**
- * 本场战斗的**游戏内时长**（秒；0 = 没读到）—— 实况输出卡 / 榜单前三的 DPS 分母（ADR-0163）
- */
-const liveBattleSecs = computed(() => {
-  const st = live.value?.status;
-  const g = st?.gameSecs ?? 0;
-  return g > 0 ? g : (st?.battleSecs ?? 0);
-});
-
-/**
- * 本回合「对领袖输出」的行（按伤害降序）。
- *
- * `pct` 优先用**领袖总生命**当分母（与游戏面板一致：`BossBattleData.bossHp` 本回合最大值）；
- * 没读到总生命时退回「占全队伤害」，此时只作参考（悬停里写清楚）。
- *
- * `dps`（ADR-0176）：和「输出」卡共用本场游戏钟 `liveBattleSecs`，两截数一起跟着卡头的
- * 总伤害 / DPS 切换；没读到时长就是 0（界面写 `—`）。
- */
-const bossDmgRows = computed(() => {
-  const st = live.value?.status;
-  const rows = st?.bossDamage ?? [];
-  if (!rows.length) return [];
-  const total =
-    (st?.bossPlayers ?? []).reduce((n, p) => n + p.damage, 0) ||
-    st?.bossTotal ||
-    rows.reduce((n, r) => n + r.damage, 0);
-  const hp = st?.bossHp ?? 0;
-  const self = recSelf.value;
-  const secs = liveBattleSecs.value;
-  const out = rows.map((r) => {
-    const c = chessResolve(r.chess, r.uid);
-    const pct = hp > 0 ? (r.damage * 100) / hp : total > 0 ? (r.damage * 100) / total : 0;
-    return {
-      key: `${r.uid}-${r.chess}`,
-      uid: r.uid,
-      chess: r.chess,
-      charId: c.charId,
-      name: c.name,
-      damage: r.damage,
-      pct,
-      ofHp: hp > 0,
-      self: self > 0 && r.uid === self,
-      golden: c.golden,
-      tier: c.tier,
-      // 与「输出」卡同一分母：本场游戏钟；没读到就是 0（界面写 `—`）
-      dps: secs > 0 ? r.damage / secs : 0,
-    };
-  });
-  out.sort((a, b) => b.damage - a.damage || a.uid - b.uid || a.chess - b.chess);
-  return out.map((r, i) => ({ ...r, rank: i + 1 }));
-});
+/** 实况输出卡的数值视图：总伤害 / DPS（ADR-0161） */
+const liveMetric = ref<"damage" | "dps">("damage");
 
 /** 实况窗最多画 8 行（榜单本身只有 3 条，留余量给以后扩榜） */
 const bossDmgList = computed(() => bossDmgRows.value.slice(0, 8));
@@ -2787,67 +2457,44 @@ const bossDmgHp = computed(() => live.value?.status?.bossHp ?? 0);
 const bossDmgRound = computed(() => live.value?.status?.round ?? 0);
 
 /**
- * 实况窗「输出」卡：**自己场上**每名干员的总输出（`LiveStatus.charOutput`，ADR-0116 §8 / ADR-0123）。
+ * **领袖血条已经打掉的比例**（%）：`BossBattleRoundStatus.bossHpRatio`（服务端同步的那一格）。
  *
- * 数据是客户端 `BattleStats.charAdvancedStats`（打所有敌人，含小怪），换回合会清表，所以这里天然是
- * 「这一回合」的数；**备战 / 结算期间不清屏**，那时显示的是上一场那份，回合号取 `charOutputRound`
- * （选悬赏的回合备战最长，以前整段都看不到输出）。视角切到队友时客户端给的可能是队友那份 ——
- * 所以只画**自己场上**那几只（布阵读不到时不过滤）。百分比与卡头合计都按画出来的这些行算。
+ * 和前面每行百分比同一个分母，区别是它**不分谁打的** —— 是「全队 + 队友」一共打掉的量。
+ * 画在榜单下面，用户一眼就能看出「榜单那几行只是其中一部分」。`null` = 没读到。
  */
-/** 这张卡上的数是**哪一回合**的（备战期间是上一场；0 = 没有） */
-const liveOutputRound = computed(
-  () => live.value?.status?.charOutputRound || live.value?.status?.round || 0,
-);
-/**
- * 挡「别人那场」渗进来的行（ADR-0128）。
- *
- * 停读（ADR-0123 §3.7）只挡「明知道在看别人」的那几拍；实测还不够 —— 2026-12-08 07:57:01
- * 切到 P3、07:57:04 切回来，卡里立刻多出 `char_1047_halo2=933`、`char_1045_svash2=236` 两行，
- * 而且因为这两只在**对方板上**、不在我板上，被标成了「联防」。它们不是联防，是看别人那会儿
- * 客户端往 `charAdvancedStats` 里加进去的条目 —— 那张表是**累加**的，切回来也不会自己掉。
- *
- * 所以按「回合基线」挡：回合第一份快照里的干员 = 这一场正常参战的集合；此后**只接受**基线里
- * 已有的、或者确实在**我自己场上**的干员。中途冒出来、又不在我板上的行一律丢掉 ——
- * 真联防的干员在回合开始时就已经站上来了，落在基线里，不会被误杀。
- */
-const outputGuard = {
-  round: -1,
-  ids: new Set<string>(),
-  rows: [] as [string, number][],
-  logged: -1,
-};
+const bossHpDonePct = computed<number | null>(() => {
+  const r = live.value?.status?.bossHpRatio;
+  if (typeof r !== "number" || !Number.isFinite(r) || r < 0 || r > 1.01) return null;
+  return Math.min(100, Math.max(0, (1 - r) * 100));
+});
+const bossHpDoneTip =
+  "领袖血条的剩余比例来自服务端，和上面每行同一个分母 —— 它只说明一共打掉多少，不分是谁打的";
 
-function guardOutputRows(
-  incoming: [string, number][],
-  round: number,
-  field: Map<string, number> | null,
-): { rows: [string, number][]; held: boolean } {
-  if (outputGuard.round !== round) {
-    outputGuard.round = round;
-    outputGuard.ids = new Set(incoming.map(([id]) => id));
-    outputGuard.rows = incoming;
-    return { rows: incoming, held: false };
-  }
-  const kept = incoming.filter(([id]) => outputGuard.ids.has(id) || (field?.has(id) ?? false));
-  if (incoming.length > 0 && kept.length === 0) {
-    // 整张表都不是这一场的（观战中途实读到的）→ 按住上一份。`held` 给调用方一个信号：
-    // 这一拍的行不是这一拍的数据，别的「按当前这一拍建的」旁路表（如单次最高）不能往上挂。
-    if (outputGuard.logged !== round) {
-      outputGuard.logged = round;
-      api.logMark(`[output-guard] R${round} 整张表 ${incoming.length} 行都不是我的 → 按住上一份`);
-    }
-    return { rows: outputGuard.rows, held: true };
-  }
-  const dropped = incoming.length - kept.length;
-  if (dropped > 0 && outputGuard.logged !== round) {
-    outputGuard.logged = round;
-    const names = incoming.filter(([id]) => !kept.some(([k]) => k === id)).map(([id]) => id);
-    api.logMark(`[output-guard] R${round} 丢掉 ${dropped} 行中途冒出来、不在我场上的：${names.join(",")}`);
-  }
-  for (const [id] of kept) outputGuard.ids.add(id);
-  outputGuard.rows = kept;
-  return { rows: kept, held: false };
-}
+const bossHitTip =
+  "来自客户端发给服务端的战斗动作（每一下领袖伤害都带棋子实例号），不截断、含「无施放者」的伤害；" +
+  "与上方榜单前三不是同一份数据，但同一本账。单次 ≥30 万的伤害游戏直接判无效，这里也不计；" +
+  "不含「伤害传导」（打小车等传导给领袖的那部分，客户端不上报）；领袖倒下后客户端还在报的几秒也不计";
+
+/**
+ * **服务端统计的「我方对领袖伤害」**（`LivePlayer.bossDamage`，ADR-0204 §16）。
+ *
+ * 这是服务端按玩家算的总数 —— 上行逐击是我们能看见的下限，两者之差就是「客户端没上报、
+ * 但服务端认了」的那部分（传导 / 跨层）。
+ */
+const bossServerMine = computed(() => {
+  const self = recSelf.value || 0;
+  const p = (live.value?.status?.players ?? []).find((x) => x.uid === self);
+  return p?.bossDamage ?? 0;
+});
+const bossServerTip =
+  "服务端按玩家统计的对领袖总伤害（AutoChessBattlePlayerRuntimeInfo.bossDamage）；" +
+  "与上面「上行」的差 = 客户端没上报、但服务端认了的那部分（伤害传导 / 跨层）";
+
+/** 输出卡下半截的标题：首领回合是「对领袖」，其余是「合计」。 */
+const liveOutputLabel = computed(() => {
+  if (bossRound.value) return liveMetric.value === "dps" ? "对领袖 DPS" : "对领袖合计";
+  return liveMetric.value === "dps" ? "总 DPS" : "合计";
+});
 
 /**
  * 是不是**联防阶段**（`state 5 = HELP_BATTLE`，ADR-0129）。
@@ -2856,72 +2503,21 @@ function guardOutputRows(
  * 所以整块输出卡干脆不画 —— 宁可空着，也不给一个会误导人的榜。
  */
 const inHelpBattle = computed(() => live.value?.status?.state === 5);
-const liveOutputRows = computed(() => {
-  const m = new Map<string, number>();
-  // 伤害构成（ADR-0136）：只给悬停用，不参与排序 / 合计 —— 那一套口径仍按 `damage` 走。
-  const split = new Map<string, number[]>();
-  // 单次最高（ADR-0146）：同样是只进悬停；与总输出各自取最大（不跟着 `damage` 那一拍换）。
-  const peak = new Map<string, number>();
-  for (const c of live.value?.status?.charOutput ?? []) {
-    if (c.damage > (m.get(c.charId) ?? 0)) {
-      m.set(c.charId, c.damage);
-      if (c.byType?.length) split.set(c.charId, c.byType);
-    }
-    if ((c.maxHit ?? 0) > (peak.get(c.charId) ?? 0)) peak.set(c.charId, c.maxHit ?? 0);
-  }
-  const round = liveOutputRound.value;
-  const field = selfFieldChars(round);
-  const others = otherFieldChars(round);
-  const guarded = guardOutputRows([...m.entries()], round, field);
-  const all = guarded.rows;
-  // 单次最高只在**这一拍真是我的表**时才给：`guardOutputRows` 会把「整张表都不是我的」那种拍
-  // 按住上一份行，而 `peak` 是按当前这一拍建的 —— 混着用就会把队友那一份的单次最高挂到我的行上
-  // （ADR-0146）。按住那几拍干脆不写这一段，等下一个真读数。
-  const peakShown = guarded.held ? new Map<string, number>() : peak;
-  // **不按布阵过滤行**（ADR-0123 §3.6）：客户端给的就是**这一场**的参战单位 —— 联防阶段里
-  // 队友的干员会整队站到你的场上（实测 R9：P4 板上 6 只 + 自己的），他们已经算「场上」，
-  // 过滤掉会让卡片只剩一两行、看着像没数据。只有**确实在队友板上**的行才标「联防」（召唤物不算）。
-  const total = all.reduce((n, [, v]) => n + v, 0);
-  const secs = liveBattleSecs.value;
-  return all
-    .map(([charId, damage]) => {
-      const mine = field ? (field.get(charId) ?? 0) : 0;
-      const ally = !!field && mine === 0 && others.has(charId);
-      const copies = field ? mine : charCopiesOf(round, charId);
-      const name = recLook.value.charName?.(charId) ?? charId;
-      const pct = total > 0 ? (damage * 100) / total : 0;
-      // DPS = 本场总输出 ÷ 游戏自己的战斗时钟（ADR-0160）；没读到时长就不画
-      const dps = secs > 0 ? damage / secs : 0;
-      return {
-        charId,
-        name,
-        copies,
-        ally,
-        damage,
-        pct,
-        dps,
-        tip:
-          `${name} · 总输出 ${damage.toLocaleString("en-US")} · 占本场 ${pct.toFixed(1)}%` +
-          (dps > 0
-            ? ` · DPS ${Math.round(dps).toLocaleString("en-US")}（战斗 ${battleText(secs)}）`
-            : "") +
-          (ally
-            ? " · 联防：队友的干员（实际在你这一场里作战，不在你的布阵里）"
-            : copies > 1
-              ? ` · 场上 ${copies} 只，这一行是 ${copies} 只合计（客户端按干员合并）`
-              : "") +
-          dmgPeakSuffix(peakShown.get(charId)) +
-          dmgSplitSuffix(split.get(charId)),
-      };
-    })
-    .sort((a, b) => b.damage - a.damage || a.name.localeCompare(b.name, "zh"))
-    .map((r, i) => ({ ...r, rank: i + 1 }));
-});
-const liveOutputTotal = computed(() => liveOutputRows.value.reduce((n, r) => n + r.damage, 0));
-/** 实况输出卡的数值视图：总伤害 / DPS（ADR-0161） */
-const liveMetric = ref<"damage" | "dps">("damage");
-const liveOutputTotalDps = computed(() =>
-  liveBattleSecs.value > 0 ? liveOutputTotal.value / liveBattleSecs.value : 0,
+
+/**
+ * 我方那截的口径说明（ADR-0203）：这张表和上面「对领袖」**不是同一本账**。
+ *
+ * 2026-12-13 那局实测：游戏榜单上艾丽妮一个人对领袖就有 622.8w，而这张表连她带队友
+ * 五个人打所有敌人才 619.3w —— 榜单那份里还有这张表没有的伤害（伊比利亚盟约的跳伤 /
+ * 弹射等）。所以鼠标停在标题上时把口径说清楚，别让人横着比。
+ */
+const outputScopeTip = computed(() =>
+  bossRound.value
+    ? "首领回合：这一截用客户端上行里「每一下领袖伤害」的累加（不截断、含无主伤害），" +
+      "比客户端统计表准得多；每行悬停里同时给出表那份做参考。"
+    : "客户端统计（BattleStats.charAdvancedStats）：打所有敌人，召唤物/装置已并回召唤者。" +
+      "与上面「对领袖 · 榜单前三」不是同一本账 —— 榜单只算对领袖，而且含这张表里没有的伤害来源" +
+      "（如盟约的跳伤 / 弹射），两边不要直接横比。",
 );
 /** 每位玩家的总伤害比例（游戏另一格 `bossDamageRatio`）—— 口径还在核对，先不上屏 */
 
@@ -3000,6 +2596,15 @@ function toggleLiveCardFolded(id: LiveCardId): void {
   const cards = { ...(config.liveCards ?? {}) };
   cards[id] = { ...(cards[id] ?? {}), folded: !folded };
   void patchLiveLayout({ cards });
+}
+
+/**
+ * 记录页「我方输出」：默认**对领袖**（上行逐击，ADR-0204 §17）；
+ * 勾上「含小怪」则切回客户端统计的总输出。
+ */
+function toggleRecordOutput(e: Event): void {
+  config.recordOutputTotal = (e.target as HTMLInputElement).checked;
+  void saveConfig();
 }
 
 // ---- 设置页第二组：全局热键（ADR-0144）----
@@ -3244,6 +2849,20 @@ watch(
 );
 
 /**
+ * `[output-guard]` 诊断（ADR-0210）：投影器只返回日志行，这里逐条写 app.log。
+ *
+ * 与原来的触发点一致：这个 watch 注册时第一次求值 `liveProjection`（`immediate: true`），
+ * 所以首拍的基线诊断也会写出去。投影器里 guard 的状态跨拍存活，只在这次求值里推进一次。
+ */
+watch(
+  liveProjection,
+  (p) => {
+    for (const line of p.diagnostics) api.logMark(line);
+  },
+  { immediate: true },
+);
+
+/**
  * 【诊断】「输出」卡这一拍画了什么：内存给了几行、布阵认得出几只、过滤后剩几行、DOM 里真实几行。
  *
  * 用户 2026-12-07：「还是有的回合没有输出，特别是有悬赏的那几回合」—— Rust 侧 `[bossout]`
@@ -3251,14 +2870,18 @@ watch(
  * 只在内容变化时写一行（`live` 每拍推送）。
  */
 let lastOutputUiLog = "";
-watch([liveOutputRows, liveOutputRound], () => {
+watch([liveOutputRows, liveOutputRound, bossDmgRows, () => liveProjection.value.otherRows], () => {
   const raw = live.value?.status?.charOutput ?? [];
   const round = liveOutputRound.value;
-  const field = selfFieldChars(round);
+  const field = liveProjection.value.field;
   const rawIds = [...new Set(raw.map((c) => c.charId))];
   const shown = liveOutputRows.value;
   const missIds = field ? rawIds.filter((id) => !field.has(id)) : [];
-  const allyN = shown.filter((r) => r.ally).length;
+  const otherN = liveProjection.value.otherRows;
+  // **画出来的行**（ADR-0204 §18）：只记 `raw` 的话，「屏上多一行」到底是哪一行永远查不出来 ——
+  // 用户 2026-12-14 05:0x 的「残留数据行」就是靠这一格定位的（`shownIds` 里多出来的那个键）。
+  const shownIds = shown.map((r) => r.charId);
+  const boardIds = bossDmgRows.value.map((r) => `${r.uid}-${r.chess}`);
   void nextTick(() => {
     const sec = document.querySelector<HTMLElement>(".hud-output");
     const rect = sec?.getBoundingClientRect();
@@ -3267,9 +2890,10 @@ watch([liveOutputRows, liveOutputRound], () => {
       `[output-ui] label=${GROUP} R${round} state=${live.value?.status?.state ?? "-"} ` +
       `view=${live.value?.status?.viewIndex ?? 0} self=${recSelf.value} ` +
       `raw=${rawIds.length} field=${field ? field.size : "null"} shown=${shown.length} ` +
-      `ally=${allyN} sec=${sec ? 1 : 0} dom=${dom} ` +
+      `other=${otherN} sec=${sec ? 1 : 0} dom=${dom} up=${bossRound.value ? 1 : 0} ` +
       `box=${rect ? `${Math.round(rect.top)}..${Math.round(rect.bottom)}/${Math.round(window.innerHeight)}` : "-"} ` +
-      `rawIds=[${rawIds.slice(0, 12).join(",")}] miss=[${missIds.slice(0, 12).join(",")}]`;
+      `rawIds=[${rawIds.slice(0, 12).join(",")}] miss=[${missIds.slice(0, 12).join(",")}] ` +
+      `shownIds=[${shownIds.slice(0, 12).join(",")}] board=[${boardIds.join(",")}]`;
     if (line === lastOutputUiLog) return;
     lastOutputUiLog = line;
     api.logMark(line);
@@ -3277,17 +2901,22 @@ watch([liveOutputRows, liveOutputRound], () => {
 });
 
 /**
- * 某只敌人在某一回合的**预测四维**（加成后；PRTS 估算，与详情卡 / 悬赏卡同一套口径）。
+ * 某只敌人在某一回合的**预测四维**（加成后；与详情卡 / 悬赏卡 / `[enemy-stat]` 对表同一套口径）。
  *
- * 首领的生命取**本局生命**（`bossInfoDict[].bloodDataDict[mode]`），不乘 PRTS 系数 —— 那张表
+ * 首领的生命取**本局生命**（`bossInfoDict[].bloodDataDict[mode]`），不乘加成系数 —— 那张表
  * 明确把领袖排除在外（ADR-0041）。查不到的一格给 `null`，由调用方写「—」。
  *
+ * 白值先吃**关卡覆盖**（ADR-0205）：`h07_08` / `h08_04` 把乌萨斯突击者队长生命覆盖成 24000、
+ * 数值模板关卡把萨卡兹子裔攻击下调 —— 不覆盖就会把这几只当成异常（也是 `[enemy-stat]` 里
+ * 那批「和图鉴对不上」的真正原因）。
+ *
  * 回合要**传进来**而不是读 `roundScale`：内存读数那个回合可能与记录板选中的回合不同
- * （用户翻别的回合看成员时），拿错的倍率比数就是假异常。
+ * （用户翻别的回合看成员时），拿错的倍率比数就是假异常；关卡覆盖也跟着那个回合的关卡走。
  */
 function predictedStatsOf(enemyId: string, round: number): EnemyStatPredicted | null {
   const lv = enemyFile.value?.enemies?.[enemyId]?.levels?.[0];
-  const st = scaledStats(lv, scaleAtRound(round));
+  const over = overrideAt(enemyId, round);
+  const st = scaledStats(lv, scaleAtRound(round), over?.stats ?? null);
   const blood = bossBloodOf(enemyId);
   if (!lv && blood === null) return null;
   return {
@@ -3301,11 +2930,13 @@ function predictedStatsOf(enemyId: string, round: number): EnemyStatPredicted | 
 /**
  * 一张卡上的四维（**加成后**），只画预测值；**内存读数不上屏**（ADR-0101）。
  *
- * 悬停里保留「图鉴值 × 倍数 / 口径」——那仍是这张卡的来源说明，和内存无关。
+ * 悬停里保留「白值 × 倍数 / 口径」——那仍是这张卡的来源说明，和内存无关；
+ * 白值被关卡覆盖时写「覆盖 生命 24000（关卡 h07_08；图鉴 10000）」（ADR-0205）。
  */
 function statCellsOf(enemyId: string): { k: string; v: string; tip: string }[] {
   const lv = enemyFile.value?.enemies?.[enemyId]?.levels?.[0];
   const sc = roundScale.value;
+  const over = overrideAt(enemyId, run.value.round);
   const pred = predictedStatsOf(enemyId, run.value.round);
   // 数字按**实况窗统一口径**收（ADR-0103）：万位以上写 `2.32w`，原值缀在悬停末尾
   const cell = (k: string, v: number | null | undefined, tip: string) => {
@@ -3321,13 +2952,22 @@ function statCellsOf(enemyId: string): { k: string; v: string; tip: string }[] {
       bossBloodOf(enemyId) !== null
         ? `本局生命（${sc?.tier ?? "本模式"}模拟）；图鉴 ${lv?.maxHp ?? "?"}`
         : lv
-          ? `图鉴 ${Math.round(lv.maxHp)} × ${fmtMul(sc?.hp ?? 1)} · ${scaleSourceLabel(sc)}`
+          ? `${baseStatText(lv, "hp", "生命", over)} × ${fmtMul(sc?.hp ?? 1)} · ${scaleSourceLabel(sc)}`
           : "",
     ),
-    cell("攻击", pred?.atk, lv ? `图鉴 ${Math.round(lv.atk)} × ${fmtMul(sc?.atk ?? 1)} · ${scaleSourceLabel(sc)}` : ""),
-    cell("防御", pred?.def, lv ? `图鉴 ${Math.round(lv.def)}（模式/回合加成表里没有防御）` : ""),
-    cell("法抗", pred?.res, lv ? `图鉴 ${Math.round(lv.magicResistance)}（模式/回合加成表里没有法抗）` : ""),
+    cell(
+      "攻击",
+      pred?.atk,
+      lv ? `${baseStatText(lv, "atk", "攻击", over)} × ${fmtMul(sc?.atk ?? 1)} · ${scaleSourceLabel(sc)}` : "",
+    ),
+    cell("防御", pred?.def, lv ? `${baseStatText(lv, "def", "防御", over)}（模式/回合加成表里没有防御）` : ""),
+    cell("法抗", pred?.res, lv ? `${baseStatText(lv, "res", "法抗", over)}（模式/回合加成表里没有法抗）` : ""),
   ];
+}
+
+/** 出怪卡 / 首领卡上那枚「覆盖」标的来源（没有覆盖就是 `null`，模板不画） */
+function cardOverrideOf(enemyId: string): EnemyOverride | null {
+  return overrideAt(enemyId, run.value.round);
 }
 
 /**
@@ -3512,6 +3152,7 @@ const debugText = computed(() =>
       src: c.src,
     })),
     look: recLook.value,
+    chess: chessResolver.value,
     selfExpected: selfExpectedNow.value ?? undefined,
     battlefield: {
       no: battlefieldNo.value,
@@ -3633,7 +3274,7 @@ async function syncLive() {
 // 线程 —— 内存读失败（没提权 / 锚点没找到 / 刚进局还没建表）时这一份照样有值。
 // ---------------------------------------------------------------------------
 
-// `net` / `netScene` / `netBounty` 都声明在别处：`net` 与 `netScene` 在记录块那边（`recDiy` 先用到，
+// `net` / `netScene` / `netBounty` 都声明在别处：`net` 与 `netScene` 在记录块那边（`chessResolver` 先用到，
 // 见那一节的注释），`netBounty` 在悬赏块上面。
 
 /** 上一份抓包对局的种子；变了 = 换局，上一局的悬赏候选要清掉 */
@@ -5389,6 +5030,11 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
                   <b class="st-boss-name">{{ run.bossId ? bossName(run.bossId) : "—" }}</b>
                   <span class="st-boss-meta">{{ runBossHidden ? HIDDEN_BOSS_LABEL : "最终领袖" }}</span>
                 </span>
+                <span
+                  v-if="runBossEnemyId && cardOverrideOf(runBossEnemyId)"
+                  class="st-ov"
+                  :title="overrideTipText(cardOverrideOf(runBossEnemyId ?? ''))"
+                >{{ OVERRIDE_BADGE }}</span>
               </span>
               <!-- 四维：游戏里看不到，和出怪卡同一套 2×2 小格（宽的时候自动铺四列） -->
               <span v-if="runBossEnemyId" class="st-boss-stats">
@@ -5420,6 +5066,11 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
                   <b class="st-boss-name">{{ hiddenBossId ? bossName(hiddenBossId) : "？？？" }}</b>
                   <span class="st-boss-meta">{{ HIDDEN_BOSS_LABEL }}</span>
                 </span>
+                <span
+                  v-if="hiddenBossEnemyId && cardOverrideOf(hiddenBossEnemyId)"
+                  class="st-ov"
+                  :title="overrideTipText(cardOverrideOf(hiddenBossEnemyId ?? ''))"
+                >{{ OVERRIDE_BADGE }}</span>
               </span>
               <span v-if="hiddenBossEnemyId" class="st-boss-stats">
                 <span v-for="s in statCellsOf(hiddenBossEnemyId)" :key="s.k" class="st-stat" :title="s.tip">
@@ -5575,6 +5226,12 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
                       <template v-if="flyOf(c.id) === true"> · 飞行</template>
                     </span>
                   </span>
+                  <!-- 白值被关卡 / 模式覆盖过（ADR-0205）：卡上标一枚「覆盖」，悬停写清哪一格与出处 -->
+                  <span
+                    v-if="cardOverrideOf(c.id)"
+                    class="st-ov"
+                    :title="overrideTipText(cardOverrideOf(c.id))"
+                  >{{ OVERRIDE_BADGE }}</span>
                   <b class="st-count" :class="{ live: c.src === 'live' }" :title="countSourceOf(c)">
                     ×{{ c.count }}
                   </b>
@@ -5904,13 +5561,22 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
                 }}</b>
                 <span class="bd-pct">{{ r.pct.toFixed(1) }}%</span>
               </div>
+              <p v-if="bossHpDonePct !== null" class="bd-note" :title="bossHpDoneTip">
+                领袖血条 · 已打 {{ bossHpDonePct.toFixed(1) }}%
+              </p>
+              <p v-if="bossHitMine > 0" class="bd-note" :title="bossHitTip">
+                上行 · 我方对领袖 {{ compactStat(bossHitMine) }}
+              </p>
+              <p v-if="bossServerMine > 0" class="bd-note" :title="bossServerTip">
+                服务端 · 我方对领袖 {{ compactStat(bossServerMine) }}
+              </p>
             </template>
 
             <!-- 下半：我方每名干员的总输出（含小怪） -->
             <template v-if="liveOutputRows.length && !inHelpBattle">
-              <p class="bd-sub">
+              <p class="bd-sub" :title="outputScopeTip">
                 我方 {{ liveOutputRows.length }} 名 ·
-                {{ liveMetric === "dps" ? "总 DPS" : "合计" }}
+                {{ liveOutputLabel }}
                 {{
                   liveMetric === "dps"
                     ? liveBattleSecs > 0
@@ -5921,7 +5587,7 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
               </p>
               <div
                 v-for="r in liveOutputRows"
-                :key="r.charId"
+                :key="r.key ?? r.charId"
                 class="bd-row"
                 :class="{ top: r.rank <= 3 }"
                 :title="r.tip"
@@ -5940,7 +5606,6 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
                 <span class="bd-name">
                   {{ r.name }}
                   <em v-if="r.copies > 1">×{{ r.copies }}</em>
-                  <em v-else-if="r.ally" class="bd-ally">联防</em>
                 </span>
                 <b class="bd-dmg">{{
                   liveMetric === "dps"
@@ -6010,6 +5675,9 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
                      （远程带半径），不再写「本回合额外」—— 那句话在悬停里（`o.title`）仍写着。 -->
                 <span class="st-meta">{{ attackStyleTextOf(o.enemyId) }}</span>
               </span>
+              <span v-if="o.override" class="st-ov" :title="overrideTipText(o.override)">{{
+                OVERRIDE_BADGE
+              }}</span>
               <b v-if="o.count > 1" class="st-count">×{{ o.count }}</b>
               <!-- 悬赏里的**飞行怪**也要能「上屏」：和出怪卡同一枚 chip（ADR-0071） -->
               <span
@@ -6080,6 +5748,9 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
                   <span class="st-name">{{ o.entry.enemyName || o.entry.title }}</span>
                   <span class="st-meta">已选 · {{ bountyRoundsText(o.entry) }}</span>
                 </span>
+                <span v-if="o.override" class="st-ov" :title="overrideTipText(o.override)">{{
+                  OVERRIDE_BADGE
+                }}</span>
                 <span
                   role="button"
                   tabindex="0"
@@ -6128,6 +5799,9 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
                   <span class="st-name">{{ o.entry.enemyName }}</span>
                   <span class="st-meta">{{ bountyRoundsText(o.entry) }}</span>
                 </span>
+                <span v-if="o.override" class="st-ov" :title="overrideTipText(o.override)">{{
+                  OVERRIDE_BADGE
+                }}</span>
                 <!-- 悬赏候选里的飞行怪：直接把入场路线画到游戏画面上（与出怪卡同一枚 chip） -->
                 <span
                   role="button"
@@ -6400,7 +6074,15 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
                 >
                   <span class="rec-boss-rank">
                     我方 {{ bossOutputByRound.get(g.round)?.chars.length }} 名 ·
-                    {{ bossMetric === "dps" ? "总 DPS" : "总输出" }}（含小怪）
+                    {{
+                      bossMetric === "dps"
+                        ? recOutputBoss
+                          ? "对领袖 DPS"
+                          : "总 DPS"
+                        : recOutputBoss
+                          ? "对领袖"
+                          : "总输出"
+                    }}{{ recOutputBoss ? "" : "（含小怪）" }}
                     {{
                       bossMetric === "dps"
                         ? g.battleSecs
@@ -6413,7 +6095,7 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
                   </span>
                   <span
                     v-for="c in bossOutputByRound.get(g.round)?.chars ?? []"
-                    :key="`${g.round}-${c.charId}`"
+                    :key="`${g.round}-${c.key}`"
                     class="rec-bd-item"
                     :title="c.tip"
                   >
@@ -6841,6 +6523,7 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
             :round="detailFrom === 'card' ? run.round : null"
             :scale="detailFrom === 'card' ? roundScale : null"
             :blood="detailFrom === 'card' ? bossBloodOf(detail.id) : null"
+            :override="detailFrom === 'card' ? overrideAt(detail.id, run.round) : null"
             :garrison="garrisonOf(detail.id)"
             @select="(id) => openDetail(id, 'dex')"
           />
@@ -7081,6 +6764,23 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
                 @change="toggleLiveCardFolded(c.id)"
               />
               默认折叠
+            </label>
+          </div>
+        </div>
+
+        <div class="set-group">
+          <p class="set-group-h">对局记录</p>
+          <div class="set-row">
+            <span class="set-k">我方输出</span>
+            <span class="grow" />
+            <label class="set-tgl">
+              <input
+                type="checkbox"
+                :checked="config.recordOutputTotal === true"
+                title="默认只显示对领袖伤害（上行逐击）；勾上则显示客户端统计的总输出（含小怪）"
+                @change="toggleRecordOutput"
+              />
+              含小怪
             </label>
           </div>
         </div>
@@ -7819,6 +7519,18 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+/* 关卡 / 模式覆盖过白值（ADR-0205）：卡面上那枚「覆盖」小标 ——
+   金框小字，和 `×N` 同一行；悬停写清覆盖了哪一格、来自哪个关卡 */
+.st-ov {
+  flex: none;
+  align-self: center;
+  padding: 0 2px;
+  border: 1px solid rgba(242, 182, 46, 0.55);
+  color: var(--ak-gold);
+  font-size: 8px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
 /* 卡上的 ×N（公式算不出来时 `.live` 退回内存实测，颜色压暗） */
 .st-count {
   flex: none;
@@ -7938,6 +7650,14 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
   font-weight: 600;
   letter-spacing: 0.02em;
 }
+/* 榜单下面那行「领袖血条 · 已打 X%」（ADR-0204）：比小标题再淡一点，不抢干员行 */
+.bd-note {
+  margin: 1px 0 2px 13px;
+  color: var(--ak-dim-2);
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.8;
+}
 /* 输出卡两档视图切换（ADR-0161 / 0179）：**按钮在块头**（`st-seg-btn`），正文不再占一行；
    游戏时长也不上屏（DPS 的分母只在悬停里说明）。 */
 .bd-row {
@@ -7994,10 +7714,6 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
   font-style: normal;
   font-size: 8.5px;
   color: var(--ak-dim-2);
-}
-/* 联防过来的队友干员（实际在这一场里作战，但不在你的布阵里） */
-.bd-name em.bd-ally {
-  color: var(--ak-gold);
 }
 .bd-row.self .bd-name {
   color: var(--ak-gold-hi);

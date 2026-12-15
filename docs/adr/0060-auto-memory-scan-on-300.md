@@ -2,6 +2,8 @@
 
 > **决定**：去掉「启动 / 扫描中」按钮，内存扫描由 Rust 侧编排线程 `netsniff::spawn_auto` 依据采集端写出的 `scene.json` / `ended.json` 自动开关；新一局按 `stageSeed` 去重并 `force = true` 全扫，结束信号后等 15 s 再停，停之前复核内存状态。
 
+> **注（2026-12-15，ADR-0213）**：`AUTO_DONE` 已删；`Poll::Done` 现在由 worker 返回 `WorkerEnd::Done(DoneKind::Settled)`，线程外层应用 `snapshot::finished` 一次。自动编排线程的判断不变。
+
 ## 1. 需求
 
 HUD 打开后，抓到新对局的 `300` 包自动开启内存扫描，对局结束自动关闭，不再保留手动按钮。
@@ -89,7 +91,7 @@ if !netsniff::stats().last_error.is_empty() && !memrounds::snapshot_now().runnin
 | **采集端**（治本，`scripts/net_capture.py`） | FIN/RST 只记**候选**（`_note_fin`），判决交给 `_ended_watcher`：FIN 之后 **45 s**（`FIN_GRACE_SECS`）内没有新 payload 才算结束；期间新包一到就把候选撤掉（重连不误判）。兜底仍是 120 s 无任何 6101 包。判结束必须写原因 `_mark_ended(reason)` |
 | **编排线程**（兜底） | `Stop` 之前**复核内存**：`decide(.., mem_state)` —— 只要 `LiveStatus.state` 还在备战 / 作战 / 首领战（`still_in_match`），就返回 `IgnoreEnded`：撤掉这次候选、15 s 后再看，日志 5 分钟最多一条 |
 
-两层都要：协议里没有「对局结束」这条消息，采集端只能推断；内存直读 `SceneStateData.state` 是「对局还在不在」最硬的证据，但它也可能跟丢（对象重建时「根对象没了」一下，1.7 s 后自愈），所以采集端那条也不能太激进。
+两层都要：协议里没有「对局结束」这条消息，采集端只能推断；内存直读 `状态头对象.state` 是「对局还在不在」最硬的证据，但它也可能跟丢（对象重建时「根对象没了」一下，1.7 s 后自愈），所以采集端那条也不能太激进。
 
 诊断落盘：`netsniff/events.log`。采集端是 `CREATE_NO_WINDOW` 拉起的，stdout 直接丢弃 ——「300 解码失败 / 判本局结束（原因）/ FIN 之后重连撤销 / 采集端起不来」全部写进去。
 
@@ -141,7 +143,7 @@ if !netsniff::stats().last_error.is_empty() && !memrounds::snapshot_now().runnin
 | `pnpm verify` | 全绿（含 4 条新增断言：自动编排 / FIN 候选 / 健壮性 / 文档一致性） |
 | `verify_launch` / `verify_web_preview` / `verify_panel` / `verify_pet_menu` / `verify_assets` | 全绿（含 IPC 命令面 59 → 65、假后端登记 `net_*` 与 `enemy_stats_*`） |
 
-编排链路用真进程 + 手写 `scene.json` / `ended.json` 验过（文件在 `%APPDATA%\com.arknights.garrison\netsniff\`）：写 `scene.json`（seed `999111`）→ 自动开启并真在扫（`扫描：rows=121 @0x40A0B0300 scene=true status=true root=true`）；删 `scene.json` + 写 `ended.json` → 宽限 15 s 后停；同 seed 再写一次 → 只出现一条「已开启」，不重扫。端到端（真对局的 `300` 由采集端解出）未做，见 §6。
+编排链路用真进程 + 手写 `scene.json` / `ended.json` 验过（文件在 `%APPDATA%\com.arknights.garrison\netsniff\`）：写 `scene.json`（seed `999111`）→ 自动开启并真在扫（`扫描：rows=121 scene=true status=true root=true`）；删 `scene.json` + 写 `ended.json` → 宽限 15 s 后停；同 seed 再写一次 → 只出现一条「已开启」，不重扫。端到端（真对局的 `300` 由采集端解出）未做，见 §6。
 
 ## 6. 未定
 
@@ -149,7 +151,7 @@ if !netsniff::stats().last_error.is_empty() && !memrounds::snapshot_now().runnin
 2. **`AUTO_SEED` 只活在进程内**：app 重启后 `scene.json` 还在，会**再开一次扫**（重启后内存缓存本来就没了，这是想要的），意味着「重启一次 app = 重扫一次 5 GB」，没做跨进程去重。
 3. **没提权时不会重试**：自动开扫失败（`phase = error`）后，用户去设置里提权、再回到游戏，这一局不会自动重开 —— 得等下一局。没做「提权后自动补开」。
 4. **抓包端是 Python，发布时要处理运行时**。三条路：PyInstaller（+10~15 MB）/ 内嵌 embeddable Python（+10 MB）/ 把「Rust 收不到下行包」查清楚后回到纯 Rust。**没定之前，§3.5 的退化路径是必需的。**
-5. **`300.round` 没接进阶段栏**：`NetScene` 里有 `state` / `round`，前端一处都没用（阶段仍只认内存 `SceneStateData`）。
+5. **`300.round` 没接进阶段栏**：`NetScene` 里有 `state` / `round`，前端一处都没用（阶段仍只认内存 `状态头对象`）。
 
 ## 7. 只读边界
 

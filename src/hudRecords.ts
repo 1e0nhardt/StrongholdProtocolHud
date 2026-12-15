@@ -3,9 +3,9 @@
  *
  * 三件事全在这儿定，界面只管画：
  *   ① **谁排第一** —— 自己（`selfIndex`）永远第一，其余按序号；
- *   ② **id → 人话** —— 棋子 id 查 `autochess_chesses.json`（名字 / 干员 / 等阶 → 头像）、
- *      盟约 id 查 `autochess_bonds.json`（名字 / 字形）、策略 `band_*` 查 `autochess_bands.json`
- *      （名字 / 总生命 / 效果）、漏怪 id 查敌人图鉴（名字）；
+ *   ② **id → 人话** —— 棋子（含自选位 DIY）由传入的 `ChessResolver` 查（ADR-0211：
+ *      名字 / 干员 / 等阶 → 头像）、盟约 id 查 `autochess_bonds.json`（名字 / 字形）、
+ *      策略 `band_*` 查 `autochess_bands.json`（名字 / 总生命 / 效果）、漏怪 id 查敌人图鉴（名字）；
  *   ③ **缺数据就说缺** —— 查不到的一律给 `null` / 原 id，绝不编一个名字出来
  *      （HUD 全线都是这个口径：宁可不画，不许假装）。
  *
@@ -22,6 +22,7 @@ import type {
   RecEscape,
   Records,
 } from "./liveRounds";
+import type { ChessResolver } from "./chessIdentity";
 /** 一枚棋子的展示行 */
 export interface RecChessView {
   id: string;
@@ -335,29 +336,16 @@ export interface RecPlayerView {
   offlineAt?: number;
 }
 
-/** id → 人话 的查表口子（界面把四个数据源塞进来，内核不碰 fetch） */
+/**
+ * id → 人话 的查表口子（界面把数据源塞进来，内核不碰 fetch）。
+ * **不含棋子身份**：棋子的名字 / 干员 / 等阶 / 道具位走传入的 `ChessResolver`（ADR-0211）。
+ */
 export interface RecLook {
-  chess: (id: string) => {
-    charId: string | null;
-    name: string;
-    tier: number;
-    /** 道具（装备 / 法术棋子）：查表那边来自 `trapChesses`；不填按内存的 `kind` 判 */
-    item?: boolean;
-    /** 精锐态（`CharChess.isGolden`；缺省 = 不画金框） */
-    golden?: boolean;
-  } | null;
   /**
    * **这枚棋子属于哪些盟约**（`CharChess.bondIds`）。只用于悬停里写「谁撑起了这条盟约」；
    * 不给这个口子（验证脚本 / 老调用）时悬停只写人数，不编名字。
    */
   bondsOfChess?: (id: string) => readonly string[];
-  /**
-   * **干员 id → 名字**（`char_1035_wisdel` → 「维什戴尔」）。
-   *
-   * 只给**自选（DIY）棋子**用：它们在静态数据里 `charId` 是空的，要靠抓包那份 `diy` 映射
-   * 补出真实干员，名字再从这张表查（ADR-0115）。不给这个口子时自选位就画裸 id。
-   */
-  charName?: (charId: string) => string | null;
   bond: (id: string) => { name: string; iconId: string | null } | null;
   /**
    * **数字盟约 id → 字符串 bondId**（`autochess_bonds.json` 的 `identifier → bondId`）。
@@ -386,7 +374,6 @@ export interface RecLook {
 
 /** 没有记录的查表口子（验证脚本 / 空态用） */
 export const EMPTY_LOOK: RecLook = {
-  chess: () => null,
   bond: () => null,
   bondIdent: () => null,
   band: () => null,
@@ -421,59 +408,25 @@ export function selfIndexOf(records: Records | null, live: LiveRounds | null): n
 }
 
 /**
- * 谁来把**自选（DIY）棋子**落到真实干员上（ADR-0115）。
- *
- * 静态数据里自选棋子是空壳（`charId` / `charName` 都空，数据侧还专门把 `DIY` 从棋子图鉴里跳过）；
- * 抓包 `300` 的 squad 里有「这一位把哪个干员放进了第几号自选位」，而且**每人一份** ——
- * 同一局里 P1 的自选 2 号与 P2 的自选 2 号可以是两个干员。所以查表要带上**这位玩家**的映射。
- *
- * `_b`（精锐）在 squad 里没有对应条目 → 去掉 `_[ab]` 的基名再对一次。
+ * 一枚棋子 → 展示行。`owner` 是这位玩家的序号：自选（DIY）棋子的真实干员按玩家查
+ * （`ChessResolver.chessById(id, owner)`，ADR-0115 / ADR-0211）。
  */
-function diyLook(look: RecLook, diy: ReadonlyMap<string, string> | undefined): RecLook {
-  if (!diy || !diy.size) return look;
-  // `diy` 的键是 squad 里的原 id（`chess_char_5_diy4_a`）。精锐（`_b`）在 squad 里没有对应条目，
-  // 按去掉 `_[ab]` 的基名再对一次，也兼容「键本身就是基名」的表。
-  const resolve = (id: string): string | null => {
-    const direct = diy.get(id);
-    if (direct) return direct;
-    const base = id.replace(/_[ab]$/, "");
-    return diy.get(base) ?? diy.get(`${base}_a`) ?? null;
-  };
-  return {
-    ...look,
-    chess: (id) => {
-      const hit = look.chess(id);
-      // 已经有干员的（普通棋子 / 道具）一律以静态数据为准，只有空壳才用这份映射
-      if (hit?.charId) return hit;
-      const charId = resolve(id);
-      if (!charId) return hit;
-      return {
-        charId,
-        name: look.charName?.(charId) ?? charId,
-        tier: hit?.tier ?? 0,
-        item: hit?.item ?? false,
-        golden: hit?.golden ?? false,
-      };
-    },
-  };
-}
-
-function chessView(c: RecChess, look: RecLook): RecChessView {
-  const hit = look.chess(c.id);
+function chessView(c: RecChess, resolver: ChessResolver, owner: number): RecChessView {
+  const hit = resolver.chessById(c.id, owner);
   return {
     id: c.id,
-    name: hit?.name || c.id,
-    charId: hit?.charId ?? null,
-    tier: hit?.tier ?? 0,
+    name: hit.name || c.id,
+    charId: hit.charId ?? null,
+    tier: hit.tier ?? 0,
     pos: c.pos,
     posKnown: c.posKnown === true,
     kind: c.kind,
     // 道具的判据以**内存的槽位**为准（1 装备 / 2 法术），数据表只用来兜底：
     // 数据里 `trapChesses` 全是 EQUIP，光看 `itemType` 分不出法术。
-    item: (hit?.item ?? false) || c.kind === 1 || c.kind === 2,
-    golden: hit?.golden ?? false,
+    item: hit.item || c.kind === 1 || c.kind === 2,
+    golden: hit.golden ?? false,
     carrier: c.carrier ?? 0,
-    carrierName: c.carrierId ? look.chess(c.carrierId)?.name ?? c.carrierId : null,
+    carrierName: c.carrierId ? resolver.chessById(c.carrierId, owner).name || c.carrierId : null,
     inst: c.inst,
   };
 }
@@ -603,7 +556,7 @@ export function fieldGroupsOf(field: readonly RecChessView[]): {
  * 「激活」= **在场人数达到该盟约的 `activeCount`**，也就是客户端 `0x1C`（`RecBond.chars`，
  * 界面上的亮色 `met`）。这个布尔是游戏自己算的：和 `autochess_bonds.json` 的
  * `activeConditionTemplate` 逐条对过 100% 一致（含 `count_threshold_downward` 的「独行 1 人」）。
- * 客户端 `0x20` 在 11-24 构建里是**持久层数**（`stackPersistCnt`），不是激活布尔（ADR-0151 §9）。
+ * 客户端 `0x20` 在 11-24 构建里是**持久层数**（`stackPersistCnt`），不是激活布尔（ADR-0151 §3）。
  *
  * 层数每回合会涨，所以同一段内不同回合行的先后会变 —— 这是按层数排的必然结果，
  * 换来的是「这会儿谁叠得最高」一眼看得见。
@@ -666,7 +619,7 @@ export function membersByBond(
  * 这是游戏自己算的达标布尔，和 `autochess_bonds.json` 的 `activeConditionTemplate` / `activeCount`
  * 逐条对过 **100% 一致**（2330 条，含 `count_threshold_downward`：独行 1 人才算激活、2 人失效）。
  *
- * 客户端 `0x20` 在 11-24 构建里是**持久层数**（`stackPersistCnt`），不再是激活布尔（ADR-0151 §9）；
+ * 客户端 `0x20` 在 11-24 构建里是**持久层数**（`stackPersistCnt`），不再是激活布尔（ADR-0151 §3）；
  * 服务端 `Records.bondLayers[].active` 与它同一套达标口径，但 `bondLayers` 老存档 / 没扫到时没有，
  * 客户端 `chars` 每拍都在，所以统一用 `chars`。
  */
@@ -908,18 +861,16 @@ export function bandAtRoundOf(view: RecPlayerView, round: number): RecBandView |
  */
 export function playerViewsOf(
   records: Records | null,
+  /** 棋子身份（静态表 + 每玩家 DIY）：按 `p.index` 解析（ADR-0115 / ADR-0211） */
+  resolver: ChessResolver,
   look: RecLook = EMPTY_LOOK,
   selfIndex = 0,
-  /** 每人一份「自选棋子 → 真实干员」（ADR-0115；缺省 = 自选位画裸 id） */
-  diy?: ReadonlyMap<number, ReadonlyMap<string, string>>,
 ): RecPlayerView[] {
   if (!records) return [];
   const self = selfIndex > 0 ? selfIndex : records.selfIndex;
   const rows = records.players
     .filter((p) => p.index > 0)
     .map<RecPlayerView>((p) => {
-      /** 这一位自己的查表口子：普通棋子一样，**自选位**按他的映射落到真实干员 */
-      const myLook = diyLook(look, diy?.get(p.index));
       const escaped = [...p.escaped].sort((a, b) => a.round - b.round);
       const bandPoints = bandPointsOf(p.bands, p.band, look);
       // **卡片头永远是初始策略**（开局选的那条；追随者们就是它自己）。局中换成的策略只记在
@@ -928,7 +879,7 @@ export function playerViewsOf(
       const latest = bandPoints[bandPoints.length - 1] ?? null;
       const headerBandId = p.band ?? latest?.band ?? null;
       const headerHit = headerBandId ? look.band(headerBandId) : null;
-      const nowChess = orderChess(p.chess.map((c) => chessView(c, myLook)));
+      const nowChess = orderChess(p.chess.map((c) => chessView(c, resolver, p.index)));
       const nowSplit = splitChess(nowChess);
       // 掉线后的回合行不画：Rust 侧已经不再把**冻结的旧布阵**写进新回合（P2 第 9 回合退 →
       // 卡停在 R9）；这里再兜一层（老存档 / 边界情况）：离线的人只留掉线那一回合及之前，
@@ -957,7 +908,7 @@ export function playerViewsOf(
           return r.chess.length > 0;
         })
         .map((r) => {
-          const all = orderChess(r.chess.map((c) => chessView(c, myLook)));
+          const all = orderChess(r.chess.map((c) => chessView(c, resolver, p.index)));
           const { field, bench } = splitChess(all);
           return {
             round: r.round,

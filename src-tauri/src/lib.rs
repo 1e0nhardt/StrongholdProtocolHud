@@ -12,10 +12,13 @@ mod config;
 mod history;
 mod hud;
 mod instance;
+mod memread;
 mod memrounds;
 mod netsniff;
 mod overlay;
+mod settlement;
 mod shot;
+mod snapshot;
 mod tray;
 mod win;
 
@@ -394,11 +397,6 @@ fn dump_live_check() -> String {
 #[tauri::command]
 fn dump_data_center() -> String {
     memrounds::dump_data_center()
-}
-
-#[tauri::command]
-fn dump_round_rows() -> String {
-    memrounds::dump_round_rows()
 }
 
 #[tauri::command]
@@ -905,9 +903,6 @@ pub fn run() {
             // 相机档位（覆盖层按相位挑机位单应用）：独立线程，**不依赖** `300` 触发的内存扫描
             // —— 单人局没有 `300`、HUD 中途启动时扫描也不会跑（ADR-0082）
             memrounds::spawn_camera_probe(app.handle().clone());
-            // 奖杯：独立线程读 `PlayerData → autochessPerm.seasons` 的赛季总奖杯；
-            // 对局开始 / 结算各取一次快照，差值就是本局获得（不依赖结算界面）。
-            memrounds::spawn_trophy_probe(app.handle().clone());
             // 敌人四维：**发行版也自动采**（写 `%APPDATA%\...\enemy-stats\match-<seed>.jsonl` 供对表；
             // 上屏的括号仍只在 DEV，见 ADR-0058 / ADR-0041 §10）。线程空闲时只 sleep，不扫堆。
             memrounds::enemy_stats_start(app.handle().clone());
@@ -960,7 +955,6 @@ pub fn run() {
             enemy_stats_stop,
             dump_live_check,
             dump_data_center,
-            dump_round_rows,
             dump_rt_players,
             prep_bonds_probe,
             exit_app,

@@ -130,6 +130,12 @@ export interface LivePlayer {
   connect: boolean;
   /** `AutoChessPlayerGameStateType` */
   state: number;
+  /**
+   * **服务端统计的「玩家对领袖伤害」**（`AutoChessBattlePlayerRuntimeInfo.bossDamage`）。
+   *
+   * 服务端自己给每位玩家算的总伤害 —— 比榜单前三全，比客户端表准（ADR-0204 §16）。
+   */
+  bossDamage?: number;
 }
 
 /** 一局对局当下的战场状态（`AutoChessBattleSceneStatus`）。 */
@@ -171,6 +177,20 @@ export interface LiveStatus {
   bossTotal?: number;
   /** 领袖的**总生命**（本回合见到的 `BossBattleData.bossHp` 最大值；0 = 没读到） */
   bossHp?: number;
+  /**
+   * **领袖血条的剩余比例**（`BossBattleRoundStatus.bossHpRatio`，0~1；`-1`/缺省 = 没读到）。
+   *
+   * 服务端同步下来的那一格，和 `bossDamage` 每行百分比同一个分母 —— 但它**不分谁打的**，
+   * 只说明「一共打掉了多少」（ADR-0204 §4）。
+   */
+  bossHpRatio?: number;
+  /**
+   * **上行算出来的「每棋子对领袖伤害」**（ADR-0204 §9；协议 `341` 里 `operate == 3` 的那些）。
+   *
+   * 与 `bossDamage`（榜单前三）互补：这份**不截断**，`inst` 能落到具体棋子，`bySrc` 还能把
+   * 「没有施放者的伤害」单独拎出来。空 = 这一回合没收到。
+   */
+  bossHits?: LiveBossHit[];
   /**
    * **每位玩家**对领袖造成的伤害（`ScenePlayerData.bossDamageRatio`，ADR-0116 §4）。
    *
@@ -235,6 +255,11 @@ export interface LiveCharOutput {
    * 空 = 这一拍没读到；只进悬停与落盘，不进卡片正文。
    */
   byType?: number[];
+  /**
+   * **其中来自召唤物 / 装置的伤害**（ADR-0203）：`damage` 里已经并进来的那部分。
+   * 0 / 缺省 = 这名干员这一场没有召唤物、装置参与。
+   */
+  summon?: number;
 }
 
 /** 一次伤害聚合：某干员打某敌人的累计（`LogItem` 的 `MODIFY_HP` 事件）。 */
@@ -263,6 +288,30 @@ export interface LiveBossDamageRow {
   chess: number;
   /** 对领袖造成的伤害（累计） */
   damage: number;
+}
+
+/**
+ * **一次「对领袖的伤害」按棋子聚合**（ADR-0204 §9，上行协议 `341` 里 `operate == 3`）。
+ *
+ * `inst` 与布阵里的 `chess[].inst` 同一套编号；`bySrc` 是
+ * `[UNKNOWN, CHAR, TRAP, NOSOURCE_CHAR]` 四种来源的伤害分桶 —— `NOSOURCE_CHAR` 就是
+ * 「没有施放者」的那部分（客户端不写进 `charAdvancedStats` 的那类）。
+ */
+export interface LiveBossHit {
+  /** 打出这一击的玩家（1~4） */
+  player: number;
+  /** 棋子实例号（布阵 `chess[].inst`） */
+  inst: number;
+  /** 对领袖的累计伤害 */
+  damage: number;
+  /** 命中次数 */
+  hits: number;
+  /** 单次最大的一击 */
+  maxHit?: number;
+  /** 每击伤害直方图（16 桶，边界见 Rust `netsniff::HIT_EDGES`） */
+  buckets?: number[];
+  /** 按来源分桶：`[UNKNOWN, CHAR, TRAP, NOSOURCE_CHAR]` */
+  bySrc: number[];
 }
 
 /**
@@ -662,7 +711,7 @@ export interface RecChess {
  *
  * ⚠️ `stack` 这个键名是老口径的遗留：它装的是**人数**，不是层数（ADR-0047 §3.3）。
  * 层数以服务端 `Records.bondLayers` 为准；11-24 构建起客户端镜像也带层数
- * （`persist` / `tmp` / `total`，见 ADR-0151 §9），只作兜底。
+ * （`persist` / `tmp` / `total`，见 ADR-0151 §3），只作兜底。
  */
 export interface RecBond {
   id: string;
@@ -818,7 +867,7 @@ export interface MatchSettle {
 export interface Records {
   /** 「自己」是 4 人里的哪一个（0 = 还没读到） */
   selfIndex: number;
-  /** 本局获得的奖杯（赛季总奖杯结算前后差值，ADR-0164；老存档没有） */
+  /** 本局获得的奖杯（按对局结束状态查表推断，ADR-0206；老存档没有） */
   trophy?: number;
   /** 本局怎么结束的（ADR-0174；老存档 / 中途退出没有） */
   settle?: MatchSettle | null;
@@ -856,6 +905,13 @@ export interface Records {
   bossDamage?: RecBossDamage[];
   /** **首领回合的领袖总生命**（`bossDamage` 的百分比分母）。 */
   bossHp?: RecBossHp[];
+  /**
+   * **首领回合「每棋子实例」的对领袖伤害**（`Records.bossHits`，ADR-0204 §17）。
+   *
+   * 来源是上行 `341` 的逐击累加，**不截断**、能落到具体棋子；记录页「我方输出」默认就显示它。
+   * 老存档没有这一格 → `undefined`，界面回落到 `charOutput`（含小怪的总输出）。
+   */
+  bossHits?: RecBossHit[];
   /**
    * **首领回合每位玩家对领袖造成的伤害**（`Records.bossPlayers`）。
    *
@@ -906,6 +962,8 @@ export interface RecCharOutput {
   maxHit?: number;
   /** 按伤害类型分桶（ADR-0136）：`0 NONE / 1 物理 / 2 法术 / 3 真实 / 4 治疗 / 5 元素`。 */
   byType?: number[];
+  /** 其中来自召唤物 / 装置的伤害（ADR-0203）；老存档没有这一格 */
+  summon?: number;
 }
 
 /** 一次伤害聚合（`Records.damagePairs` 的元素）。 */
@@ -937,6 +995,26 @@ export interface RecBossDamage {
   chess: number;
   /** 对领袖造成的伤害（整回合累计） */
   damage: number;
+}
+
+/**
+ * 首领回合里「某棋子实例」对领袖造成的伤害（`Records.bossHits`，ADR-0204 §17）。
+ *
+ * `inst` 与布阵 `chess[].inst` 同一套编号 —— 记录页用它把对领袖伤害落到具体干员。
+ */
+export interface RecBossHit {
+  /** 第几回合 */
+  round: number;
+  /** 玩家序号（1~4） */
+  player: number;
+  /** 棋子实例号 */
+  inst: number;
+  /** 对领袖的累计伤害 */
+  damage: number;
+  /** 命中次数 */
+  hits: number;
+  /** 单次最高 */
+  maxHit: number;
 }
 
 /** 某个首领回合的领袖总生命（`Records.bossHp` 的元素）。 */

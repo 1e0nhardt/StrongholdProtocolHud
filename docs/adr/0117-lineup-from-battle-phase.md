@@ -32,7 +32,7 @@
 
 - `RecBook` 新增 `board_locked: BTreeSet<(回合, 玩家)>`；换局重建记录本时一起清空。
 - `RecBook::absorb` 保留原签名（测试与老调用方），内部转 `absorb_at(..., state)`；
-  poll 调 `absorb_at` 时把这一拍的 `AutoChessGameStateType` 一起传进去。
+  poll 调 `absorb_at` 时把这一拍的 `游戏阶段枚举` 一起传进去。
 - 写布阵那一段按上表判断：`battle && known` 时 `board_locked.insert(key)`。
 
 ## 4. 边界

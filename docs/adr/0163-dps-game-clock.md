@@ -1,40 +1,32 @@
-# ADR-0163：DPS 与战斗时长改用游戏内钟（`s_fixedPlayTime`）
+# ADR-0163：DPS 与战斗时长改用游戏内钟
 
-> **决定**：每回合另记一份**游戏内时长** `RecRound.gameSecs`，来源是 `BattleController` 的静态字段
-> `s_fixedPlayTime`（32.32 定点，秒）；记录页与实况窗的 DPS 分母、以及「战斗 m:ss」都改用它。
-> `RecRound.battleSecs` 保留为**真实秒**（`m_realPlayTime`），只作诊断，不再进 DPS。
+> **决定**：每回合另记一份**游戏内时长** `RecRound.gameSecs`，来源是游戏自己的游戏内累计钟；记录页与实况窗的 DPS 分母、以及「战斗 m:ss」都改用它。`RecRound.battleSecs` 保留为**真实秒**，只作诊断，不再进 DPS。
 
 ## 1. 为什么改
 
-ADR-0160 把 `m_realPlayTime` 当成了「游戏时钟」，但它累加的是
-`Time.unscaledDeltaTime` —— 这是**真实秒**，不跟倍速走。2026-12-11 01:53 那局实测：
+ADR-0160 把真实秒当成了「游戏时钟」，但它累加的是**真实秒**，不跟倍速走。2026-12-11 01:53 那局实测：
 
-```
+```text
 [battle] R15 结束 倍速档 1 游戏钟 84.27s 实时钟 54.35s 实测倍率 1.55x
 ```
 
-- `m_realPlayTime` = 54.35 s（真实）；
-- `s_fixedPlayTime` = 84.27 s（游戏内，约 1.55 倍）；
+- 真实钟 = 54.35 s；
+- 游戏内钟 = 84.27 s（约 1.55 倍）；
 - 用真实秒当 DPS 分母，Boss 战会**偏高约 1.55 倍**。
 
 ## 2. 游戏内钟
 
-反汇编 11-24 构建：
-
-- `BattleController.Update`（`0x0066BB50`）里 `m_realPlayTime += Time.unscaledDeltaTime`；
-- `get_fixedPlayTime`（`0x00679230`）返回静态字段块 `+0x18` 的 FP；
-- `FP` 是 32.32 定点（`FP.ToFloat` 乘 `2^-32`），所以秒数 = `raw / 2^32`；
-- 静态字段块 = `Il2CppClass* @对象头 → +0xB8（static_fields）`。
+游戏内钟是游戏自己按游戏内时间累计的一份时钟（按定点数换算成秒）。所以：
 
 ```text
-game_secs(round) = 每段取 max(s_fixedPlayTime)，切段规则与 ADR-0162 相同
+game_secs(round) = 每段取 max(游戏内钟)，切段规则与 ADR-0162 相同
 DPS(干员)        = 该场总输出 / game_secs(round)
 ```
 
 ## 3. 同实例跨回合与同回合复位
 
-2026-12-11 01:53 那局整局是**同一个** `BattleController`（`0x43D89D960`）。ADR-0162 只按地址
-分段，导致 R2–R15 的 `battleSecs` 全是 null、R1 一直取全局最大。现在同一实例里再加两条：
+2026-12-11 01:53 那局整局是**同一个**战斗实例。ADR-0162 只按实例分段，导致 R2–R15 的 `battleSecs`
+全是 null、R1 一直取全局最大。现在同一实例里再加两条：
 
 - 回合变了、但旧钟还在涨 → 旧钟尾巴仍归**上一回合**；
 - 钟回落（`t + 0.5 < last` 或 `t < 1.0`）→ 切到新回合；
@@ -51,7 +43,7 @@ DPS(干员)        = 该场总输出 / game_secs(round)
 
 ## 5. 边界
 
-- `s_fixedPlayTime` 读不到（静态字段偏移变化 / 非战斗）→ 记 null，DPS 显示 `—`；
+- 游戏内钟读不到（版本变化 / 非战斗阶段）→ 记 null，DPS 显示 `—`；
 - 老存档不能补 `gameSecs`（没有这一格），只能继续用真实秒；
 - 游戏钟与真实钟理论上同一段；若只读到其中一个，另一个按 0 处理，不拿它俩互相推算。
 
@@ -59,4 +51,4 @@ DPS(干员)        = 该场总输出 / game_secs(round)
 
 `cargo test --lib`：`同一战斗实例跨回合按钟回落切段`、`同一回合钟回落丢掉备战段`
 （真实钟 + 游戏钟一起切）、`每回合商店等级序列化成_camel_case` 断言 `gameSecs`；
-`pnpm verify` 钉住 `game_secs` / `gameSecs` / `s_fixedPlayTime` / DPS 分母。
+`pnpm verify` 钉住 `game_secs` / `gameSecs` / 游戏内钟读取 / DPS 分母。

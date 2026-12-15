@@ -1,6 +1,6 @@
 # ADR-0172：棋子默认档位按玩家 box 初始化（设置页按钮）
 
-> **决定**：设置浮窗新增一组「棋子默认档位」，按钮「初始化」调用新命令 `player_chess_tiers`，只读 `PlayerData.m_charIdInstMap@0x30`，按 `evolvePhase*1000 + level` 落到四行表的 0..3 档；前端用这份结果写满 `config.chessBonus`（未持有 = 0），再走 `save_chess_bonus` 落盘 + 广播。不新增 Tab / 窗口，不改手动逐人选择。
+> **决定**：设置浮窗新增一组「棋子默认档位」，按钮「初始化」调用新命令 `player_chess_tiers`，只读玩家 box 里每名干员的养成状态，按同一套规则落到四行表的 0..3 档；前端用这份结果写满 `config.chessBonus`（未持有 = 0），再走 `save_chess_bonus` 落盘 + 广播。不新增 Tab / 窗口，不改手动逐人选择。
 
 ## 1. 背景
 
@@ -12,18 +12,13 @@
 
 ## 2. 数据链
 
-```text
-PlayerData.m_charIdInstMap@0x30   (Dictionary<string, PlayerCharacter>)
-  → PlayerCharacter.charId@0x18
-  → level@0x20
-  → evolvePhase@0x28
-  → cultivateNum = evolvePhase*1000 + level
-  → 档位：0（<1001）/ 1（<2001）/ 2（<2060）/ 3（>=2060）
-```
+从玩家 box 读出每名干员的等级与精英化阶段，合成一个养成值，按阈值落到 0..3 档：
 
-- `PlayerData` 地址**复用奖杯探针**的 `TROPHY_PLAYER` / `trophy.txt` 缓存与 `locate_player_data`，不另扫一遍堆；
-- 字典布局与 `read_trophy_map` 同一套：`entries@+0x18`、`count@+0x20`、条目 stride `0x18`（key@+8 / value@+0x10）；
-- 只读：`OpenProcess(PROCESS_VM_READ)` + `ReadProcessMemory`，不写游戏内存、不注入、不挂钩子。
+- 档位：0（<1001）/ 1（<2001）/ 2（<2060）/ 3（>=2060）；
+- 玩家数据的定位**复用奖杯探针**的本地缓存，不另外重新定位；读取只有只读操作，不写游戏内存、
+  不注入、不挂钩子。
+
+> 字段读取方式与原始取证在私有取证仓；本仓只保留换算规则与读取边界。
 
 ## 3. 前端行为
 
@@ -36,8 +31,8 @@ PlayerData.m_charIdInstMap@0x30   (Dictionary<string, PlayerCharacter>)
 ## 4. 边界与失败
 
 - 游戏没开 / 没提权：`player_chess_tiers` 返回错误（`没找到 Arknights.exe` / `打不开游戏进程（要提权）`），界面只显示失败，不改 `config.chessBonus`；
-- 还没定位到 `PlayerData`：`没定位到 PlayerData（先等奖杯探针读完 / 进一次游戏）`；
-- `m_charIdInstMap` 布局漂移：读不到 `PlayerCharacter` 时返回错误，不写半份数据；
+- 还没定位到玩家数据：`没定位到玩家数据（先等奖杯探针读完 / 进一次游戏）`；
+- 玩家 box 的读取布局版本变化：读不到干员时返回错误，不写半份数据；
 - 按钮是**显式动作**，不在启动时自动覆盖；用户不点就保持现有 `config.chessBonus` / 缺省 3。
 
 ## 5. 验证

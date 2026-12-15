@@ -1,6 +1,6 @@
 # ADR-0040：认「悬赏决策」那一屏（卡面那段话就是主键）
 
-> **决定**：曾用 HUD 的「识别」按钮对这一屏整帧 OCR、按卡面整句与 135 条载荷对拍认出候选卡，**该做法已由 ADR-0061 取代**——候选改从抓包 `302.specialPreparation` 取，HUD 不再 OCR。匹配口径（整句主键、门槛、几何聚合）与产物 `autochess_bounties.json` 仍然有效，`bountyModel.ts` 的纯内核留给 `verify_hud` / `pnpm bounty:ui`。
+> **决定**：曾用 HUD 的「识别」按钮对这一屏整帧 OCR、按卡面整句与 135 条载荷对拍认出候选卡，**该做法已由 ADR-0061 取代**——候选改从抓包 `302` 的候选段 取，HUD 不再 OCR。匹配口径（整句主键、门槛、几何聚合）与产物 `autochess_bounties.json` 仍然有效，`bountyModel.ts` 的纯内核留给 `verify_hud` / `pnpm bounty:ui`。
 
 状态：**HUD 侧已退役**（ADR-0061）。匹配口径与产物仍在使用。
 
@@ -98,5 +98,5 @@
 
 ## 后果
 
-- HUD 侧不再 OCR 这一屏：候选来自抓包 `302.specialPreparation`（ADR-0061）。本文保留历史决策与仍然有效的匹配口径。
+- HUD 侧不再 OCR 这一屏：候选来自抓包 `302` 的候选段（ADR-0061）。本文保留历史决策与仍然有效的匹配口径。
 - `bountyModel.ts` 的纯内核（整句相似度 + 列 / 行 / 块聚合 + 门槛常量）不再接产品 OCR 链路，只服务 `verify_hud` 与 `pnpm bounty:ui`；`autochess_bounties.json`、第 4 块组件、卡面四维版式继续有效。
