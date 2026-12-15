@@ -60,16 +60,40 @@ export interface BossRoundView {
   battleSecs?: number;
 }
 
-/** 记录页「我方输出」的一行 */
-export interface RecordOutRow {
-  key: string;
-  inst?: number;
-  charId: string;
+/** 伤害构成图上的一条（ADR-0220）：只保留上屏的伤害类型 */
+export interface DmgSlice {
+  /** DamageType 下标：1 物理 / 2 法术 / 3 真实 / 5 元素 */
+  type: number;
+  name: string;
+  /** 原始累计值（显示时取整） */
+  value: number;
+  /** 占这张图表的百分比（分母只含上屏类型） */
+  pct: number;
+}
+
+/** 伤害统计图表悬停需要的最小数据（ADR-0220 / ADR-0221）；记录页与实况输出卡共用 */
+export interface DmgTipData {
   name: string;
   damage: number;
   pct: number;
-  copies: number;
   dps: number;
+  maxHit?: number;
+  /** 伤害构成图：只含上屏类型；空 = 没有可画的构成，保留文本悬停 */
+  dmgSlices: DmgSlice[];
+  /** 构成图的合计（只含上屏类型，不含治疗 / 无类型） */
+  dmgTotal: number;
+  /** 这一回合的战斗时长（秒，ADR-0160） */
+  secs: number;
+  /** 悬停卡底部保留的补充说明（×N / 召唤物 / 原始键 / 命中 / 客户端表） */
+  notes: string[];
+}
+
+/** 记录页「我方输出」的一行 */
+export interface RecordOutRow extends DmgTipData {
+  key: string;
+  inst?: number;
+  charId: string;
+  copies: number;
   summon: number;
   tip: string;
 }
@@ -107,14 +131,10 @@ export interface BossDmgRow {
 }
 
 /** 实况输出卡的一行 */
-export interface LiveOutputRow {
+export interface LiveOutputRow extends DmgTipData {
   key: string;
   charId: string;
-  name: string;
   copies: number;
-  damage: number;
-  pct: number;
-  dps: number;
   summon: number;
   tip: string;
   rank: number;
@@ -157,10 +177,50 @@ function dmgSplitText(byType?: number[]): string {
   return parts.join(" · ");
 }
 
+/**
+ * 悬停图表用的伤害类型条（ADR-0220）：只保留上屏的物理 / 法术 / 真实 / 元素。
+ * 百分比的分母是「上屏类型的合计」，不含治疗与无类型；空数组 = 没有可画的构成。
+ */
+export function dmgSlicesOf(byType?: number[]): DmgSlice[] {
+  const rows: { type: number; value: number }[] = [];
+  for (const i of DMG_TYPE_ON_SCREEN) {
+    const v = byType?.[i] ?? 0;
+    if (!Number.isFinite(v) || v <= 0.5) continue;
+    rows.push({ type: i, value: v });
+  }
+  const total = rows.reduce((n, r) => n + r.value, 0);
+  return rows.map((r) => ({
+    type: r.type,
+    name: DMG_TYPE_NAMES[r.type],
+    value: r.value,
+    pct: total > 0 ? (r.value * 100) / total : 0,
+  }));
+}
+
 /** 拼在悬停末尾的那一段（没有伤害分桶的伤害就什么都不加） */
-function dmgSplitSuffix(byType?: number[]): string {
+function dmgSplitSuffix(byType?: number[], label = "伤害构成"): string {
   const t = dmgSplitText(byType);
-  return t ? ` · 伤害构成 ${t}` : "";
+  // 「伤害构成 物理 …」；带口径括号的标签（ADR-0219）紧贴后面的类型，不再多塞一个空格
+  return t ? ` · ${label}${label.endsWith("）") ? "" : " "}${t}` : "";
+}
+
+/** 对领袖行引用客户端总输出构成时的悬停标签，避免把两个口径当成同一本账（ADR-0219） */
+const CLIENT_DMG_SPLIT_LABEL = "伤害构成（客户端总输出）";
+
+/**
+ * 每回合每干员的**客户端总输出**伤害构成（`Records.charOutput[].byType`，ADR-0136）。
+ * 对领袖逐击（`bossHits`）没有按目标 / 按类型拆的数据；记录页对领袖行悬停里的
+ * 伤害构成只能引用这张总表，并标注「客户端总输出」以免与对领袖合计混为一谈（ADR-0219）。
+ */
+function clientDmgSplitOf(rec: Records | null): Map<string, number[]> {
+  const best = new Map<string, { damage: number; byType: number[] }>();
+  for (const c of rec?.charOutput ?? []) {
+    if (!c.byType?.length) continue;
+    const key = `${c.round}:${c.charId}`;
+    const old = best.get(key);
+    if (!old || c.damage > old.damage) best.set(key, { damage: c.damage, byType: c.byType });
+  }
+  return new Map([...best].map(([k, v]) => [k, v.byType]));
 }
 
 /** 「单次最高」那一段（`CharAdvancedStats.outputDamageRange`，ADR-0146） */
@@ -405,6 +465,7 @@ function recordOutputByRoundOf(
       if (secs && !secsByRound.has(r.round)) secsByRound.set(r.round, secs);
     }
   }
+  const clientSplit = clientDmgSplitOf(rec);
   const byRound = new Map<number, Map<string, Cell>>();
   const put = (
     round: number,
@@ -483,10 +544,12 @@ function recordOutputByRoundOf(
       const m = byRound.get(round) ?? new Map<string, Cell>();
       for (const [inst, it] of byInst) {
         // 上行能分到棋子实例：**一个实例一行**，不再按干员并成一行。
+        // 对领袖逐击没有按伤害类型拆分；悬停里的类型只能引用同一回合该干员的
+        // 客户端总输出分桶，并标源（ADR-0219）。
         m.set(`i${inst}`, {
           damage: it.damage,
           maxHit: it.maxHit,
-          byType: undefined,
+          byType: clientSplit.get(`${round}:${it.key}`),
           summon: 0,
           charId: it.key,
           inst,
@@ -530,6 +593,17 @@ function recordOutputByRoundOf(
         const pct = total > 0 ? (damage * 100) / total : 0;
         // DPS = 这一场的总输出 ÷ 游戏自己的战斗时钟（ADR-0160）；没读到时长就不画
         const dps = secs > 0 ? damage / secs : 0;
+        // 图表悬停（ADR-0220）：只把上屏类型交给界面，治疗 / 无类型不画
+        const slices = dmgSlicesOf(byType);
+        const dmgTotal = slices.reduce((n, s) => n + s.value, 0);
+        const token = tokenRowName(charId);
+        const sm = summon ?? 0;
+        const notes: string[] = [];
+        if (copies > 1) {
+          notes.push(`场上 ${copies} 只，这一行是 ${copies} 只合计（客户端按干员合并）`);
+        }
+        if (token) notes.push(`原始键 ${charId}`);
+        else if (sm > 0.5) notes.push(`含召唤物/装置 ${Math.round(sm).toLocaleString("en-US")}`);
         return {
           key: rowKey,
           inst: cell.inst,
@@ -539,7 +613,7 @@ function recordOutputByRoundOf(
           damage,
           pct,
           dps,
-          summon: summon ?? 0,
+          summon: sm,
           tip:
             // 分母是「我自己这几行」的和（ADR-0145 §4），所以这里写「占我方」，不写「占本场」
             `${name} · ${bossMode ? "对领袖" : "总输出"} ${damage.toLocaleString("en-US")} · 占我方 ${pct.toFixed(1)}%` +
@@ -549,10 +623,15 @@ function recordOutputByRoundOf(
             (copies > 1
               ? ` · 场上 ${copies} 只，这一行是 ${copies} 只合计（客户端按干员合并）`
               : "") +
-            (tokenRowName(charId) ? "" : summonSuffix(summon)) +
-            (tokenRowName(charId) ? ` · 原始键 ${charId}` : "") +
+            (token ? "" : summonSuffix(sm)) +
+            (token ? ` · 原始键 ${charId}` : "") +
             dmgPeakSuffix(maxHit) +
-            dmgSplitSuffix(byType),
+            dmgSplitSuffix(byType, bossMode ? CLIENT_DMG_SPLIT_LABEL : undefined),
+          dmgSlices: slices,
+          dmgTotal,
+          maxHit,
+          secs,
+          notes,
         };
       })
       .sort((a, b) => b.damage - a.damage || a.name.localeCompare(b.name, "zh"));
@@ -812,8 +891,12 @@ export function createOutputProjection(): OutputProjection {
       const secs = battleSecs;
       const total = bossHitMine;
       const table = new Map<string, number>();
+      const split = new Map<string, number[]>();
       for (const c of st?.charOutput ?? []) {
-        if (c.damage > (table.get(c.charId) ?? 0)) table.set(c.charId, c.damage);
+        if (c.damage > (table.get(c.charId) ?? 0)) {
+          table.set(c.charId, c.damage);
+          if (c.byType?.length) split.set(c.charId, c.byType);
+        }
       }
       const selfRows = bossHitRows.filter((r) => r.self);
       // 上行每条带棋子实例号：R14/R15 能分清是哪一只，就按实例各出一行（同名两只各一行）。
@@ -825,6 +908,14 @@ export function createOutputProjection(): OutputProjection {
           const pct = total > 0 ? (damage * 100) / total : 0;
           const dps = secs > 0 ? damage / secs : 0;
           const t = table.get(key) ?? 0;
+          const slices = dmgSlicesOf(split.get(key));
+          const notes: string[] = [];
+          if (r.hits > 0) notes.push(`命中 ${r.hits} 次`);
+          if (t > 0) {
+            notes.push(
+              `客户端表 ${Math.round(t).toLocaleString("en-US")}（打所有敌人，偏低）`,
+            );
+          }
           return {
             key: `${r.player}-${r.inst}`,
             inst: r.inst,
@@ -844,6 +935,11 @@ export function createOutputProjection(): OutputProjection {
               (t > 0
                 ? ` · 客户端表 ${Math.round(t).toLocaleString("en-US")}（打所有敌人，偏低）`
                 : ""),
+            dmgSlices: slices,
+            dmgTotal: slices.reduce((n, s) => n + s.value, 0),
+            maxHit: r.maxHit,
+            secs,
+            notes,
           };
         })
         .sort((a, b) => b.damage - a.damage || a.name.localeCompare(b.name, "zh"))
@@ -894,6 +990,20 @@ export function createOutputProjection(): OutputProjection {
           // DPS = 本场总输出 ÷ 游戏自己的战斗时钟（ADR-0160）；没读到时长就不画
           const dps = secs > 0 ? damage / secs : 0;
           const summon = minion.get(charId) ?? 0;
+          const token = tokenRowName(charId);
+          const slices = dmgSlicesOf(split.get(charId));
+          const notes: string[] = [];
+          if (copies > 1) {
+            notes.push(`场上 ${copies} 只，这一行是 ${copies} 只合计（客户端按干员合并）`);
+          }
+          if (token) notes.push(`原始键 ${charId}`);
+          else if (summon > 0.5) {
+            notes.push(`含召唤物/装置 ${Math.round(summon).toLocaleString("en-US")}`);
+          }
+          const bh = bossHitByChar.get(charId) ?? 0;
+          if (bh > 0.5) {
+            notes.push(`对领袖 ${Math.round(bh).toLocaleString("en-US")}（上行）`);
+          }
           return {
             key: charId,
             charId,
@@ -911,11 +1021,16 @@ export function createOutputProjection(): OutputProjection {
               (copies > 1
                 ? ` · 场上 ${copies} 只，这一行是 ${copies} 只合计（客户端按干员合并）`
                 : "") +
-              (tokenRowName(charId) ? "" : summonSuffix(summon)) +
-              (tokenRowName(charId) ? ` · 原始键 ${charId}` : "") +
+              (token ? "" : summonSuffix(summon)) +
+              (token ? ` · 原始键 ${charId}` : "") +
               dmgPeakSuffix(peakShown.get(charId)) +
               dmgSplitSuffix(split.get(charId)) +
               bossHitSuffix(charId),
+            dmgSlices: slices,
+            dmgTotal: slices.reduce((n, s) => n + s.value, 0),
+            maxHit: peakShown.get(charId),
+            secs,
+            notes,
           };
         })
         .sort((a, b) => b.damage - a.damage || a.name.localeCompare(b.name, "zh"))

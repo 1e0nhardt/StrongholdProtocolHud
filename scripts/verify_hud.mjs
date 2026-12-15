@@ -4037,6 +4037,14 @@ check(
         row.chars[0].copies === 2 &&
         row.chars[0].dps === 10 &&
         row.secs === 10 &&
+        row.chars[0].maxHit === 60 &&
+        row.chars[0].secs === 10 &&
+        row.chars[0].dmgTotal === 107 &&
+        row.chars[0].dmgSlices
+          .map((s) => `${s.type}:${s.name}:${s.value}:${s.pct.toFixed(1)}`)
+          .join(",") === "1:物理:80:74.8,2:法术:20:18.7,5:元素:7:6.5" &&
+        row.chars[0].notes.includes("场上 2 只，这一行是 2 只合计（客户端按干员合并）") &&
+        row.chars[0].notes.includes("含召唤物/装置 10") &&
         /占我方 100\.0%/.test(tip) &&
         /场上 2 只，这一行是 2 只合计（客户端按干员合并）/.test(tip) &&
         /DPS 10（战斗 0:10）/.test(tip) &&
@@ -4061,6 +4069,15 @@ check(
         { round: 14, player: 1, inst: 102, damage: 200, hits: 2, maxHit: 90 },
         { round: 14, player: 2, inst: 201, damage: 999, hits: 1, maxHit: 999 },
       ],
+      charOutput: [
+        {
+          round: 14,
+          charId: "char_a",
+          damage: 800,
+          maxHit: 99,
+          byType: [0, 80, 20, 0, 0, 7],
+        },
+      ],
     });
     const out = createOutputProjection().record({
       records,
@@ -4070,7 +4087,7 @@ check(
     });
     const row = out.byRound.get(14);
     check(
-      "输出投影·记录页：有 bossHits 时默认对领袖，同名多实例一只一行、只算自己（ADR-0204 §17 / §20）",
+      "输出投影·记录页：有 bossHits 时默认对领袖，同名多实例一只一行、只算自己；悬停带总输出伤害构成（ADR-0204 §17 / §20 / ADR-0219）",
       out.bossMode === true &&
         !!row &&
         row.total === 500 &&
@@ -4082,6 +4099,12 @@ check(
         /对领袖 300/.test(row.chars[0].tip) &&
         /占我方 60\.0%/.test(row.chars[0].tip) &&
         /单次最高 120/.test(row.chars[0].tip) &&
+        // 对领袖行没有逐类型数据：引用客户端总输出分桶，并明确标源（ADR-0219）
+        /伤害构成（客户端总输出）物理 80 · 法术 20 · 元素 7/.test(row.chars[0].tip) &&
+        row.chars[0].maxHit === 120 &&
+        row.chars[0].dmgTotal === 107 &&
+        row.chars[0].dmgSlices.map((s) => s.type).join(",") === "1,2,5" &&
+        row.chars[1].dmgSlices.length === 0 &&
         !row.chars.some((c) => c.charId === "char_c"),
     );
 
@@ -4153,7 +4176,7 @@ check(
     }).bossRoundViews;
     const view = views[0];
     check(
-      "输出投影·首领段：榜单前三按伤害取、实例号对上上行、占比按领袖总生命、DPS 用游戏钟（ADR-0160 / ADR-0204）",
+      "输出投影·首领段：榜单前三按伤害取、实例号对上上行、占比按领袖总生命、DPS 用游戏钟；不再带悬停（ADR-0160 / ADR-0204 / ADR-0221）",
       views.length === 1 &&
         view.round === 14 &&
         view.hp === 1000 &&
@@ -4245,7 +4268,7 @@ check(
     const out = p.live({ status, records, self: 1, resolver });
     const rows = out.liveOutputRows;
     check(
-      "输出投影·实况：只留自己的干员（不再画联防行）、×N、DPS 用游戏钟、总计与回合号从快照派生（ADR-0123 / 0136 / 0160 / 0216）",
+      "输出投影·实况：只留自己的干员（不再画联防行）、×N、DPS 用游戏钟、总计与回合号从快照派生；悬停带图表数据（ADR-0123 / 0136 / 0160 / 0216 / 0221）",
       out.bossRound === false &&
         out.bossHitMine === 0 &&
         out.liveBattleSecs === 10 &&
@@ -4257,6 +4280,13 @@ check(
         rows[0].damage === 100 &&
         rows[0].dps === 10 &&
         rows[0].copies === 1 &&
+        rows[0].maxHit === 60 &&
+        rows[0].secs === 10 &&
+        rows[0].dmgTotal === 107 &&
+        rows[0].dmgSlices
+          .map((s) => `${s.type}:${s.value}:${s.pct.toFixed(1)}`)
+          .join(",") === "1:80:74.8,2:20:18.7,5:7:6.5" &&
+        rows[0].notes.includes("含召唤物/装置 10") &&
         out.otherRows === 1 &&
         out.liveOutputTotal === 100 &&
         out.liveOutputTotalDps === 10 &&
@@ -4449,12 +4479,20 @@ check(
         { player: 1, inst: 102, damage: 200, hits: 2, maxHit: 90, bySrc: [0, 200, 0, 0] },
         { player: 2, inst: 201, damage: 999, hits: 1, maxHit: 999, bySrc: [0, 999, 0, 0] },
       ],
-      charOutput: [{ charId: "char_a", damage: 250 }],
+      charOutput: [
+        {
+          charId: "char_a",
+          damage: 250,
+          maxHit: 99,
+          byType: [0, 80, 20, 0, 0, 7],
+          summon: 10,
+        },
+      ],
     });
     const out = createOutputProjection().live({ status, records, self: 1, resolver });
     const rows = out.liveOutputRows;
     check(
-      "输出投影·实况：首领回合用上行行、按实例各一行，榜单前三去重排序、DPS 用游戏钟（ADR-0204 §12 / §15 / §20）",
+      "输出投影·实况：首领回合用上行行、按实例各一行，榜单前三去重排序、DPS 用游戏钟；悬停图表沿用命中 / 客户端表说明（ADR-0204 §12 / §15 / §20 / 0221）",
       out.bossRound === true &&
         out.bossHitMine === 500 &&
         out.bossDmgRows.length === 3 &&
@@ -4472,6 +4510,15 @@ check(
         rows[1].damage === 200 &&
         rows[1].pct === 40 &&
         rows[1].dps === 20 &&
+        rows[0].maxHit === 120 &&
+        rows[0].secs === 10 &&
+        rows[0].dmgTotal === 107 &&
+        rows[0].dmgSlices
+          .map((s) => `${s.type}:${s.value}:${s.pct.toFixed(1)}`)
+          .join(",") === "1:80:74.8,2:20:18.7,5:7:6.5" &&
+        rows[0].notes.includes("命中 3 次") &&
+        rows[0].notes.includes("客户端表 250（打所有敌人，偏低）") &&
+        rows[1].dmgSlices.length === 0 &&
         /对领袖（上行）300 · 占我方对领袖 60\.0%/.test(rows[0].tip) &&
         /命中 3 次 · 单次最高 120/.test(rows[0].tip) &&
         /客户端表 250（打所有敌人，偏低）/.test(rows[0].tip) &&
@@ -5278,10 +5325,39 @@ check(
       /pub by_type: Vec<f32>,/.test(src) &&
       /if rows\.is_empty\(\) \|\| round <= 0 \{\s*\n\s*return;/.test(src) &&
       /by_type: by_type\.clone\(\)/.test(src) &&
-      // 前端：类型 + 悬停后缀口径见输出行为断言；正文（HudApp.vue 模板）里不出现分桶
+      // 前端：类型 + 悬停后缀口径见输出行为断言；图表标签只在 ADR-0220 / 0221 的悬停卡里
       /byType\?: number\[\];/.test(ts) &&
-      (hud.match(/伤害构成/g) ?? []).length === 0 &&
+      /class="dmg-tip"/.test(hud) &&
+      /<span class="rdt-chart-title">伤害构成<\/span>/.test(hud) &&
       /ADR-0136/.test(read("docs/adr", "0136-damage-split-in-hover-and-record.md")),
+  );
+}
+
+// ── 伤害统计图表悬停：记录页 + 实况输出卡（ADR-0220 / ADR-0221）──
+{
+  const hud = read("src", "components", "HudApp.vue");
+  const src = read("src", "hudOutput.ts");
+  check(
+    "伤害悬停 C：记录页与实况输出卡共用 fixed 图表卡；榜单前三不再带悬停（ADR-0220 / ADR-0221）",
+    /const dmgTip = ref/.test(hud) &&
+      /function showDmgTip/.test(hud) &&
+      /class="dmg-tip"/.test(hud) &&
+      /@pointerenter="showDmgTip\(\$event, c, g\.round, recOutputBoss, '占我方'\)"/.test(hud) &&
+      /@pointerleave="hideDmgTip"/.test(hud) &&
+      /:title="c\.dmgSlices\.length \? undefined : c\.tip"/.test(hud) &&
+      /function showLiveDmgTip/.test(hud) &&
+      /@pointerenter="showLiveDmgTip\(\$event, r\)"/.test(hud) &&
+      /:title="r\.dmgSlices\.length \? undefined : r\.tip"/.test(hud) &&
+      /class="rdt-chart-title">伤害构成/.test(hud) &&
+      /\.rdt-track/.test(hud) &&
+      /pointer-events: none;/.test(hud) &&
+      /export function dmgSlicesOf/.test(src) &&
+      /dmgSlicesOf\(split\.get/.test(src) &&
+      /ADR-0220/.test(hud) &&
+      /ADR-0221/.test(hud) &&
+      !/:title="it\.tip"/.test(hud) &&
+      !/占领袖总生命/.test(hud) &&
+      !/占全队伤害/.test(hud),
   );
 }
 

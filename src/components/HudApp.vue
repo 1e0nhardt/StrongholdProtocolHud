@@ -32,7 +32,7 @@ import { ACT3_STAGE_CALIBRATIONS } from "../stageCalibrations";
 import type { RouteOverlayMarker, RouteOverlayPayload, RouteOverlayStroke } from "../api";
 import type { PrepBondEntry, PrepBondProbe } from "../api";
 import type { HudState } from "../api";
-import { battleText, createOutputProjection, recSecs } from "../hudOutput";
+import { battleText, createOutputProjection, recSecs, type DmgTipData } from "../hudOutput";
 import { createChessResolver, type ChessResolver } from "../chessIdentity";
 import { dataApi } from "@kit/data";
 import { config, initConfig, saveConfig } from "../configStore";
@@ -1383,6 +1383,86 @@ function closeHud() {
   void api.closeHud();
 }
 
+// ---- 伤害统计的图表悬停（ADR-0220 / ADR-0221）：记录页与实况输出卡共用 ----
+// 原生 title 画不了图表；换成 fixed 定位的卡片，位置按被悬停的行算、再夹进窗口。
+// 卡片 pointer-events:none，指针不会「进到卡里」；滚动 / 换页 / 缩放窗口就收起。
+interface DmgTipState {
+  row: DmgTipData;
+  round: number;
+  /** 这一行是不是「对领袖」（记录页 / 实况首领回合）；决定来源标签 */
+  boss: boolean;
+  /** 「占我方」/「占本场」/「占我方对领袖」——记录页与实况卡各自的旧口径 */
+  shareLabel: string;
+  anchorLeft: number;
+  anchorTop: number;
+  anchorBottom: number;
+  left: number;
+  top: number;
+  ready: boolean;
+}
+const dmgTip = ref<DmgTipState | null>(null);
+const dmgTipEl = ref<HTMLElement | null>(null);
+
+function hideDmgTip() {
+  dmgTip.value = null;
+}
+
+/** 没有伤害构成的行（榜单前三 / 旧存档）不画图表，继续走原来的 title 文本。 */
+function showDmgTip(
+  ev: PointerEvent | FocusEvent,
+  row: DmgTipData,
+  round: number,
+  boss: boolean,
+  shareLabel: string,
+) {
+  if (!row.dmgSlices.length) {
+    hideDmgTip();
+    return;
+  }
+  const el = ev.currentTarget as HTMLElement | null;
+  if (!el) return;
+  const r = el.getBoundingClientRect();
+  dmgTip.value = {
+    row,
+    round,
+    boss,
+    shareLabel,
+    anchorLeft: r.left,
+    anchorTop: r.top,
+    anchorBottom: r.bottom,
+    left: 0,
+    top: 0,
+    ready: false,
+  };
+  void nextTick(positionDmgTip);
+}
+
+function positionDmgTip() {
+  const tip = dmgTip.value;
+  const el = dmgTipEl.value;
+  if (!tip || !el) return;
+  const gap = 6;
+  const margin = 8;
+  const w = el.offsetWidth;
+  const h = el.offsetHeight;
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const left = Math.max(margin, Math.min(tip.anchorLeft, vw - w - margin));
+  let top = tip.anchorBottom + gap;
+  if (top + h > vh - margin) {
+    const above = tip.anchorTop - h - gap;
+    top = above >= margin ? above : Math.max(margin, vh - h - margin);
+  }
+  dmgTip.value = { ...tip, left, top, ready: true };
+}
+
+/** 单次最高在卡里也留一个破折号；值本身沿用旧口径（只显示 >0.5）。 */
+function dmgPeakText(v?: number): string {
+  return v && Number.isFinite(v) && v > 0.5 ? Math.round(v).toLocaleString("en-US") : "—";
+}
+
+watch([infoTab, recView, histFile], hideDmgTip);
+
 
 onMounted(async () => {
   void refreshWindowState();
@@ -1470,6 +1550,12 @@ onMounted(async () => {
   if (GROUP === "info") {
     document.addEventListener("keydown", onHotkeyKeydown, true);
     unlisteners.push(() => document.removeEventListener("keydown", onHotkeyKeydown, true));
+    window.addEventListener("resize", hideDmgTip);
+    window.addEventListener("scroll", hideDmgTip, true);
+    unlisteners.push(() => {
+      window.removeEventListener("resize", hideDmgTip);
+      window.removeEventListener("scroll", hideDmgTip, true);
+    });
     void refreshHotkeyState();
     void loadVersions();
   }
@@ -2454,6 +2540,19 @@ const liveOutputTotalDps = computed(() => liveProjection.value.liveOutputTotalDp
 const liveOutputRound = computed(() => liveProjection.value.liveOutputRound);
 const liveBattleSecs = computed(() => liveProjection.value.liveBattleSecs);
 
+/** 实况输出卡的图表悬停（ADR-0221）：口径标签按当时的首领回合决定。 */
+function showLiveDmgTip(ev: PointerEvent | FocusEvent, row: DmgTipData) {
+  showDmgTip(
+    ev,
+    row,
+    liveOutputRound.value,
+    bossRound.value,
+    bossRound.value ? "占我方对领袖" : "占本场",
+  );
+}
+// 回合 / 首领口径切换时，输出卡会换内容，悬停卡跟着收起
+watch([liveOutputRound, bossRound], hideDmgTip);
+
 /** 战斗时长 `m:ss` 之外的历史首领段文字（秒，`129秒`） */
 function battleSecsText(secs?: number): string {
   if (!secs || secs <= 0) return "";
@@ -2517,6 +2616,8 @@ const liveOutputLabel = computed(() => {
  * 所以整块输出卡干脆不画 —— 宁可空着，也不给一个会误导人的榜。
  */
 const inHelpBattle = computed(() => live.value?.status?.state === 5);
+// 联防阶段整块输出卡不画，悬停卡也不能留在屏幕上
+watch(inHelpBattle, hideDmgTip);
 
 /**
  * 我方那截的口径说明（ADR-0203）：这张表和上面「对领袖」**不是同一本账**。
@@ -5544,12 +5645,6 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
                 :key="r.key"
                 class="bd-row"
                 :class="{ self: r.self, top: r.rank <= 3 }"
-                :title="`${r.name} · P${r.uid} · 伤害 ${r.damage.toLocaleString('en-US')} · ${
-                  r.ofHp ? '占领袖总生命' : '占全队伤害'
-                } ${r.pct.toFixed(1)}%` +
-                  (r.dps > 0
-                    ? ` · DPS ${Math.round(r.dps).toLocaleString('en-US')}（战斗 ${battleText(liveBattleSecs)}）`
-                    : '')"
               >
                 <span class="bd-rank">{{ r.rank }}</span>
                 <span class="bd-face" :class="{ elite: r.golden }">
@@ -5603,8 +5698,13 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
                 v-for="r in liveOutputRows"
                 :key="r.key ?? r.charId"
                 class="bd-row"
-                :class="{ top: r.rank <= 3 }"
-                :title="r.tip"
+                :class="{ top: r.rank <= 3, 'has-tip': r.dmgSlices.length > 0 }"
+                :title="r.dmgSlices.length ? undefined : r.tip"
+                :tabindex="r.dmgSlices.length ? 0 : undefined"
+                @pointerenter="showLiveDmgTip($event, r)"
+                @pointerleave="hideDmgTip"
+                @focus="showLiveDmgTip($event, r)"
+                @blur="hideDmgTip"
               >
                 <span class="bd-rank">{{ r.rank }}</span>
                 <span class="bd-face">
@@ -6048,13 +6148,6 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
                     v-for="it in g.items"
                     :key="it.key"
                     class="rec-bd-item"
-                    :title="
-                      `${it.name} · P${it.owner} · 伤害 ${it.damage.toLocaleString('en-US')}` +
-                      (it.dps > 0
-                        ? ` · DPS ${Math.round(it.dps).toLocaleString('en-US')}`
-                        : '') +
-                      ` · 占领袖 ${it.pct.toFixed(1)}%`
-                    "
                   >
                     <span class="rec-bd-face" :class="{ elite: it.golden }">
                       <img
@@ -6111,7 +6204,13 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
                     v-for="c in bossOutputByRound.get(g.round)?.chars ?? []"
                     :key="`${g.round}-${c.key}`"
                     class="rec-bd-item"
-                    :title="c.tip"
+                    :class="{ 'has-tip': c.dmgSlices.length > 0 }"
+                    :title="c.dmgSlices.length ? undefined : c.tip"
+                    :tabindex="c.dmgSlices.length ? 0 : undefined"
+                    @pointerenter="showDmgTip($event, c, g.round, recOutputBoss, '占我方')"
+                    @pointerleave="hideDmgTip"
+                    @focus="showDmgTip($event, c, g.round, recOutputBoss, '占我方')"
+                    @blur="hideDmgTip"
                   >
                     <span class="rec-bd-face">
                       <img
@@ -6737,6 +6836,76 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
         </div>
       </div>
     </template>
+
+    <!-- 伤害统计的图表悬停（ADR-0220 / ADR-0221）：记录页与实况输出卡共用；
+         原生 title 画不了图 → fixed 卡，pointer-events:none，窗口内夹紧。 -->
+    <div
+      v-if="dmgTip"
+      ref="dmgTipEl"
+      class="dmg-tip"
+      :class="{ ready: dmgTip.ready }"
+      :style="{ left: `${dmgTip.left}px`, top: `${dmgTip.top}px` }"
+    >
+      <div class="rdt-head">
+        <span class="rdt-name">{{ dmgTip.row.name }}</span>
+        <span class="rdt-spacer" />
+        <span class="rdt-pill">R{{ dmgTip.round }}</span>
+        <span class="rdt-pill mode">{{ dmgTip.boss ? "对领袖" : "总输出" }}</span>
+      </div>
+
+      <div class="rdt-stat-grid">
+        <div>
+          <div class="rdt-label">{{ dmgTip.boss ? "对领袖" : "总输出" }}</div>
+          <div class="rdt-big">
+            {{ Math.round(dmgTip.row.damage).toLocaleString("en-US") }}
+          </div>
+        </div>
+        <div class="rdt-side">
+          <span>{{ dmgTip.shareLabel }} <b>{{ dmgTip.row.pct.toFixed(1) }}%</b></span>
+          <span>
+            DPS
+            <b>{{
+              dmgTip.row.dps > 0
+                ? Math.round(dmgTip.row.dps).toLocaleString("en-US")
+                : "—"
+            }}</b>
+            <template v-if="dmgTip.row.secs > 0">
+              · 战斗 <b>{{ battleText(dmgTip.row.secs) }}</b>
+            </template>
+          </span>
+          <span class="rdt-peak">单次最高 <b>{{ dmgPeakText(dmgTip.row.maxHit) }}</b></span>
+        </div>
+      </div>
+
+      <div class="rdt-divider" />
+
+      <div class="rdt-chart-head">
+        <span class="rdt-chart-title">伤害构成</span>
+        <span class="rdt-source">{{ dmgTip.boss ? "客户端总输出" : "总输出" }}</span>
+      </div>
+      <div class="rdt-bars">
+        <div
+          v-for="s in dmgTip.row.dmgSlices"
+          :key="s.type"
+          class="rdt-bar"
+          :class="`t${s.type}`"
+        >
+          <div class="rdt-bar-head">
+            <span class="rdt-bar-name"><span class="rdt-dot" />{{ s.name }}</span>
+            <span class="rdt-bar-value">
+              <b>{{ Math.round(s.value).toLocaleString("en-US") }}</b>
+              <em>{{ s.pct.toFixed(1) }}%</em>
+            </span>
+          </div>
+          <div class="rdt-track"><span :style="{ width: `${s.pct}%` }" /></div>
+        </div>
+      </div>
+      <div class="rdt-source-note">
+        打所有敌人 · 构成合计
+        {{ Math.round(dmgTip.row.dmgTotal).toLocaleString("en-US") }}
+      </div>
+      <p v-for="n in dmgTip.row.notes" :key="n" class="rdt-note">{{ n }}</p>
+    </div>
 
     <!-- ④ 设置浮窗（用户 2026-12-09：「设置页不要单独一个 tab，搞个浮窗」）：齿轮点开、
          点卡外或右上 ✕ 收起，再点齿轮也收起。**挂在加载状态之外** —— 齿轮在应用栏里始终可点，
@@ -9156,6 +9325,219 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
 .rec-bd-pct {
   font-size: 9px;
   color: var(--ak-dim-2);
+}
+/* 记录页「我方」伤害统计：有构成数据的行给一个可悬停的视觉反馈（ADR-0220） */
+.rec-bd-item.has-tip:hover,
+.rec-bd-item.has-tip:focus-visible {
+  border-color: rgba(159, 180, 204, 0.32);
+  background: rgba(159, 180, 204, 0.05);
+}
+.rec-bd-item.has-tip:focus-visible { outline: none; }
+
+/* 实况输出卡：有构成数据的行也给一个可悬停的视觉反馈（ADR-0221） */
+.bd-row.has-tip:hover,
+.bd-row.has-tip:focus-visible {
+  border-radius: 3px;
+  background: rgba(242, 182, 46, 0.07);
+}
+.bd-row.has-tip:focus-visible { outline: none; }
+
+/* ── 伤害统计的图表悬停（ADR-0220 / ADR-0221） ──
+   原生 title 画不了图；这里是窗口级的 fixed 卡，位置由脚本按行算、夹进窗口。
+   用 --ak-* 随所在窗口的主题走（信息窗中性 / 实况窗金黑）；四类伤害各一色，只画非零的桶。 */
+.dmg-tip {
+  position: fixed;
+  z-index: 44;
+  width: 320px;
+  max-width: calc(100vw - 16px);
+  padding: 12px 14px;
+  border: 1px solid var(--ak-line);
+  border-radius: 10px;
+  background: linear-gradient(180deg, var(--ak-bg-2), var(--ak-bg));
+  box-shadow:
+    0 18px 46px rgba(0, 0, 0, 0.55),
+    0 0 0 1px rgba(255, 255, 255, 0.015) inset;
+  color: var(--ak-text);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.08s ease;
+  --rdt-accent-hi: var(--ak-gold-hi);
+  --rdt-phys: #d7b46a;
+  --rdt-magic: #7fa8dc;
+  --rdt-true: #d5dbe3;
+  --rdt-elem: #b18ce0;
+}
+.dmg-tip.ready { opacity: 1; }
+.rdt-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  margin-bottom: 11px;
+}
+.rdt-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 650;
+}
+.rdt-spacer { flex: 1; }
+.rdt-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  flex: none;
+  padding: 0 6px;
+  border: 1px solid var(--ak-line-2);
+  border-radius: 999px;
+  color: var(--ak-dim);
+  background: rgba(255, 255, 255, 0.015);
+  font-size: 8.5px;
+  line-height: 1;
+}
+.rdt-pill.mode {
+  border-color: var(--ak-gold-dim);
+  color: var(--rdt-accent-hi);
+  background: rgba(255, 255, 255, 0.02);
+}
+.rdt-stat-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 7px 12px;
+  align-items: end;
+}
+.rdt-label {
+  margin-bottom: 2px;
+  color: var(--ak-dim-2);
+  font-size: 9px;
+  letter-spacing: 0.04em;
+}
+.rdt-big {
+  font-size: 21px;
+  font-weight: 650;
+  line-height: 1.05;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+}
+.rdt-side {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  color: var(--ak-dim-2);
+  font-size: 8.5px;
+  text-align: right;
+}
+.rdt-side span { white-space: nowrap; }
+.rdt-side b {
+  color: var(--ak-text);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.rdt-peak b { color: var(--rdt-accent-hi); }
+.rdt-divider {
+  height: 1px;
+  margin: 11px 0 10px;
+  background: linear-gradient(90deg, var(--ak-line), transparent);
+}
+.rdt-chart-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+.rdt-chart-title {
+  color: var(--ak-dim);
+  font-size: 9px;
+  letter-spacing: 0.04em;
+}
+.rdt-source {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 6px;
+  border: 1px solid var(--ak-line-2);
+  border-radius: 999px;
+  color: var(--ak-dim-2);
+  background: rgba(255, 255, 255, 0.015);
+  font-size: 8px;
+  white-space: nowrap;
+}
+.rdt-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin-top: 4px;
+}
+.rdt-bar { min-width: 0; }
+.rdt-bar.t1 { --rdt-color: var(--rdt-phys); }
+.rdt-bar.t2 { --rdt-color: var(--rdt-magic); }
+.rdt-bar.t3 { --rdt-color: var(--rdt-true); }
+.rdt-bar.t5 { --rdt-color: var(--rdt-elem); }
+.rdt-bar-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+  font-size: 9px;
+}
+.rdt-bar-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--ak-dim);
+}
+.rdt-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 2px;
+  background: var(--rdt-color);
+}
+.rdt-bar-value {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+}
+.rdt-bar-value b {
+  color: var(--ak-text);
+  font-weight: 600;
+}
+.rdt-bar-value em {
+  color: var(--ak-dim-2);
+  font-style: normal;
+  font-size: 8.5px;
+}
+.rdt-track {
+  width: 100%;
+  height: 6px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--ak-line);
+}
+.rdt-track > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--rdt-color);
+  box-shadow: 0 0 12px rgba(255, 255, 255, 0.05);
+}
+.rdt-source-note {
+  margin-top: 8px;
+  color: var(--ak-dim-2);
+  font-size: 8.5px;
+  line-height: 1.45;
+}
+.rdt-note {
+  margin: 5px 0 0;
+  color: var(--ak-dim);
+  font-size: 8.5px;
+  line-height: 1.45;
 }
 .rec-leaks-h {
   color: #cf9a5a;

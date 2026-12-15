@@ -199,6 +199,9 @@
 | [`adr/0216-live-output-own-only.md`](./adr/0216-live-output-own-only.md) | ADR-0216：实况输出卡只画自己的干员，首领回合不在备战期降级 | 实况输出卡在 `hudOutput.live()` 里过滤掉「在队友场上、不在自己场上」的行， |
 | [`adr/0217-help-battle-kill-probe.md`](./adr/0217-help-battle-kill-probe.md) | ADR-0217：联防逐杀探针（先只写日志） | 加一条只读探针，在联防阶段每拍读游戏自己的联防逐杀列表（`HelpBattleRoundStatus.killInfos`）， |
 | [`adr/0218-record-leak-and-cover-column.md`](./adr/0218-record-leak-and-cover-column.md) | ADR-0218：记录页回合表合并「漏」与掉血，并新增「兜」列 | 对局记录每位玩家的回合表把「漏」与「掉血」两列合成一列，标题写「漏」，值写 |
+| [`adr/0219-record-damage-hover-detail.md`](./adr/0219-record-damage-hover-detail.md) | ADR-0219：记录页伤害统计的悬停补伤害构成与单次最高 | 对局历史详情里首领回合的伤害统计（榜单前三 + 我方干员）悬停统一显示 |
+| [`adr/0220-record-damage-chart-hover.md`](./adr/0220-record-damage-chart-hover.md) | ADR-0220：记录页伤害统计改用图表悬浮卡（选中 C 方案） | 对局历史详情里首领回合（R14 / R15）的「我方」干员行，悬停改用固定定位的 |
+| [`adr/0221-live-output-chart-hover-and-drop-top3-tooltip.md`](./adr/0221-live-output-chart-hover-and-drop-top3-tooltip.md) | ADR-0221：实况输出卡接同一张图表悬停；榜单前三不再带悬停 | 实况窗「输出」卡的**我方干员行**也用 ADR-0220 的固定定位图表卡 |
 
 
 ## guides —— 操作手册
