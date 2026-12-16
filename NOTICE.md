@@ -54,6 +54,13 @@
 `vite`（MIT）、`typescript`（Apache-2.0）、`vue-tsc`（MIT）、`@vitejs/plugin-vue`（MIT）、
 `@tauri-apps/cli`（MIT / Apache-2.0）、`pnpm`（MIT）。它们的产物只影响构建，不进入发行包。
 
+### 程序图标
+
+[`src-tauri/icons/icon.svg`](src-tauri/icons/icon.svg) 里的棋子（车）与底部 `STRONGHOLD HUD` 铭文是字形轮廓：
+棋子取自 **Noto Sans Symbols 2**（SIL OFL 1.1，© 2022 The Noto Project Authors），
+铭文取自 **JetBrains Mono**（SIL OFL 1.1，© 2020 The JetBrains Mono Project Authors）。
+随包只含这两段字形路径，不随附字体文件；图标的其余部分为原创。
+
 ### 素材工具
 
 解包与数据管线用到 [Ark-Unpacker](https://github.com/isHarryh/Ark-Unpacker)（MIT）与
