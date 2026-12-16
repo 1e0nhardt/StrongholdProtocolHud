@@ -960,6 +960,24 @@ pub struct RecBossHp {
     pub round: i32,
     /// 本回合见到的 `BossBattleData.bossHp` 最大值
     pub hp: i32,
+    /// 本回合读到过的最低**剩余**比例（0~1；`None` = 没读到 / 老存档）。
+    ///
+    /// 只留档，界面不画（ADR-0223）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ratio: Option<f32>,
+}
+
+/// **首领回合服务端按玩家统计的对领袖伤害**（`LivePlayer.bossDamage`，ADR-0204 §16 / ADR-0223）。
+///
+/// 只留档，界面不画；空 = 老存档 / 没读到。
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecBossServerDamage {
+    pub round: i32,
+    /// 玩家序号（1~4）
+    pub owner: i32,
+    /// 服务端统计的对领袖总伤害
+    pub damage: i64,
 }
 
 /// **某个首领回合里一位玩家对领袖造成的伤害**（`Records.bossPlayers` 的元素）。
@@ -1066,6 +1084,8 @@ pub struct Records {
     pub boss_hits: Vec<RecBossHit>,
     /// **首领回合每位玩家对领袖造成的伤害**（`ScenePlayerData.bossDamageRatio`，ADR-0116 §4）。
     pub boss_players: Vec<RecBossPlayerDamage>,
+    /// **首领回合服务端按玩家统计的对领袖伤害**（`LivePlayer.bossDamage`，ADR-0204 §16 / ADR-0223）。
+    pub boss_server_damage: Vec<RecBossServerDamage>,
     /// **逐事件的伤害聚合**（`BattleLogger.m_logs`，ADR-0116 §6）：回合 / 干员 / 目标 / 伤害。
     ///
     /// 与 `bossDamage`（榜单前三）互补：这份是**所有干员**，目标含首领与小怪。
@@ -4424,7 +4444,9 @@ fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> P
                                 &st.boss_damage,
                                 st.boss_hp,
                                 &st.boss_players,
+                                st.boss_hp_ratio,
                             );
+                            b.absorb_boss_server(st.round, &st.players);
                             log_boss_damage(app, st, scene.as_ref());
                             // 同一拍把「我方表合计 vs 榜单我这几行」并排写一行（ADR-0203）：
                             // 结算那一拍两边的数都是最终值，差多少一目了然。
@@ -12369,6 +12391,12 @@ struct RecBook {
     boss_damage_hp: std::collections::BTreeMap<i32, i32>,
     /// **回合 → 领袖总生命**（本回合见到的 `BossBattleData.bossHp` 最大值；百分比的分母）
     boss_hp: std::collections::BTreeMap<i32, i32>,
+    /// **回合 → 领袖血条最低剩余比例**（`BossBattleRoundStatus.bossHpRatio`，0~1；
+    /// 只收读到过的最小值，ADR-0223）
+    boss_hp_ratio: std::collections::BTreeMap<i32, f32>,
+    /// **(回合, 玩家) → 服务端统计的对领袖伤害**（`LivePlayer.bossDamage`，只增取最大；
+    /// ADR-0223）
+    boss_server_damage: std::collections::BTreeMap<(i32, i32), i64>,
     /// **回合 → (玩家, 棋子实例) → (对领袖伤害, 命中数, 单次最高)**：上行 `341` 的累加（ADR-0204 §17）。
     ///
     /// 同一回合内只增，取最大值。
@@ -13147,6 +13175,7 @@ impl RecBook {
         rows: &[LiveBossDamageRow],
         boss_hp: i32,
         players: &[LiveBossPlayerDamage],
+        hp_ratio: f32,
     ) {
         if !(1..=15).contains(&round) {
             return;
@@ -13216,6 +13245,25 @@ impl RecBook {
             if boss_hp > *e {
                 *e = boss_hp;
             }
+        }
+        if hp_ratio >= 0.0 {
+            let e = self.boss_hp_ratio.entry(round).or_insert(hp_ratio);
+            *e = e.min(hp_ratio);
+        }
+    }
+
+    /// **服务端按玩家统计的对领袖伤害**（`LivePlayer.bossDamage`，ADR-0204 §16 / ADR-0223）：
+    /// 按 `(回合, 玩家)` 取最大值。
+    fn absorb_boss_server(&mut self, round: i32, players: &[LivePlayer]) {
+        if !(1..=15).contains(&round) {
+            return;
+        }
+        for p in players {
+            if p.uid <= 0 || p.boss_damage <= 0 {
+                continue;
+            }
+            let e = self.boss_server_damage.entry((round, p.uid)).or_insert(0);
+            *e = (*e).max(i64::from(p.boss_damage));
         }
     }
 
@@ -13446,7 +13494,20 @@ impl RecBook {
         let boss_hp: Vec<RecBossHp> = self
             .boss_hp
             .iter()
-            .map(|(round, hp)| RecBossHp { round: *round, hp: *hp })
+            .map(|(round, hp)| RecBossHp {
+                round: *round,
+                hp: *hp,
+                ratio: self.boss_hp_ratio.get(round).copied(),
+            })
+            .collect();
+        let boss_server_damage: Vec<RecBossServerDamage> = self
+            .boss_server_damage
+            .iter()
+            .map(|((round, owner), damage)| RecBossServerDamage {
+                round: *round,
+                owner: *owner,
+                damage: *damage,
+            })
             .collect();
         let boss_hits: Vec<RecBossHit> = self
             .boss_hits
@@ -13537,6 +13598,7 @@ impl RecBook {
             boss_hp,
             boss_hits,
             boss_players,
+            boss_server_damage,
             damage_pairs,
             char_output,
             help_battles,
@@ -21487,13 +21549,13 @@ mod merge_rounds_tests {
     /// 所以同一键只增不减；R14 与 R15 是两个键，不能相加。
     #[test]
     fn 首领输出按回合取最大值() {
-        use super::{LiveBossDamageRow, LiveBossPlayerDamage, RecBook};
+        use super::{LiveBossDamageRow, LiveBossPlayerDamage, LivePlayer, RecBook};
         let row1 = LiveBossDamageRow { uid: 1, chess: 143, damage: 100 };
         let row2 = LiveBossDamageRow { uid: 2, chess: 7, damage: 50 };
         let mut b = RecBook::default();
-        b.absorb_boss_damage(14, &[row1.clone(), row2.clone()], 1000, &[]);
+        b.absorb_boss_damage(14, &[row1.clone(), row2.clone()], 1000, &[], 1.0);
         // 清表后的抖动值不许把已记下的数改小；生命同理取最大
-        b.absorb_boss_damage(14, &[LiveBossDamageRow { uid: 1, chess: 143, damage: 80 }], 900, &[]);
+        b.absorb_boss_damage(14, &[LiveBossDamageRow { uid: 1, chess: 143, damage: 80 }], 900, &[], 0.6);
         let rec = b.snapshot(1);
         assert_eq!(rec.boss_damage.len(), 2, "{:?}", rec.boss_damage);
         let me = rec
@@ -21506,6 +21568,7 @@ mod merge_rounds_tests {
         assert_eq!(rec.boss_hp.len(), 1);
         assert_eq!(rec.boss_hp[0].round, 14);
         assert_eq!(rec.boss_hp[0].hp, 1000);
+        assert!((rec.boss_hp[0].ratio.unwrap() - 0.6).abs() < 1e-6, "血条取最低剩余比例");
 
         // 下一回合的榜单是另一份：不合并上一回合的行
         b.absorb_boss_damage(
@@ -21513,13 +21576,34 @@ mod merge_rounds_tests {
             &[LiveBossDamageRow { uid: 1, chess: 143, damage: 30 }],
             2000,
             &[LiveBossPlayerDamage { uid: 1, ratio: 0.25, damage: 500 }],
+            0.75,
+        );
+        // 服务端「每人对领袖伤害」（ADR-0204 §16 / ADR-0223）：同一键取最大
+        b.absorb_boss_server(
+            14,
+            &[
+                LivePlayer { uid: 1, boss_damage: 400, ..Default::default() },
+                LivePlayer { uid: 2, boss_damage: 90, ..Default::default() },
+            ],
+        );
+        b.absorb_boss_server(
+            14,
+            &[LivePlayer { uid: 1, boss_damage: 350, ..Default::default() }],
         );
         let rec = b.snapshot(1);
         assert_eq!(rec.boss_damage.iter().filter(|r| r.round == 15).count(), 1);
         assert_eq!(rec.boss_hp.len(), 2);
+        assert!((rec.boss_hp[1].ratio.unwrap() - 0.75).abs() < 1e-6);
         assert_eq!(rec.boss_players.len(), 1);
         assert!((rec.boss_players[0].ratio - 0.25).abs() < 1e-9);
         assert_eq!(rec.boss_players[0].damage, 500);
+        assert_eq!(rec.boss_server_damage.len(), 2, "{:?}", rec.boss_server_damage);
+        let me = rec
+            .boss_server_damage
+            .iter()
+            .find(|r| r.round == 14 && r.owner == 1)
+            .expect("P1 的服务端伤害");
+        assert_eq!(me.damage, 400, "同一键取最大");
     }
 
     /// **链上阶段头决定要不要单独收**（ADR-0148）：`state` / `round` 必须对上，
@@ -21632,13 +21716,13 @@ mod merge_rounds_tests {
         let row = |uid: i32, chess: i32, damage: i64| LiveBossDamageRow { uid, chess, damage };
         let mut b = RecBook::default();
         // R14：贝洛内 900 万 / 鸿雪 420 万，这场首领总生命 2628 万
-        b.absorb_boss_damage(14, &[row(1, 113, 9_000_000), row(4, 227, 4_200_000)], 26_285_550, &[]);
+        b.absorb_boss_damage(14, &[row(1, 113, 9_000_000), row(4, 227, 4_200_000)], 26_285_550, &[], -1.0);
         // 回合号翻到 15、表还没清：上一场的收尾数被记到 R15
-        b.absorb_boss_damage(15, &[row(1, 113, 9_380_000), row(4, 227, 4_200_000)], 26_285_550, &[]);
+        b.absorb_boss_damage(15, &[row(1, 113, 9_380_000), row(4, 227, 4_200_000)], 26_285_550, &[], -1.0);
         // R15 真开打：总生命涨到 3237 万。这一拍可能还挂着上一场那份
-        b.absorb_boss_damage(15, &[row(1, 113, 9_380_000)], 32_372_730, &[]);
+        b.absorb_boss_damage(15, &[row(1, 113, 9_380_000)], 32_372_730, &[], -1.0);
         // 下一拍才是 R15 的真榜
-        b.absorb_boss_damage(15, &[row(4, 227, 8_900_000), row(1, 114, 2_330_000)], 32_372_730, &[]);
+        b.absorb_boss_damage(15, &[row(4, 227, 8_900_000), row(1, 114, 2_330_000)], 32_372_730, &[], -1.0);
         let rec = b.snapshot(0);
         let r15: Vec<_> = rec.boss_damage.iter().filter(|r| r.round == 15).collect();
         assert_eq!(r15.len(), 2, "R15 只剩真榜那两行：{r15:?}");

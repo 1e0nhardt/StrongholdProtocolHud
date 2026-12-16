@@ -943,6 +943,12 @@ export interface Records {
    */
   bossPlayers?: RecBossPlayerDamage[];
   /**
+   * **首领回合服务端按玩家统计的对领袖伤害**（`Records.bossServerDamage`，ADR-0223）。
+   *
+   * 只留档，界面不画（ADR-0223）；老存档没有这一格 → `undefined`。
+   */
+  bossServerDamage?: RecBossServerDamage[];
+  /**
    * **逐事件的伤害聚合**（`Records.damagePairs`，ADR-0116 §6）：所有干员、所有目标。
    *
    * 目标是不是首领由界面按 `bossEnemyMap` 对；老存档没有这一格 → 不画。
@@ -1045,6 +1051,16 @@ export interface RecBossHit {
 export interface RecBossHp {
   round: number;
   hp: number;
+  /** 本回合读到的最低剩余比例（0~1；老存档 / 没读到 = `undefined`；留档用，界面不画，ADR-0223） */
+  ratio?: number;
+}
+
+/** 某个首领回合服务端按玩家统计的对领袖伤害（`Records.bossServerDamage` 的元素，ADR-0223）。 */
+export interface RecBossServerDamage {
+  round: number;
+  /** 玩家序号（1~4） */
+  owner: number;
+  damage: number;
 }
 
 /** 某回合某人的**一条盟约层数**（`Records.bondLayers` 的元素） */

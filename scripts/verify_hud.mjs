@@ -1743,8 +1743,8 @@ check(
       /fn 回合战斗时长按战斗实例分段/.test(memRs) &&
       /battleSecs\?: number/.test(read("src", "liveRounds.ts")) &&
       /battleSecs:/.test(read("src", "hudRecords.ts")) &&
-      // battleText / DPS 口径已搬进 hudOutput.ts，由行为断言守着
-      /战斗时长 \{\{ battleSecsText\(g\.battleSecs\) \}\}/.test(hudSrc) &&
+      // 战斗时长统一写「游戏时间 N秒」（ADR-0224）；battleText / DPS 口径在 hudOutput.ts
+      /游戏时间 \{\{ battleText\(g\.battleSecs\) \}\}/.test(hudSrc) &&
       /游戏时钟|战斗时钟/.test(adr2),
   );
 }
@@ -1874,6 +1874,59 @@ check(
       !/class="st-meta">\{\{ bountyRoundsText\(o\.entry\) \}\}/.test(hudSrc) &&
       /\.st-meta \{[\s\S]{0,120}?color: var\(--ak-text\);/.test(hudSrc) &&
       /bountyPicking/.test(adr),
+  );
+}
+
+// 战斗时长统一「游戏时间 N秒」（ADR-0224）
+{
+  const adr = read("docs/adr", "0224-battle-duration-game-seconds.md");
+  const hudSrc = read("src", "components", "HudApp.vue");
+  const outSrc = read("src", "hudOutput.ts");
+  check(
+    "所有战斗时长统一写「游戏时间 N秒」（ADR-0224）",
+    /return `\$\{Math\.floor\(secs\)\}秒`/.test(outSrc) &&
+      !/battleSecsText/.test(hudSrc) &&
+      !/战斗时长/.test(hudSrc) &&
+      !/游戏战斗/.test(hudSrc) &&
+      /游戏时间 \{\{ battleText\(g\.battleSecs\) \}\}/.test(hudSrc) &&
+      /游戏时间 \$\{battleText\(recSecs\(r\)\)\}/.test(hudSrc) &&
+      /游戏时间 <b>\{\{ battleText\(dmgTip\.row\.secs\) \}\}<\/b>/.test(hudSrc) &&
+      /游戏时间 \$\{battleText\(secs\)\}/.test(outSrc) &&
+      hudOutput.battleText(129.7) === "129秒" &&
+      hudOutput.battleText(0) === "" &&
+      /游戏时间 N秒/.test(adr),
+  );
+}
+
+// 输出卡榜单下三行锚点下线：实况与记录都不画，数据留档（ADR-0223）
+{
+  const adr = read("docs/adr", "0223-remove-output-anchors-keep-data.md");
+  const hudSrc = read("src", "components", "HudApp.vue");
+  const outSrc = read("src", "hudOutput.ts");
+  const roundsSrc = read("src", "liveRounds.ts");
+  const mem = read("src-tauri", "src", "memrounds.rs");
+  check(
+    "榜单下三行锚点从实况与对局记录下线，数据仍落盘（ADR-0223）",
+    // 实况与记录模板都不再画这三行（旧 class / 文案一并删）
+    !/class="bd-note"/.test(hudSrc) &&
+      !/class="rec-boss-note"/.test(hudSrc) &&
+      !/领袖血条 · 已打/.test(hudSrc) &&
+      !/上行 · 我方对领袖/.test(hudSrc) &&
+      !/服务端 · 我方对领袖/.test(hudSrc) &&
+      !/hpDonePct/.test(outSrc) &&
+      !/serverMine/.test(outSrc) &&
+      /class="rec-boss"/.test(hudSrc) &&
+      // 前端类型
+      /bossServerDamage\?: RecBossServerDamage\[\]/.test(roundsSrc) &&
+      /ratio\?: number/.test(roundsSrc) &&
+      // Rust 落盘两格
+      /pub boss_server_damage: Vec<RecBossServerDamage>/.test(mem) &&
+      /pub struct RecBossServerDamage/.test(mem) &&
+      /pub ratio: Option<f32>/.test(mem) &&
+      /fn absorb_boss_server/.test(mem) &&
+      /hp_ratio: std::collections::BTreeMap<i32, f32>/.test(mem) &&
+      /Records\.bossServerDamage/.test(adr) &&
+      /Records\.bossHp\[\]\.ratio/.test(adr),
   );
 }
 
@@ -2024,9 +2077,8 @@ check(
   const adr = read("docs/adr", "0166-boss-header-seconds.md");
   const hudSrc = read("src", "components", "HudApp.vue");
   check(
-    "历史首领段头写总秒数，总伤害 / DPS 切换并入段头（ADR-0166）",
-    /function battleSecsText\(/.test(hudSrc) &&
-      /战斗时长 \{\{ battleSecsText\(g\.battleSecs\) \}\}/.test(hudSrc) &&
+    "历史首领段头写总秒数，总伤害 / DPS 切换并入段头（ADR-0166；时长写法改「游戏时间 N秒」，ADR-0224）",
+    /游戏时间 \{\{ battleText\(g\.battleSecs\) \}\}/.test(hudSrc) &&
       /class="rec-boss-h-text"/.test(hudSrc) &&
       /v-if="g === bossRoundViews\[0\]"/.test(hudSrc) &&
       /single: bossRoundViews\.length === 1/.test(hudSrc) &&
@@ -4064,7 +4116,7 @@ check(
         row.chars[0].notes.includes("含召唤物/装置 10") &&
         /占我方 100\.0%/.test(tip) &&
         /场上 2 只，这一行是 2 只合计（客户端按干员合并）/.test(tip) &&
-        /DPS 10（战斗 0:10）/.test(tip) &&
+        /DPS 10（游戏时间 10秒）/.test(tip) &&
         /伤害构成 物理 80 · 法术 20 · 元素 7/.test(tip) &&
         !/治疗/.test(tip) &&
         /单次最高 60/.test(tip) &&
@@ -4975,7 +5027,7 @@ check(
 );
 
 check(
-  "伤害累加口径写进注释、领袖血条比例接进实况卡（ADR-0204）",
+  "伤害累加口径写进注释、领袖血条比例留档（ADR-0204 / ADR-0223）",
   // 伤害累加口径落在代码注释上：只统计来源是己方干员的伤害，召唤物 / 装置 / 环境 / 持续伤害不建键
   /只统计\*\*来源是己方干员\*\*/.test(mem) &&
     /召唤物 \/ 装置 \/ 环境 \/ 持续伤害/.test(mem) &&
@@ -4985,10 +5037,9 @@ check(
     /st \+ 0x1c/.test(mem) &&
     /boss_hp_ratio: -1\.0/.test(mem) &&
     /血条左=/.test(mem) &&
-    // 前端：榜单下面那行「领袖血条 · 已打 X%」，和榜单共用一个分母
+    // 血条比例仍在 LiveStatus 读（留档 / 对账），但界面不画那三行（ADR-0223）
     /bossHpRatio\?: number/.test(read("src", "liveRounds.ts")) &&
-    /bossHpDonePct/.test(hudSrc) &&
-    /领袖血条 · 已打/.test(hudSrc) &&
+    /pub ratio: Option<f32>/.test(mem) &&
     // 上行取证（ADR-0204 §9）：不认识的上行帧留十六进制，离线按 step action 布局解
     /fn note_up_raw/.test(read("src-tauri", "src", "netsniff.rs")) &&
     /\[upraw\] id=\{id\} len=\{\} hex=\{hex\}/.test(read("src-tauri", "src", "netsniff.rs")) &&
@@ -5000,8 +5051,7 @@ check(
     /\[bosshit\] R\{round\}/.test(mem) &&
     /pub boss_hits: Vec<LiveBossHit>/.test(mem) &&
     /bossHits\?: LiveBossHit\[\]/.test(read("src", "liveRounds.ts")) &&
-    /bossHitMine/.test(hudSrc) &&
-    /上行 · 我方对领袖/.test(hudSrc) &&
+    /bossHitMine/.test(read("src", "hudOutput.ts")) &&
     // 首领回合输出卡改用上行（ADR-0204 §12）：模板标题停留，分支口径在 hudOutput.ts
     /const liveOutputLabel = computed/.test(hudSrc) &&
     // 每击伤害直方图：桶边界 + 结算那拍一行 `[bosshist]`
@@ -5013,8 +5063,7 @@ check(
     // 服务端「每人领袖伤害」当锚（ADR-0204 §16）+ 形状样本 / TCP 空洞探针
     /pub boss_damage: i32/.test(mem) &&
     /p as usize \+ 0x34/.test(mem) &&
-    /bossServerMine/.test(hudSrc) &&
-    /服务端 · 我方对领袖/.test(hudSrc) &&
+    /pub boss_server_damage: Vec<RecBossServerDamage>/.test(mem) &&
     /\[shapes\] R\{round\} gaps=\{\}/.test(mem) &&
     // 记录页「我方输出」默认对领袖 + 设置可切回含小怪（ADR-0204 §17）
     /pub struct RecBossHit/.test(mem) &&

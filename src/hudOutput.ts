@@ -245,10 +245,10 @@ function tokenRowName(charId: string): string | null {
   return null;
 }
 
-/** 战斗时长 `m:ss`（0 / 没读到 → 空串，不画） */
+/** 战斗时长：**游戏时间 N秒**（`gameSecs` 口径；0 / 没读到 → 空串，不画。ADR-0224） */
 export function battleText(secs?: number): string {
   if (!secs || secs <= 0) return "";
-  return `${Math.floor(secs / 60)}:${String(Math.floor(secs % 60)).padStart(2, "0")}`;
+  return `${Math.floor(secs)}秒`;
 }
 
 /**
@@ -618,7 +618,7 @@ function recordOutputByRoundOf(
             // 分母是「我自己这几行」的和（ADR-0145 §4），所以这里写「占我方」，不写「占本场」
             `${name} · ${bossMode ? "对领袖" : "总输出"} ${damage.toLocaleString("en-US")} · 占我方 ${pct.toFixed(1)}%` +
             (dps > 0
-              ? ` · DPS ${Math.round(dps).toLocaleString("en-US")}（战斗 ${battleText(secs)}）`
+              ? ` · DPS ${Math.round(dps).toLocaleString("en-US")}（游戏时间 ${battleText(secs)}）`
               : "") +
             (copies > 1
               ? ` · 场上 ${copies} 只，这一行是 ${copies} 只合计（客户端按干员合并）`
@@ -929,7 +929,7 @@ export function createOutputProjection(): OutputProjection {
             tip:
               `${name} · 对领袖（上行）${Math.round(damage).toLocaleString("en-US")} · 占我方对领袖 ${pct.toFixed(1)}%` +
               (dps > 0
-                ? ` · DPS ${Math.round(dps).toLocaleString("en-US")}（战斗 ${battleText(secs)}）`
+                ? ` · DPS ${Math.round(dps).toLocaleString("en-US")}（游戏时间 ${battleText(secs)}）`
                 : "") +
               ` · 命中 ${r.hits} 次 · 单次最高 ${Math.round(r.maxHit ?? 0).toLocaleString("en-US")}` +
               (t > 0
@@ -1016,7 +1016,7 @@ export function createOutputProjection(): OutputProjection {
             tip:
               `${name} · 总输出 ${damage.toLocaleString("en-US")} · 占本场 ${pct.toFixed(1)}%` +
               (dps > 0
-                ? ` · DPS ${Math.round(dps).toLocaleString("en-US")}（战斗 ${battleText(secs)}）`
+                ? ` · DPS ${Math.round(dps).toLocaleString("en-US")}（游戏时间 ${battleText(secs)}）`
                 : "") +
               (copies > 1
                 ? ` · 场上 ${copies} 只，这一行是 ${copies} 只合计（客户端按干员合并）`

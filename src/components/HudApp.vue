@@ -380,6 +380,7 @@ const recSelf = computed(() => {
   }
   return selfIndexOf(recRecords.value, live.value);
 });
+
 /** 最近一次拉到的抓包状态（`null` = 还没拉到过，或老后端没有这条命令）。日志见下面「网络旁路」
  *
  * 放在这里（而不是网络旁路那一节）：下面 `chessResolver` 先用到它，而 `recViews` 会被一支
@@ -2535,7 +2536,6 @@ const liveProjection = computed(() =>
   }),
 );
 const bossDmgRows = computed(() => liveProjection.value.bossDmgRows);
-const bossHitMine = computed(() => liveProjection.value.bossHitMine);
 const bossRound = computed(() => liveProjection.value.bossRound);
 const liveOutputRows = computed(() => liveProjection.value.liveOutputRows);
 const liveOutputTotal = computed(() => liveProjection.value.liveOutputTotal);
@@ -2556,12 +2556,6 @@ function showLiveDmgTip(ev: PointerEvent | FocusEvent, row: DmgTipData) {
 // 回合 / 首领口径切换时，输出卡会换内容，悬停卡跟着收起
 watch([liveOutputRound, bossRound], hideDmgTip);
 
-/** 战斗时长 `m:ss` 之外的历史首领段文字（秒，`129秒`） */
-function battleSecsText(secs?: number): string {
-  if (!secs || secs <= 0) return "";
-  return `${Math.floor(secs)}秒`;
-}
-
 /** 首领回合的数值视图：总伤害 / DPS（ADR-0161） */
 const bossMetric = ref<"damage" | "dps">("damage");
 /** 实况输出卡的数值视图：总伤害 / DPS（ADR-0161） */
@@ -2571,40 +2565,6 @@ const liveMetric = ref<"damage" | "dps">("damage");
 const bossDmgList = computed(() => bossDmgRows.value.slice(0, 8));
 const bossDmgHp = computed(() => live.value?.status?.bossHp ?? 0);
 const bossDmgRound = computed(() => live.value?.status?.round ?? 0);
-
-/**
- * **领袖血条已经打掉的比例**（%）：`BossBattleRoundStatus.bossHpRatio`（服务端同步的那一格）。
- *
- * 和前面每行百分比同一个分母，区别是它**不分谁打的** —— 是「全队 + 队友」一共打掉的量。
- * 画在榜单下面，用户一眼就能看出「榜单那几行只是其中一部分」。`null` = 没读到。
- */
-const bossHpDonePct = computed<number | null>(() => {
-  const r = live.value?.status?.bossHpRatio;
-  if (typeof r !== "number" || !Number.isFinite(r) || r < 0 || r > 1.01) return null;
-  return Math.min(100, Math.max(0, (1 - r) * 100));
-});
-const bossHpDoneTip =
-  "领袖血条的剩余比例来自服务端，和上面每行同一个分母 —— 它只说明一共打掉多少，不分是谁打的";
-
-const bossHitTip =
-  "来自客户端发给服务端的战斗动作（每一下领袖伤害都带棋子实例号），不截断、含「无施放者」的伤害；" +
-  "与上方榜单前三不是同一份数据，但同一本账。单次 ≥30 万的伤害游戏直接判无效，这里也不计；" +
-  "不含「伤害传导」（打小车等传导给领袖的那部分，客户端不上报）；领袖倒下后客户端还在报的几秒也不计";
-
-/**
- * **服务端统计的「我方对领袖伤害」**（`LivePlayer.bossDamage`，ADR-0204 §16）。
- *
- * 这是服务端按玩家算的总数 —— 上行逐击是我们能看见的下限，两者之差就是「客户端没上报、
- * 但服务端认了」的那部分（传导 / 跨层）。
- */
-const bossServerMine = computed(() => {
-  const self = recSelf.value || 0;
-  const p = (live.value?.status?.players ?? []).find((x) => x.uid === self);
-  return p?.bossDamage ?? 0;
-});
-const bossServerTip =
-  "服务端按玩家统计的对领袖总伤害（AutoChessBattlePlayerRuntimeInfo.bossDamage）；" +
-  "与上面「上行」的差 = 客户端没上报、但服务端认了的那部分（伤害传导 / 跨层）";
 
 /** 输出卡下半截的标题：首领回合是「对领袖」，其余是「合计」。 */
 const liveOutputLabel = computed(() => {
@@ -5673,15 +5633,6 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
                 }}</b>
                 <span class="bd-pct">{{ r.pct.toFixed(1) }}%</span>
               </div>
-              <p v-if="bossHpDonePct !== null" class="bd-note" :title="bossHpDoneTip">
-                领袖血条 · 已打 {{ bossHpDonePct.toFixed(1) }}%
-              </p>
-              <p v-if="bossHitMine > 0" class="bd-note" :title="bossHitTip">
-                上行 · 我方对领袖 {{ compactStat(bossHitMine) }}
-              </p>
-              <p v-if="bossServerMine > 0" class="bd-note" :title="bossServerTip">
-                服务端 · 我方对领袖 {{ compactStat(bossServerMine) }}
-              </p>
             </template>
 
             <!-- 下半：我方每名干员的总输出（含小怪） -->
@@ -6130,7 +6081,7 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
                   <span class="rec-boss-h-text">
                     R{{ g.round }} · 领袖总生命 {{ g.hp > 0 ? compactStat(g.hp) : "未读到" }}
                     <template v-if="g.battleSecs">
-                      · 战斗时长 {{ battleSecsText(g.battleSecs) }}
+                      · 游戏时间 {{ battleText(g.battleSecs) }}
                     </template>
                   </span>
                   <span v-if="g === bossRoundViews[0]" class="rec-boss-switch">
@@ -6348,7 +6299,7 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
                       <tr class="ia-trow" :class="{ open: recOpenRound === r.round }" @click="toggleRecRound(r.round)">
                         <td
                           class="c-r"
-                          :title="recSecs(r) ? `游戏战斗 ${battleText(recSecs(r))}` : ''"
+                          :title="recSecs(r) ? `游戏时间 ${battleText(recSecs(r))}` : ''"
                         >
                           {{ r.round ? `R${r.round}` : "现在" }}
                         </td>
@@ -6873,7 +6824,7 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
                 : "—"
             }}</b>
             <template v-if="dmgTip.row.secs > 0">
-              · 战斗 <b>{{ battleText(dmgTip.row.secs) }}</b>
+              · 游戏时间 <b>{{ battleText(dmgTip.row.secs) }}</b>
             </template>
           </span>
           <span class="rdt-peak">单次最高 <b>{{ dmgPeakText(dmgTip.row.maxHit) }}</b></span>
@@ -7840,14 +7791,6 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
   font-size: 9px;
   font-weight: 600;
   letter-spacing: 0.02em;
-}
-/* 榜单下面那行「领袖血条 · 已打 X%」（ADR-0204）：比小标题再淡一点，不抢干员行 */
-.bd-note {
-  margin: 1px 0 2px 13px;
-  color: var(--ak-dim-2);
-  font-size: 9px;
-  font-variant-numeric: tabular-nums;
-  opacity: 0.8;
 }
 /* 输出卡两档视图切换（ADR-0161 / 0179）：**按钮在块头**（`st-seg-btn`），正文不再占一行；
    游戏时长也不上屏（DPS 的分母只在悬停里说明）。 */
@@ -9129,7 +9072,7 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
   flex-direction: column;
   gap: 3px;
 }
-/* 总伤害 / DPS 两视图切换（ADR-0161 / ADR-0166）：跟在段头「战斗时长」后面，不再单占一行 */
+/* 总伤害 / DPS 两视图切换（ADR-0161 / ADR-0166）：跟在段头「游戏时间」后面，不再单占一行 */
 .rec-boss-switch {
   display: inline-flex;
   flex: none;
