@@ -1597,7 +1597,7 @@ check(
 // `autoMarks[当前回合]` 是唯一来源：读不到这一回合 / 整回合只认得出特异时才是 null（一格都不描）。
 check(
   "回合计数：图标在左、名称右上、计数右下；本回合那一类用 inset 金边（不加尺寸）",
-  /const nowType = computed<string \| null>\(\(\) => autoMarks\.value\[countRound\.value\] \?\? null\)/.test(
+  /const nowType = computed<string \| null>\(\(\) =>[\s\S]{0,220}?bountyPicking\.value \? null : \(autoMarks\.value\[countRound\.value\] \?\? null\)/.test(
     hudSrc,
   ) &&
     /now: t\.type === nowType/.test(hudSrc) &&
@@ -1857,6 +1857,23 @@ check(
       !/class="st-meta">本回合额外/.test(hudSrc) &&
       /本回合因悬赏额外加的怪/.test(hudSrc) &&
       /attackStyleTextOf\(o\.enemyId\)/.test(adr),
+  );
+}
+
+// 悬赏选卡屏不提前高亮回合类型；悬赏卡第二行统一写攻击性；小字改白（ADR-0222）
+{
+  const adr = read("docs/adr", "0222-bounty-pick-highlight-and-card-meta.md");
+  const hudSrc = read("src", "components", "HudApp.vue");
+  check(
+    "悬赏选卡屏不高亮回合类型、候选与已选卡写攻击性、st-meta 改白（ADR-0222）",
+    /const nowType = computed<string \| null>\(\(\) =>[\s\S]{0,220}?bountyPicking\.value \? null : \(autoMarks\.value\[countRound\.value\] \?\? null\)/.test(
+      hudSrc,
+    ) &&
+      /class="st-meta">已选 · \{\{ attackStyleTextOf\(o\.entry\.enemyId\) \}\}/.test(hudSrc) &&
+      /class="st-meta">\{\{ attackStyleTextOf\(o\.entry\.enemyId\) \}\}/.test(hudSrc) &&
+      !/class="st-meta">\{\{ bountyRoundsText\(o\.entry\) \}\}/.test(hudSrc) &&
+      /\.st-meta \{[\s\S]{0,120}?color: var\(--ak-text\);/.test(hudSrc) &&
+      /bountyPicking/.test(adr),
   );
 }
 

@@ -202,6 +202,7 @@
 | [`adr/0219-record-damage-hover-detail.md`](./adr/0219-record-damage-hover-detail.md) | ADR-0219：记录页伤害统计的悬停补伤害构成与单次最高 | 对局历史详情里首领回合的伤害统计（榜单前三 + 我方干员）悬停统一显示 |
 | [`adr/0220-record-damage-chart-hover.md`](./adr/0220-record-damage-chart-hover.md) | ADR-0220：记录页伤害统计改用图表悬浮卡（选中 C 方案） | 对局历史详情里首领回合（R14 / R15）的「我方」干员行，悬停改用固定定位的 |
 | [`adr/0221-live-output-chart-hover-and-drop-top3-tooltip.md`](./adr/0221-live-output-chart-hover-and-drop-top3-tooltip.md) | ADR-0221：实况输出卡接同一张图表悬停；榜单前三不再带悬停 | 实况窗「输出」卡的**我方干员行**也用 ADR-0220 的固定定位图表卡 |
+| [`adr/0222-bounty-pick-highlight-and-card-meta.md`](./adr/0222-bounty-pick-highlight-and-card-meta.md) | ADR-0222：悬赏选卡屏不提前高亮回合类型；悬赏卡第二行统一写攻击性；小字改白 | ① 悬赏选卡屏（`bountyPicking`，与 ADR-0195 同一判据）期间，「出现回合」计数行 |
 
 
 ## guides —— 操作手册

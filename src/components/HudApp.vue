@@ -2341,7 +2341,10 @@ const countRound = computed(() => liveRound.value ?? run.value.round);
  * 只有「内存还没读到这一回合」或「整回合只认得出特异」时才是 null —— 那时一格都不描，
  * 不拿上一回合的类型凑。
  */
-const nowType = computed<string | null>(() => autoMarks.value[countRound.value] ?? null);
+const nowType = computed<string | null>(() =>
+  // 悬赏选卡屏里不高亮当回合类型（ADR-0222）：出怪还没定，选完（3 备战）才亮
+  bountyPicking.value ? null : (autoMarks.value[countRound.value] ?? null),
+);
 /**
  * 某一类**到当前回合为止已经出了几个回合**（这就是「已出 N」的那个 N）。
  *
@@ -5860,7 +5863,7 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
                 <EnemyAvatar :id="o.entry.enemyId" :name="o.entry.enemyName" class="st-face" />
                 <span class="st-title">
                   <span class="st-name">{{ o.entry.enemyName || o.entry.title }}</span>
-                  <span class="st-meta">已选 · {{ bountyRoundsText(o.entry) }}</span>
+                  <span class="st-meta">已选 · {{ attackStyleTextOf(o.entry.enemyId) }}</span>
                 </span>
                 <span v-if="o.override" class="st-ov" :title="overrideTipText(o.override)">{{
                   OVERRIDE_BADGE
@@ -5888,7 +5891,7 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
         <!-- ② 可选（抓包）：抓包给的 6 张，两列 —— 和上面「本回合出怪」同一套卡（`.st-*`），
              连着看两块不再像两个 app。点卡片 = 打开那个敌人的详情卡：
              飞行敌人的入场路线就在那里画（ADR-0037 §6d）；地面那些没有路线可看。
-             这一档来几场写在第二行小字里。
+             第二行小字与出怪卡同口径写**攻击性**（ADR-0222），不再写「下一场 / 接下来两场」。
              **选卡阶段一结束就整组收掉**（用户 2026-12-05，ADR-0087）：`2 特训备战` 翻到
              `3 备战` 那一拍就收，不等回合翻页；过了选择回合也收（用户 2026-11-29）。 -->
         <template v-if="bountyOfferOpen && (bountyOffer.length || bountyOther)">
@@ -5911,7 +5914,7 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
                 <!-- 卡上**不挂任何机动标记**：飞行与否只影响悬停提示和点开后的路线块，不在卡面占位。 -->
                 <span class="st-title">
                   <span class="st-name">{{ o.entry.enemyName }}</span>
-                  <span class="st-meta">{{ bountyRoundsText(o.entry) }}</span>
+                  <span class="st-meta">{{ attackStyleTextOf(o.entry.enemyId) }}</span>
                 </span>
                 <span v-if="o.override" class="st-ov" :title="overrideTipText(o.override)">{{
                   OVERRIDE_BADGE
@@ -7702,7 +7705,7 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
 }
 .st-meta {
   overflow: hidden;
-  color: var(--ak-dim-2);
+  color: var(--ak-text);
   font-size: 8px;
   white-space: nowrap;
   text-overflow: ellipsis;
