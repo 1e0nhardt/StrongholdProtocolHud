@@ -83,7 +83,7 @@
 
 | 形态 | 体积 | 说明 |
 |---|---|---|
-| `StrongholdProtocolHud_0.2.0_x64-setup.exe` | 约 62 MB | 安装器：装到 `C:\Program Files\StrongholdProtocolHud`，带开始菜单 / 桌面快捷方式 / 卸载项，缺 WebView2 时会自动补 |
+| `StrongholdProtocolHud_0.2.1_x64-setup.exe` | 约 62 MB | 安装器：装到 `C:\Program Files\StrongholdProtocolHud`，带开始菜单 / 桌面快捷方式 / 卸载项，缺 WebView2 时会自动补 |
 | `stronghold-hud.exe` | 约 71 MB | 绿色单文件：放哪都能双击；没有卸载项，防火墙规则要自己删 |
 
 发布页另附 `SHA256SUMS.txt`（两个发行件的 sha256）与构建来源证明。
