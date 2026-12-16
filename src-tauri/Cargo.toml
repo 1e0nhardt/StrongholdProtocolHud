@@ -1,6 +1,6 @@
 [package]
 name = "stronghold-hud"
-version = "0.2.1"
+version = "0.2.2"
 description = "卫戍 HUD（StrongholdProtocolHud）：明日方舟「卫戍协议」的独立悬浮记录板"
 authors = ["StrongholdProtocolHud authors"]
 edition = "2021"
