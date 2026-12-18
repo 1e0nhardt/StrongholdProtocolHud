@@ -191,6 +191,11 @@ export interface RecItemUseView {
    * 其余道具 / 目标没解析到 = `null`。
    */
   targetName: string | null;
+  /**
+   * **驮兽储蓄罐**的金币增益（ADR-0225）：客户端 `shopCoin` 使用前后差在 1~6 → 数字；
+   * 对不上 / 没读到 → `null`（界面写「金币未确认」）；别的道具 → `undefined`（不显示金币）。
+   */
+  coinGain?: number | null;
 }
 
 /** 只有这 4 个一次性道具显示「这次的目标干员」（ADR-0225；按道具名认，普通 / 精锐同名）。 */
@@ -200,6 +205,9 @@ export const ITEM_USE_TARGET_NAMES: ReadonlySet<string> = new Set([
   "信标",
   "随身身份牌",
 ]);
+
+/** 驮兽储蓄罐：唯一显示「获得多少金币」的一次性道具（ADR-0225，按道具名认）。 */
+export const COIN_GAIN_ITEM_NAME = "驮兽储蓄罐";
 
 /**
  * 选卡落到的**非悬赏奖励**（ADR-0068）：R11 那种混合档不只有悬赏怪，还有别的奖励。
@@ -1103,6 +1111,16 @@ export function playerViewsOf(
             ITEM_USE_TARGET_NAMES.has(it.name) && u.target
               ? resolver.chessById(u.target, p.index).name
               : null;
+          // 驮兽储蓄罐：客户端 shopCoin 使用前后差 1~6 才算数（ADR-0225 实机验证过）；
+          // 其他道具不显示金币。老存档 / 没读到 / 对不上 → null（界面写未确认）。
+          let coinGain: number | null | undefined;
+          if (it.name === COIN_GAIN_ITEM_NAME) {
+            const gain =
+              typeof u.coinBefore === "number" && typeof u.coinAfter === "number"
+                ? u.coinAfter - u.coinBefore
+                : null;
+            coinGain = gain !== null && gain >= 1 && gain <= 6 ? gain : null;
+          }
           rows.push({
             round: u.round,
             item: u.item,
@@ -1110,6 +1128,7 @@ export function playerViewsOf(
             icon: it.charId,
             tier: it.tier,
             targetName,
+            coinGain,
           });
         }
         rows.sort((a, b) => a.round - b.round);

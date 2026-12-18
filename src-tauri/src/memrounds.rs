@@ -710,10 +710,8 @@ pub struct RecBoard {
     pub connect: Option<bool>,
     /// `connectStateType` 的**原始值**（诊断用；`-1` = 没读到）。用来实机核「掉线时到底翻成几」。
     pub connect_raw: i32,
-    /// **客户端金币**（`RunTimeScenePlayerData.shopCoin`；诊断 / 金币验证用，`None` = 没读到）。
+    /// **客户端金币**（`RunTimeScenePlayerData.shopCoin`；驮兽储蓄罐金币记录用，`None` = 没读到）。
     pub coin: Option<i32>,
-    /// **服务端金币**（`AutoChessBattlePreparationStatus.store.coin`；诊断 / 金币验证用，`None` = 没读到）。
-    pub server_coin: Option<i32>,
 }
 
 /// 一条漏怪明细（`AutoChessBattleEscapedEnemyInfo`）。
@@ -937,6 +935,11 @@ pub struct RecItemUse {
     pub item_inst: i32,
     /// 目标干员实例 id（323 的 `charChessInstId`）
     pub target_inst: i32,
+    /// 使用前**客户端金币**（`RunTimeScenePlayerData.shopCoin`；`None` = 没读到 / 同拍多条不分摊）
+    pub coin_before: Option<i32>,
+    /// 使用后**客户端金币**（第一次观察到金币变化时的值；`None` = 未确认）。
+    /// 只给前端按道具判（驮兽储蓄罐看 1~6 的差）；这里不挑道具、不校验金额。
+    pub coin_after: Option<i32>,
 }
 
 /// **首领回合里一名干员对领袖造成的伤害**（`Records.bossDamage` 的元素，ADR-0116）。
@@ -4403,15 +4406,6 @@ fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> P
                     // 自战漏因此全成了「未识别」—— 到底是 `status+0x58` 空、还是链上那份没认出来，
                     // 这一行直接给答案。
                     log_escape_diag(app, h, c.status_addr, cur_round, n_status, n_chain);
-                    // 金币验证探针（ADR-0225）：服务端 status 每位玩家的 `store.coin` 读一份，
-                    // 跟客户端 `shopCoin` 一起进 RecBoard（只给验证日志用，不上屏）。
-                    if let Some(a) = c.status_addr {
-                        for (uid, coin) in prep_store_coins_of_status(h, a) {
-                            if let Some(b) = boards.iter_mut().find(|b| b.index == uid) {
-                                b.server_coin = Some(coin);
-                            }
-                        }
-                    }
                     let self_index_now = scene.as_ref().map(|s| s.self_index).unwrap_or(0);
                     let new_escapes = b.absorb_at(
                         status.as_ref().map(|s| s.round).unwrap_or(0),
@@ -5741,39 +5735,6 @@ fn prep_entry_of(h: w::Handle, va: usize, self_index: i32) -> Option<usize> {
         .find(|(uid, _)| self_index > 0 && *uid == self_index)
         .or_else(|| entries.first())
         .map(|(_, a)| *a)
-}
-
-/// 服务端 `preparationStatus` 每位玩家的 **`store.coin`**（`AutoChessBattlePreparationStatus.store@0x20`
-/// → `AutoChessBattleStoreInfo`（`level@0x10 · coin@0x14`））。**金币验证探针用**（ADR-0225）。
-///
-/// 只收类名对得上 `AutoChessBattleStoreInfo`、金币在合理区间的条目；指针 / 类不对 → 这一位读不到，
-/// 绝不把别的字段当金币。
-#[cfg(target_os = "windows")]
-fn prep_store_coins_of_status(h: w::Handle, va: usize) -> Vec<(i32, i32)> {
-    let mut out = Vec::new();
-    for (uid, prep) in prep_entries_of_status(h, va) {
-        if uid <= 0 {
-            continue;
-        }
-        if let Some(coin) = prep_store_coin_of_entry(h, prep) {
-            out.push((uid, coin));
-        }
-    }
-    out
-}
-
-#[cfg(target_os = "windows")]
-fn prep_store_coin_of_entry(h: w::Handle, prep: usize) -> Option<i32> {
-    let store = w::rd_u64(h, prep + 0x20)? as usize;
-    if store == 0 {
-        return None;
-    }
-    let cls = w::rd_u64(h, store)?;
-    if w::class_name(h, cls).as_deref() != Some("AutoChessBattleStoreInfo") {
-        return None;
-    }
-    let coin = w::rd_i32(h, store + 0x14)?;
-    (0..=99_999).contains(&coin).then_some(coin)
 }
 
 /// 一条 prep 条目上的 `effectEnemies@0x60` → 这一位玩家因悬赏额外加来的怪。
@@ -11122,7 +11083,7 @@ fn runtime_player_status(h: w::Handle, va: usize) -> Option<(i32, i32, i32, bool
     ))
 }
 
-/// 客户端 `RunTimeScenePlayerData.shopCoin`（金币；金币验证探针用）。
+/// 客户端 `RunTimeScenePlayerData.shopCoin`（金币；驮兽储蓄罐金币记录用）。
 ///
 /// 10-23 起的布局在 **`+0x14`**（`index@0x10 · shopCoin@0x14 · maxDeploymentCnt@0x18 · playerStatus@0x20`）；
 /// 再早那套在 `+0x20`（`hp@0x14 · … · shopCoin@0x20`）。新旧用 `runtime_player_status` 同一条判据
@@ -11166,7 +11127,6 @@ fn read_players_from_dict(h: w::Handle, dict: usize) -> Vec<RecBoard> {
             connect: st.map(|x| x.5 == 1),
             connect_raw: st.map(|x| x.5).unwrap_or(-1),
             coin: runtime_player_coin(h, va as usize),
-            server_coin: None,
         });
     }
     out.sort_by_key(|b| b.index);
@@ -11372,7 +11332,6 @@ fn read_runtime_boards(h: w::Handle, addrs: &[(usize, u64)]) -> Vec<RecBoard> {
             connect: runtime_player_status(h, va).map(|x| x.5 == 1),
             connect_raw: runtime_player_status(h, va).map(|x| x.5).unwrap_or(-1),
             coin: runtime_player_coin(h, va),
-            server_coin: None,
         });
     }
     out.sort_by_key(|b| b.index);
@@ -12434,63 +12393,21 @@ type RecRoundCell = (
     Option<i32>,
 );
 
-/// 金币验证探针（临时，ADR-0225）：驮兽储蓄罐每次 323 使用前后，把客户端 `shopCoin`
-/// 与服务端 `store.coin` 都记进 app.log，核对哪个口径准。**不进 Records、不上屏**；
-/// 验证完（或确认后）把这一段删掉。
+/// 待观察的「一次装备使用 → 客户端金币第一次变化」（ADR-0225）。
 ///
-/// 字段含义：`before_*` = 使用前那一拍（上一轮 poll）；`last_*` = 上一次已记录的值，
-/// 防止同一变化刷多行；`ticks` = 已经等了多少拍（超时用）。
+/// 记录 `item_uses` 的下标（`index`）、使用前客户端 `shopCoin`（`before`）和已等拍数。
+/// 首次看到 `shopCoin` 变化就写回这条 `RecItemUse.coin_after`；超时则保持未确认。
+/// 不按道具挑（Rust 没有静态表）—— 前端只对驮兽储蓄罐显示 `+N 资金`。
+#[cfg(target_os = "windows")]
 #[derive(Clone, Debug)]
-struct CoinProbe {
-    seq: u64,
-    round: i32,
-    item: String,
-    target: String,
-    before_c: Option<i32>,
-    before_s: Option<i32>,
-    last_c: Option<i32>,
-    last_s: Option<i32>,
+struct CoinGainProbe {
+    index: usize,
+    before: i32,
     ticks: u32,
 }
 
-/// **本季（规程）驮兽储蓄罐** 的棋子 id 基名。金币验证探针只认这一个；
-/// 换季 id 会漂，验证完就删 —— 这不是正式口径。
-const COIN_PROBE_ITEM_BASE: &str = "chess_item_3_11_e";
-/// 等多少拍（约 0.5 s/拍 → 10 s）还没有两边的变化就超时收掉。
-const COIN_PROBE_TIMEOUT_TICKS: u32 = 20;
-
-fn is_coin_probe_item(item: &str) -> bool {
-    item.strip_prefix(COIN_PROBE_ITEM_BASE)
-        .map(|rest| rest == "_a" || rest == "_b")
-        .unwrap_or(false)
-}
-
-/// 金币验证探针的日志出口：只写生产日志（测试不碰真实 app.log）。
-fn coin_probe_log(msg: &str) {
-    #[cfg(not(test))]
-    crate::log_boot(msg);
-    #[cfg(test)]
-    let _ = msg;
-}
-
-fn coin_text(v: Option<i32>) -> String {
-    match v {
-        Some(x) => x.to_string(),
-        None => "?".to_string(),
-    }
-}
-
-fn coin_delta_text(before: Option<i32>, after: Option<i32>) -> String {
-    match (before, after) {
-        (Some(a), Some(b)) => format!("{:+}", b - a),
-        _ => "?".to_string(),
-    }
-}
-
-/// 两个值都在、且不一样才算「这次观察里看见它变了」（任一边读不到 → 不算）。
-fn coin_seen_change(before: Option<i32>, after: Option<i32>) -> bool {
-    matches!((before, after), (Some(a), Some(b)) if a != b)
-}
+/// 等多少拍（约 0.5 s/拍 → 10 s）还没有客户端金币变化就放弃确认。
+const COIN_GAIN_TIMEOUT_TICKS: u32 = 20;
 
 #[cfg(target_os = "windows")]
 #[derive(Default)]
@@ -12624,12 +12541,8 @@ struct RecBook {
     /// **(玩家序号, 实例 id) → 棋子 id**：本局每拍读到的所有棋子（跨拍保留 ——
     /// 消耗型道具离手之后，323 才到、或者下一拍才取到事件，还要靠这张表把实例对回 id）
     inst_chess: std::collections::BTreeMap<(i32, i32), String>,
-    /// 金币验证探针（临时，ADR-0225）：待观察的驮兽储蓄罐使用
-    coin_probes: Vec<CoinProbe>,
-    /// 金币验证探针的编号（日志里 #N 对同一组前后行）
-    coin_probe_seq: u64,
-    /// 上一次记过的客户端 / 服务端金币不一致（相同的差异不重复刷日志）
-    last_coin_mismatch: Option<(i32, i32)>,
+    /// 金币记录（ADR-0225）：待观察的装备使用（等客户端 `shopCoin` 第一次变化，写回 `coin_after`）
+    coin_probes: Vec<CoinGainProbe>,
     /// 昵称与策略（`StaticScenePlayerData`，**昵称**整局不变；策略可能被换，见 `bands`）
     names: std::collections::BTreeMap<i32, (Option<String>, Option<String>)>,
     /// 抓包 `300` 给的那份策略（每人一份，**整局不变** —— 它是开局策略）。
@@ -12977,10 +12890,9 @@ impl RecBook {
         round: i32,
         self_index: i32,
         events: Vec<crate::netsniff::ItemUseEvent>,
-    ) -> Vec<RecItemUse> {
-        let mut added = Vec::new();
+    ) {
         if !(1..=15).contains(&round) {
-            return added;
+            return;
         }
         for ev in events {
             let Some(item) = self.chess_of_inst(self_index, ev.equip_inst) else {
@@ -12990,106 +12902,54 @@ impl RecBook {
                 continue;
             }
             let target = self.chess_of_inst(self_index, ev.char_inst).unwrap_or_default();
-            let row = RecItemUse {
+            self.item_uses.push(RecItemUse {
                 round,
                 item,
                 target,
                 item_inst: ev.equip_inst,
                 target_inst: ev.char_inst,
-            };
-            self.item_uses.push(row.clone());
-            added.push(row);
-        }
-        added
-    }
-
-    /// 金币验证探针（临时，ADR-0225）：一次驮兽储蓄罐的使用。记下「使用前 / 当前」两行；
-    /// 两边金币在后续拍里变化时再补记；两边都从 before 变过、或超时 → 收掉。
-    fn start_coin_probe(
-        &mut self,
-        round: i32,
-        u: &RecItemUse,
-        before: (Option<i32>, Option<i32>),
-        cur: Option<(Option<i32>, Option<i32>)>,
-    ) {
-        let Some((cur_c, cur_s)) = cur else {
-            // 这一拍连自己那块布阵都没有：没有当前值可记，不起探针
-            return;
-        };
-        self.coin_probe_seq = self.coin_probe_seq.saturating_add(1);
-        let seq = self.coin_probe_seq;
-        let p = CoinProbe {
-            seq,
-            round,
-            item: u.item.clone(),
-            target: u.target.clone(),
-            before_c: before.0,
-            before_s: before.1,
-            last_c: cur_c,
-            last_s: cur_s,
-            ticks: 0,
-        };
-        coin_probe_log(&format!(
-            "[coin-probe] #{seq} R{round} item={} target={} 使用前 C(客户端)={} S(服务端)={} 当前 C(客户端)={} S(服务端)={}",
-            p.item,
-            if p.target.is_empty() { "-" } else { p.target.as_str() },
-            coin_text(p.before_c),
-            coin_text(p.before_s),
-            coin_text(cur_c),
-            coin_text(cur_s),
-        ));
-        let both_changed = coin_seen_change(p.before_c, cur_c) && coin_seen_change(p.before_s, cur_s);
-        if !both_changed {
-            self.coin_probes.push(p);
+                coin_before: None,
+                coin_after: None,
+            });
         }
     }
 
-    /// 每拍更新待观察的驮兽探针：客户端 / 服务端金币有一边变化就记一行（累计对使用前的差）；
-    /// 两边都从使用前变过、或超时（约 10 s）就收掉。
-    fn poll_coin_probes(&mut self, cur: Option<(Option<i32>, Option<i32>)>) {
-        let Some((cur_c, cur_s)) = cur else {
-            return;
-        };
+    /// 给一条 `item_uses` 准备金币记录（ADR-0225）：`before` 是使用前那一拍读到的客户端金币，
+    /// `cur` 是这一拍；当前已经变了就写 `coin_after`，否则挂起等下一次变化（超时放弃）。
+    ///
+    /// 只在「这一拍恰好新增 1 条 323」时调用（同拍多条不分摊金币）。
+    fn start_coin_probe(&mut self, index: usize, before: Option<i32>, cur: Option<i32>) {
+        let Some(before) = before else { return };
+        let Some(row) = self.item_uses.get_mut(index) else { return };
+        row.coin_before = Some(before);
+        if let Some(c) = cur {
+            if c != before {
+                row.coin_after = Some(c);
+                return;
+            }
+        }
+        self.coin_probes.push(CoinGainProbe { index, before, ticks: 0 });
+    }
+
+    /// 每拍看挂起的金币记录：客户端 `shopCoin` 第一次变化就写回 `coin_after`；换回合或超时放弃。
+    fn poll_coin_probes(&mut self, round: i32, cur: Option<i32>) {
         let mut keep = Vec::new();
         for mut p in self.coin_probes.drain(..) {
-            let grew = |prev: Option<i32>, now: Option<i32>| matches!(now, Some(v) if prev != Some(v));
-            let changed = grew(p.last_c, cur_c) || grew(p.last_s, cur_s);
-            if changed {
-                coin_probe_log(&format!(
-                    "[coin-probe] #{} R{} item={} 金币变化 C(客户端)={}→{} ({}) S(服务端)={}→{} ({})",
-                    p.seq,
-                    p.round,
-                    p.item,
-                    coin_text(p.before_c),
-                    coin_text(cur_c),
-                    coin_delta_text(p.before_c, cur_c),
-                    coin_text(p.before_s),
-                    coin_text(cur_s),
-                    coin_delta_text(p.before_s, cur_s),
-                ));
-                p.last_c = cur_c;
-                p.last_s = cur_s;
-            }
-            let settled =
-                coin_seen_change(p.before_c, cur_c) && coin_seen_change(p.before_s, cur_s);
             p.ticks = p.ticks.saturating_add(1);
-            if settled {
+            let Some(row) = self.item_uses.get(p.index) else { continue };
+            if round > 0 && row.round != round {
                 continue;
             }
-            if p.ticks < COIN_PROBE_TIMEOUT_TICKS {
+            if let Some(c) = cur {
+                if c != p.before {
+                    if let Some(row) = self.item_uses.get_mut(p.index) {
+                        row.coin_after = Some(c);
+                    }
+                    continue;
+                }
+            }
+            if p.ticks < COIN_GAIN_TIMEOUT_TICKS {
                 keep.push(p);
-            } else {
-                coin_probe_log(&format!(
-                    "[coin-probe] #{} R{} item={} 超时（{} 拍） 使用前 C(客户端)={} S(服务端)={} 现在 C(客户端)={} S(服务端)={}",
-                    p.seq,
-                    p.round,
-                    p.item,
-                    p.ticks,
-                    coin_text(p.before_c),
-                    coin_text(p.before_s),
-                    coin_text(cur_c),
-                    coin_text(cur_s),
-                ));
             }
         }
         self.coin_probes = keep;
@@ -13134,37 +12994,21 @@ impl RecBook {
         }
         // 本机玩家这一拍收到的 323 事件（抓包线程写进队列）：按当前回合落成 itemUses。
         // 回合号这一拍没读到（≤ 0）→ 事件直接丢弃，不留在队列里等下一拍错位。
-        // 金币验证探针（临时，ADR-0225）：使用前 = 自身上一拍（self.players 还没换这一拍），
-        // 当前 = 这一拍的 boards；C 是客户端 shopCoin、S 是服务端 store.coin。
-        let prev_coin = self
-            .players
-            .get(&self_index)
-            .map(|b| (b.coin, b.server_coin))
-            .unwrap_or((None, None));
+        // 金币记录（ADR-0225）：使用前 = 自身上一拍（self.players 还没换这一拍），
+        // 当前 = 这一拍的 boards；只记客户端 `shopCoin`（服务端内存 store.coin 不跟手，不采用）。
+        let prev_coin = self.players.get(&self_index).and_then(|b| b.coin);
         let cur_coin = boards
             .iter()
             .find(|b| b.index == self_index)
-            .map(|b| (b.coin, b.server_coin));
+            .and_then(|b| b.coin);
+        let first_new = self.item_uses.len();
         let uses = crate::netsniff::take_item_uses();
-        let added = self.absorb_item_uses(round, self_index, uses);
+        self.absorb_item_uses(round, self_index, uses);
         if self_index > 0 {
-            // 两个来源不一致时记一行（相同差异不重复刷）；一致就清掉记忆
-            if let Some((Some(c), Some(s))) = cur_coin {
-                if c != s {
-                    let pair = (c, s);
-                    if self.last_coin_mismatch != Some(pair) {
-                        coin_probe_log(&format!(
-                            "[coin] R{round} P{self_index} 不一致 C(客户端)={c} S(服务端)={s}"
-                        ));
-                        self.last_coin_mismatch = Some(pair);
-                    }
-                } else {
-                    self.last_coin_mismatch = None;
-                }
-            }
-            self.poll_coin_probes(cur_coin);
-            for u in added.iter().filter(|u| is_coin_probe_item(&u.item)) {
-                self.start_coin_probe(round, u, prev_coin, cur_coin);
+            self.poll_coin_probes(round, cur_coin);
+            // 同拍新增恰好 1 条 → 金币变化才归它；0 条 / 多条都不分摊，留未确认
+            if self.item_uses.len() == first_new + 1 {
+                self.start_coin_probe(first_new, prev_coin, cur_coin);
             }
         }
         // **策略 / 指令按回合记**（用户 2026-11-28）：策略会被道具换掉、追随者们每回合换，
@@ -21918,33 +21762,46 @@ mod rec_round_tests {
     }
 
     #[test]
-    fn 金币探针只认驮兽并按客户端服务端金币收口() {
-        use super::{is_coin_probe_item, RecBook, RecItemUse};
-        let u = RecItemUse {
-            round: 5,
+    fn 客户端金币差写进_item_uses() {
+        use super::{RecBook, RecItemUse};
+        let row = |round| RecItemUse {
+            round,
             item: "chess_item_3_11_e_a".into(),
             target: String::new(),
             item_inst: 1,
             target_inst: 0,
+            coin_before: None,
+            coin_after: None,
         };
-        assert!(is_coin_probe_item("chess_item_3_11_e_a"));
-        assert!(is_coin_probe_item("chess_item_3_11_e_b"));
-        assert!(!is_coin_probe_item("chess_item_3_15_e_a"));
         let mut b = RecBook::default();
-        // 客户端先变、服务端滞后：还没收口，留一条待观察
-        b.start_coin_probe(5, &u, (Some(7), Some(7)), Some((Some(11), Some(7))));
+        // 这一拍已经变了：直接写 before / after
+        b.item_uses.push(row(5));
+        b.start_coin_probe(0, Some(11), Some(16));
+        assert_eq!(b.item_uses[0].coin_before, Some(11));
+        assert_eq!(b.item_uses[0].coin_after, Some(16));
+        assert!(b.coin_probes.is_empty());
+        // 这一拍还没变：挂起，后面变了才写 after
+        b.item_uses.push(row(5));
+        b.start_coin_probe(1, Some(7), Some(7));
+        assert_eq!(b.item_uses[1].coin_before, Some(7));
+        assert_eq!(b.item_uses[1].coin_after, None);
         assert_eq!(b.coin_probes.len(), 1);
-        // 服务端也变到 11 → 收口
-        b.poll_coin_probes(Some((Some(11), Some(11))));
+        b.poll_coin_probes(5, Some(11));
+        assert_eq!(b.item_uses[1].coin_after, Some(11));
         assert!(b.coin_probes.is_empty());
-        // 两边同一拍都变 → 直接收口，不留待观察
-        b.start_coin_probe(5, &u, (Some(7), Some(7)), Some((Some(11), Some(11))));
+        // 换回合才变：放弃（不让下一回合的收支冒充这次金币）
+        b.item_uses.push(row(6));
+        b.start_coin_probe(2, Some(7), Some(7));
+        b.poll_coin_probes(7, Some(9));
+        assert_eq!(b.item_uses[2].coin_after, None);
         assert!(b.coin_probes.is_empty());
-        // 一直不变 → 超时收掉
-        b.start_coin_probe(5, &u, (Some(7), Some(7)), Some((Some(7), Some(7))));
-        for _ in 0..super::COIN_PROBE_TIMEOUT_TICKS {
-            b.poll_coin_probes(Some((Some(7), Some(7))));
+        // 一直不变：超时收掉，after 仍为空
+        b.item_uses.push(row(7));
+        b.start_coin_probe(3, Some(7), Some(7));
+        for _ in 0..super::COIN_GAIN_TIMEOUT_TICKS {
+            b.poll_coin_probes(7, Some(7));
         }
+        assert_eq!(b.item_uses[3].coin_after, None);
         assert!(b.coin_probes.is_empty());
     }
 }

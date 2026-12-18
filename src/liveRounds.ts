@@ -1120,6 +1120,10 @@ export interface RecItemUse {
   itemInst?: number;
   /** 目标干员实例 id（0 = 没读到） */
   targetInst?: number;
+  /** 使用前客户端金币（`RunTimeScenePlayerData.shopCoin`；没读到 / 同拍多条不分摊 → `null` / 缺省） */
+  coinBefore?: number | null;
+  /** 使用后客户端金币（第一次观察到变化时的值；没确认 → `null` / 缺省） */
+  coinAfter?: number | null;
 }
 
 /**

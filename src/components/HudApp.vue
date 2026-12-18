@@ -6504,6 +6504,9 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
                     />
                     <span v-else class="rec-pick-glyph">装</span>
                     <span class="rec-leak-name">{{ u.name }}</span>
+                    <span v-if="u.coinGain !== undefined" class="rec-item-gain">
+                      {{ u.coinGain === null ? "金币未确认" : `+${u.coinGain} 资金` }}
+                    </span>
                     <span v-if="u.targetName" class="rec-item-target">→ {{ u.targetName }}</span>
                   </span>
                 </div>
@@ -9559,6 +9562,14 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
   white-space: nowrap;
   color: #8d94a3;
   font-size: 9px;
+}
+/* 驮兽储蓄罐的金币（ADR-0225）：确认到 1~6 才写数字，否则「金币未确认」 */
+.rec-item-gain {
+  flex: none;
+  color: #d8b071;
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .rec-token {
   padding: 0 2px;

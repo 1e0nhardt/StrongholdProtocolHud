@@ -3684,6 +3684,16 @@ check(
         itemType: "EQUIP",
         trapDuration: 0,
       },
+      {
+        chessId: "chess_item_3_11_e_a",
+        identifier: 904,
+        tier: 3,
+        isGolden: false,
+        charId: "trap_savings",
+        charName: "驮兽储蓄罐",
+        itemType: "EQUIP",
+        trapDuration: 0,
+      },
     ],
     operators: [],
     players: [],
@@ -3708,6 +3718,28 @@ check(
       { round: 13, item: "chess_item_1_03_e_a", target: "chess_char_1_20_a" },
       { round: 14, item: "chess_item_1_01_e_a", target: "chess_char_1_20_a" },
       { round: 15, item: "chess_item_2_07_e_a", target: "chess_char_1_20_a" },
+      {
+        round: 16,
+        item: "chess_item_3_11_e_a",
+        target: "chess_char_1_20_a",
+        coinBefore: 11,
+        coinAfter: 16,
+      },
+      {
+        round: 17,
+        item: "chess_item_3_11_e_a",
+        target: "",
+        coinBefore: 10,
+        coinAfter: 8,
+      },
+      {
+        round: 18,
+        item: "chess_item_3_11_e_a",
+        target: "",
+        coinBefore: 3,
+        coinAfter: 10,
+      },
+      { round: 19, item: "chess_item_3_11_e_a", target: "" },
     ],
   };
   const look = {
@@ -3724,22 +3756,32 @@ check(
   const oldViews = playerViewsOf({ ...itemRecords, itemUses: undefined }, itemResolver, look, 1);
   const uses = self?.itemUses ?? [];
   check(
-    "一次性道具使用（ADR-0225）：只留消耗型、只有本人卡、4 个道具带目标干员、老存档 undefined",
+    "一次性道具使用（ADR-0225）：只留消耗型、只有本人卡、4 个道具带目标、驮兽金币 1~6、老存档 undefined",
     itemResolver.chessById("chess_item_5_04_e_a", 1).consume === true &&
       itemResolver.chessById("chess_item_1_03_e_a", 1).consume === true &&
       itemResolver.chessById("chess_item_1_01_e_a", 1).consume === false &&
       itemResolver.chessById("chess_char_1_20_a", 1).consume === false &&
-      uses.length === 3 &&
+      uses.length === 7 &&
       uses[0]?.round === 12 &&
       uses[0]?.name === "博士投影" &&
       uses[0]?.targetName === "甲" &&
       uses[0]?.icon === "trap_proj" &&
+      uses[0]?.coinGain === undefined &&
       uses[1]?.round === 13 &&
       uses[1]?.name === "盟约之币" &&
       uses[1]?.targetName === null &&
       uses[2]?.round === 15 &&
       uses[2]?.name === "见钱眼开玩偶" &&
       uses[2]?.targetName === null &&
+      uses[3]?.round === 16 &&
+      uses[3]?.name === "驮兽储蓄罐" &&
+      uses[3]?.coinGain === 5 &&
+      uses[4]?.round === 17 &&
+      uses[4]?.coinGain === null &&
+      uses[5]?.round === 18 &&
+      uses[5]?.coinGain === null &&
+      uses[6]?.round === 19 &&
+      uses[6]?.coinGain === null &&
       other?.itemUses === undefined &&
       oldViews.find((v) => v.index === 1)?.itemUses === undefined,
   );
