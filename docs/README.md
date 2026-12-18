@@ -205,6 +205,7 @@
 | [`adr/0222-bounty-pick-highlight-and-card-meta.md`](./adr/0222-bounty-pick-highlight-and-card-meta.md) | ADR-0222：悬赏选卡屏不提前高亮回合类型；悬赏卡第二行统一写攻击性；小字改白 | ① 悬赏选卡屏（`bountyPicking`，与 ADR-0195 同一判据）期间，「出现回合」计数行 |
 | [`adr/0223-remove-output-anchors-keep-data.md`](./adr/0223-remove-output-anchors-keep-data.md) | ADR-0223：输出卡榜单下三行锚点下线，数据只留在对局记录（存档） | 实况窗「输出」卡里「对领袖 · 榜单前三」下面的三行 —— |
 | [`adr/0224-battle-duration-game-seconds.md`](./adr/0224-battle-duration-game-seconds.md) | ADR-0224：战斗时长统一显示为「游戏时间 N秒」 | 所有「战斗时长」统一显示成 **游戏时间 N秒**（整数秒、`gameSecs` 口径）， |
+| [`adr/0225-consumable-item-use-in-record.md`](./adr/0225-consumable-item-use-in-record.md) | ADR-0225：对局记录里的本机一次性道具使用 | 对局记录新增 `records.itemUses`：把本机玩家「把道具装到干员身上」的每次动作按 |
 
 
 ## guides —— 操作手册

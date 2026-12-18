@@ -3628,6 +3628,135 @@ check(
   );
 }
 
+// ── 一次性道具使用（ADR-0225）：记录视图只留消耗型、只给目标干员 4 个道具、只挂本人卡 ──
+{
+  const { playerViewsOf } = hudRecordsKernel;
+  const { createChessResolver } = chessIdentityKernel;
+  const itemResolver = createChessResolver({
+    charChesses: [
+      {
+        chessId: "chess_char_1_20_a",
+        identifier: 100,
+        tier: 1,
+        isGolden: false,
+        charId: "char_1",
+        charName: "甲",
+      },
+    ],
+    trapChesses: [
+      {
+        chessId: "chess_item_5_04_e_a",
+        identifier: 900,
+        tier: 5,
+        isGolden: false,
+        charId: "trap_proj",
+        charName: "博士投影",
+        itemType: "EQUIP",
+        trapDuration: 0,
+      },
+      {
+        chessId: "chess_item_1_03_e_a",
+        identifier: 901,
+        tier: 1,
+        isGolden: false,
+        charId: "trap_coin",
+        charName: "盟约之币",
+        itemType: "EQUIP",
+        trapDuration: 0,
+      },
+      {
+        chessId: "chess_item_1_01_e_a",
+        identifier: 902,
+        tier: 1,
+        isGolden: false,
+        charId: "trap_hammer",
+        charName: "维式重锤",
+        itemType: "EQUIP",
+        trapDuration: -1,
+      },
+      {
+        chessId: "chess_item_2_07_e_a",
+        identifier: 903,
+        tier: 2,
+        isGolden: false,
+        charId: "trap_doll",
+        charName: "见钱眼开玩偶",
+        itemType: "EQUIP",
+        trapDuration: 0,
+      },
+    ],
+    operators: [],
+    players: [],
+  });
+  const player = (index) => ({
+    index,
+    name: `P${index}`,
+    band: null,
+    hp: 20,
+    shopLv: 1,
+    chess: [],
+    bonds: [],
+    rounds: [],
+    escaped: [],
+    selfLeaks: [],
+  });
+  const itemRecords = {
+    selfIndex: 1,
+    players: [player(1), player(2)],
+    itemUses: [
+      { round: 12, item: "chess_item_5_04_e_a", target: "chess_char_1_20_a" },
+      { round: 13, item: "chess_item_1_03_e_a", target: "chess_char_1_20_a" },
+      { round: 14, item: "chess_item_1_01_e_a", target: "chess_char_1_20_a" },
+      { round: 15, item: "chess_item_2_07_e_a", target: "chess_char_1_20_a" },
+    ],
+  };
+  const look = {
+    bond: () => null,
+    bondIdent: () => null,
+    band: () => null,
+    bandByEffect: () => null,
+    enemy: (id) => id,
+    bondsOfChess: () => [],
+  };
+  const views = playerViewsOf(itemRecords, itemResolver, look, 1);
+  const self = views.find((v) => v.index === 1);
+  const other = views.find((v) => v.index === 2);
+  const oldViews = playerViewsOf({ ...itemRecords, itemUses: undefined }, itemResolver, look, 1);
+  const uses = self?.itemUses ?? [];
+  check(
+    "一次性道具使用（ADR-0225）：只留消耗型、只有本人卡、4 个道具带目标干员、老存档 undefined",
+    itemResolver.chessById("chess_item_5_04_e_a", 1).consume === true &&
+      itemResolver.chessById("chess_item_1_03_e_a", 1).consume === true &&
+      itemResolver.chessById("chess_item_1_01_e_a", 1).consume === false &&
+      itemResolver.chessById("chess_char_1_20_a", 1).consume === false &&
+      uses.length === 3 &&
+      uses[0]?.round === 12 &&
+      uses[0]?.name === "博士投影" &&
+      uses[0]?.targetName === "甲" &&
+      uses[0]?.icon === "trap_proj" &&
+      uses[1]?.round === 13 &&
+      uses[1]?.name === "盟约之币" &&
+      uses[1]?.targetName === null &&
+      uses[2]?.round === 15 &&
+      uses[2]?.name === "见钱眼开玩偶" &&
+      uses[2]?.targetName === null &&
+      other?.itemUses === undefined &&
+      oldViews.find((v) => v.index === 1)?.itemUses === undefined,
+  );
+  // 摆放：自己那张卡里，`一次性道具` 紧跟在漏怪明细下方、在机变选择上方（用户 2026-12-18）
+  const hudSrc = read("src", "components", "HudApp.vue");
+  const leakAt = hudSrc.indexOf("漏怪回合数: {{ p.leakRounds }}");
+  const itemAt = hudSrc.indexOf('<span class="rec-leaks-h">一次性道具</span>');
+  const pickAt = hudSrc.indexOf('<span class="rec-leaks-h">机变选择</span>');
+  check(
+    "一次性道具块在自己卡的漏怪明细下方（ADR-0225）",
+    leakAt > 0 &&
+      itemAt > leakAt &&
+      pickAt > itemAt &&
+      /<div v-if="p\.self" class="rec-leaks">[\s\S]{0,200}一次性道具/.test(hudSrc),
+  );
+}
+
 // ── 记录视图纯内核（ADR-0107 / 0151 / 0157 / 0158）：fixture 直接对拍 ──
 {
   const {

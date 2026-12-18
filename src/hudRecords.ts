@@ -21,6 +21,7 @@ import type {
   RecChess,
   RecEscape,
   RecHelpBattle,
+  RecItemUse,
   Records,
 } from "./liveRounds";
 import type { ChessResolver } from "./chessIdentity";
@@ -171,6 +172,34 @@ export interface RecSelfLeakView {
   /** 只有数量、没有明细的只数（`count` 减去明细合并后的总数；界面画「另有 N 只（未识别）」） */
   missing: number;
 }
+
+/**
+ * 一条**一次性道具使用**（`Records.itemUses` 过滤 / 投影后的展示行；ADR-0225）。
+ *
+ * `Records.itemUses` 是 323 的原始装备使用（含非消耗型）；这里只留 `consume` 为真的道具。
+ */
+export interface RecItemUseView {
+  round: number;
+  item: string;
+  /** 道具名（静态表查不到 = 原 id） */
+  name: string;
+  /** 道具图标键（`trapChesses.charId`；null = 不画） */
+  icon: string | null;
+  tier: number;
+  /**
+   * 目标干员名：**只有 博士投影 / 拟态物质 / 信标 / 随身身份牌** 显示（用户 2026-12-18）；
+   * 其余道具 / 目标没解析到 = `null`。
+   */
+  targetName: string | null;
+}
+
+/** 只有这 4 个一次性道具显示「这次的目标干员」（ADR-0225；按道具名认，普通 / 精锐同名）。 */
+export const ITEM_USE_TARGET_NAMES: ReadonlySet<string> = new Set([
+  "博士投影",
+  "拟态物质",
+  "信标",
+  "随身身份牌",
+]);
 
 /**
  * 选卡落到的**非悬赏奖励**（ADR-0068）：R11 那种混合档不只有悬赏怪，还有别的奖励。
@@ -345,6 +374,13 @@ export interface RecPlayerView {
   selfLeaks: RecSelfLeakView[];
   /** 自战漏掉的**总数**（`selfLeaks` 相加；0 = 没读到） */
   selfLeakTotal: number;
+  /**
+   * 本机玩家的**一次性道具使用**（ADR-0225）：`Records.itemUses` 过滤掉非消耗型后的行。
+   *
+   * 只有自己那张卡有：`undefined` = 这一格不存在（老存档 / 别的玩家），
+   * `[]` = 有记录但这局没使用。
+   */
+  itemUses?: RecItemUseView[];
   /** 这个人现在**还连着吗**（`undefined` = 老存档 / 没读到） */
   online?: boolean;
   /** 第一次看到这个人**掉线**的回合（没掉线 = `undefined`） */
@@ -1054,6 +1090,31 @@ export function playerViewsOf(
       for (const e of allRows) {
         if (e.enemy && bountyKeys.has(`${e.round}|${e.enemy}`)) e.bounty = true;
       }
+      // **一次性道具使用**（ADR-0225）：只有自己那张卡有；老存档没有 `itemUses` → undefined。
+      // `Records.itemUses` 是所有装备使用（323），这里只留消耗型（`ChessEntry.consume`）；
+      // 目标干员只给 4 个指定道具，其余 / 没解析到都为 null。
+      let itemUses: RecItemUseView[] | undefined;
+      if (p.index === self && Array.isArray(records.itemUses)) {
+        const rows: RecItemUseView[] = [];
+        for (const u of records.itemUses as RecItemUse[]) {
+          const it = resolver.chessById(u.item, p.index);
+          if (!it.item || !it.consume) continue;
+          const targetName =
+            ITEM_USE_TARGET_NAMES.has(it.name) && u.target
+              ? resolver.chessById(u.target, p.index).name
+              : null;
+          rows.push({
+            round: u.round,
+            item: u.item,
+            name: it.name,
+            icon: it.charId,
+            tier: it.tier,
+            targetName,
+          });
+        }
+        rows.sort((a, b) => a.round - b.round);
+        itemUses = rows;
+      }
       return {
         index: p.index,
         self: p.index === self,
@@ -1097,6 +1158,7 @@ export function playerViewsOf(
             };
           }),
         selfLeakTotal: (p.selfLeaks ?? []).reduce((n, s) => n + Math.max(s.count, (s.escapes ?? []).length), 0),
+        itemUses,
         // 掉线标记（`connectStateType`）：老存档没有 → undefined，卡上不标
         online: typeof p.online === "boolean" ? p.online : undefined,
         offlineAt: typeof p.offlineAt === "number" && p.offlineAt > 0 ? p.offlineAt : undefined,

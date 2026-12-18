@@ -6479,6 +6479,34 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
                     </template>
                   </span>
                 </div>
+                <!-- **一次性道具使用**（ADR-0225）：只有自己那张卡有；放在漏怪明细下方。
+                     数据只记本机 323 事件；展示再按 `trapDuration === 0` 过滤成消耗型。
+                     博士投影 / 拟态物质 / 信标 / 随身身份牌 带目标干员（内核已判）。 -->
+                <div v-if="p.self" class="rec-leaks">
+                  <span class="rec-leaks-head">
+                    <span class="rec-leaks-h">一次性道具</span>
+                  </span>
+                  <span v-if="p.itemUses === undefined" class="ia-dim">旧存档没有记录</span>
+                  <span v-else-if="!p.itemUses.length" class="ia-dim">本局没有使用</span>
+                  <span
+                    v-for="(u, i) in p.itemUses ?? []"
+                    :key="`${u.round}-${u.item}-${i}`"
+                    class="rec-leak-row"
+                    :title="`第 ${u.round} 回合使用「${u.name}」${u.targetName ? ` → ${u.targetName}` : ''}`"
+                  >
+                    <span class="rec-r">R{{ u.round }}</span>
+                    <HudIcon
+                      v-if="u.icon && hasHudIcon('item', u.icon)"
+                      kind="item"
+                      :name="u.icon"
+                      :size="14"
+                      class="rec-pick-face"
+                    />
+                    <span v-else class="rec-pick-glyph">装</span>
+                    <span class="rec-leak-name">{{ u.name }}</span>
+                    <span v-if="u.targetName" class="rec-item-target">→ {{ u.targetName }}</span>
+                  </span>
+                </div>
                 <!-- **谁选了第几张**（用户 2026-11-27）：`playersQueue[].choice` 直接读出来的。
                      纯增益类的悬赏也只有这一段有；「谁选了哪张」这一个问题它已经答全，所以
                      2026-12-10 删掉了上面那段「因悬赏多了什么怪」（ADR-0155）。
@@ -9521,6 +9549,16 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+/* 一次性道具的目标干员（ADR-0225）：跟道具名同一行，压暗一档 */
+.rec-item-target {
+  flex: none;
+  max-width: 46%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #8d94a3;
+  font-size: 9px;
 }
 .rec-token {
   padding: 0 2px;

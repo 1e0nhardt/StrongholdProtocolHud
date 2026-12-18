@@ -912,6 +912,14 @@ export interface Records {
    */
   picks?: RecPick[];
   /**
+   * **本机玩家把道具装到干员身上的流水**（Rust `Records.itemUses`，ADR-0225；按回合升序）。
+   *
+   * 来源是本机上行 `UseEquipUp`（323）：`equipChessInstId` 是道具实例、`charChessInstId`
+   * 是目标干员实例。**不是只有消耗型** —— 每次装装备都记；前端按静态数据
+   * `trapChesses.trapDuration === 0` 过滤出一次性道具。老存档没有这一格 → `undefined`。
+   */
+  itemUses?: RecItemUse[];
+  /**
    * **每回合每人的盟约层数**（Rust `Records.bondLayers`；服务端那份
    * `AutoChessBattlePreparationStatus.bonds`，不是客户端 `GarrisonBond`）。
    *
@@ -1098,6 +1106,20 @@ export interface RecPick {
   unitId: string;
   /** 那张卡的槽位号 */
   slot: number;
+}
+
+/** 一条**本机装备使用**（`Records.itemUses` 的元素，ADR-0225）：上行 `UseEquipUp`（323）的原值解析。 */
+export interface RecItemUse {
+  /** 使用时的回合（1~15） */
+  round: number;
+  /** 道具棋子 id（`chess_item_*`；是不是消耗型由静态数据判） */
+  item: string;
+  /** 目标干员棋子 id（`chess_char_*`；没解析到 = 空串） */
+  target: string;
+  /** 道具实例 id（0 = 没读到） */
+  itemInst?: number;
+  /** 目标干员实例 id（0 = 没读到） */
+  targetInst?: number;
 }
 
 /**

@@ -915,6 +915,26 @@ pub struct RecPick {
     pub slot: i32,
 }
 
+/// 本机玩家的一次「把道具装到干员身上」事件（`Records.itemUses`，ADR-0225）。
+///
+/// 来源：本机上行 `UseEquipUp`（323）—— `equipChessInstId` 是道具实例、`charChessInstId`
+/// 是目标干员实例。这里只记**原始事件 + 解析出的棋子 id**：是不是消耗型、要不要显示目标，
+/// 由前端按静态数据判（`trapDuration === 0` / 只给 4 个道具显示目标）。
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecItemUse {
+    /// 使用时的回合号（1~15；回合号没读到的那一拍不记）
+    pub round: i32,
+    /// 道具棋子 id（`chess_item_*`）
+    pub item: String,
+    /// 目标干员棋子 id（`chess_char_*`；没解析到 = 空串）
+    pub target: String,
+    /// 道具实例 id（323 的 `equipChessInstId`）
+    pub item_inst: i32,
+    /// 目标干员实例 id（323 的 `charChessInstId`）
+    pub target_inst: i32,
+}
+
 /// **首领回合里一名干员对领袖造成的伤害**（`Records.bossDamage` 的元素，ADR-0116）。
 ///
 /// 来源是游戏自己的排行数据（`AutoChessBattleStatusDataModel.bossDamageList`），
@@ -1062,6 +1082,10 @@ pub struct Records {
     pub bounties: Vec<RecBounty>,
     /// 整局的**选卡流水**（按回合升序；谁在悬赏档里选了第几张 —— 直接读出来的）
     pub picks: Vec<RecPick>,
+    /// **本机玩家把道具装到干员身上的流水**（上行 323，ADR-0225；按回合升序）。
+    ///
+    /// 老存档没有这一格 → `None`；新局即使没有一条也写 `[]`（前端据此区分「没记录」与「没使用」）。
+    pub item_uses: Vec<RecItemUse>,
     /// **每回合每人的盟约层数**（服务端 `AutoChessBattlePreparationStatus.bonds`）。
     ///
     /// 为什么单独一张表、而不是塞进 `players[].rounds[].bonds`：那份 `bonds` 来自**客户端**
@@ -12466,6 +12490,11 @@ struct RecBook {
     offline_since: std::collections::BTreeMap<i32, i32>,
     /// 每位玩家的最新一拍（生命 / 金币 / 商店等级 / 上限 / 当前布阵）
     players: std::collections::BTreeMap<i32, RecBoard>,
+    /// **本机玩家把道具装到干员身上的流水**（上行 323，ADR-0225；按回合升序）
+    item_uses: Vec<RecItemUse>,
+    /// **(玩家序号, 实例 id) → 棋子 id**：本局每拍读到的所有棋子（跨拍保留 ——
+    /// 消耗型道具离手之后，323 才到、或者下一拍才取到事件，还要靠这张表把实例对回 id）
+    inst_chess: std::collections::BTreeMap<(i32, i32), String>,
     /// 昵称与策略（`StaticScenePlayerData`，**昵称**整局不变；策略可能被换，见 `bands`）
     names: std::collections::BTreeMap<i32, (Option<String>, Option<String>)>,
     /// 抓包 `300` 给的那份策略（每人一份，**整局不变** —— 它是开局策略）。
@@ -12781,6 +12810,60 @@ impl RecBook {
         true
     }
 
+    /// `(玩家序号, 实例 id)` → 棋子 id。自己序号已知就只看自己那行；未知时全表找、**唯一才用**
+    /// （实例号可能碰巧撞上别人的；拿不准就返回 `None`，不编一个道具 id 出来）。
+    fn chess_of_inst(&self, self_index: i32, inst: i32) -> Option<String> {
+        if inst <= 0 {
+            return None;
+        }
+        if self_index > 0 {
+            return self.inst_chess.get(&(self_index, inst)).cloned();
+        }
+        let mut found: Option<&String> = None;
+        for ((_, i), id) in &self.inst_chess {
+            if *i != inst {
+                continue;
+            }
+            match found {
+                None => found = Some(id),
+                Some(prev) if prev != id => return None,
+                _ => {}
+            }
+        }
+        found.cloned()
+    }
+
+    /// 把这一拍取到的 323 事件落成 `RecItemUse`：道具 / 目标干员都用 `(自己, 实例)` 表解析。
+    ///
+    /// 回合号没读到（≤ 0）就**不记**：没有回合的流水放进「按回合看」的详情里只能瞎排；
+    /// 道具实例解析不到的也不记 —— 不拿实例号冒充棋子 id。
+    fn absorb_item_uses(
+        &mut self,
+        round: i32,
+        self_index: i32,
+        events: Vec<crate::netsniff::ItemUseEvent>,
+    ) {
+        if !(1..=15).contains(&round) {
+            return;
+        }
+        for ev in events {
+            let Some(item) = self.chess_of_inst(self_index, ev.equip_inst) else {
+                continue;
+            };
+            if item.is_empty() {
+                continue;
+            }
+            let target = self.chess_of_inst(self_index, ev.char_inst).unwrap_or_default();
+            self.item_uses.push(RecItemUse {
+                round,
+                item,
+                target,
+                item_inst: ev.equip_inst,
+                target_inst: ev.char_inst,
+            });
+        }
+    }
+
     fn absorb_at(
         &mut self,
         round: i32,
@@ -12797,6 +12880,8 @@ impl RecBook {
             let key = self.key;
             let seed = self.seed;
             *self = RecBook { key, seed, ..Default::default() };
+            // 换局：上一局还没取走的 323 不许带进新一局
+            crate::netsniff::clear_item_uses();
         }
         if round > self.max_round {
             self.max_round = round;
@@ -12807,6 +12892,19 @@ impl RecBook {
                 b.band = band.clone();
             }
         }
+        // **实例 → 棋子 id 表**（跨拍保留，ADR-0225）：消耗型道具用完就从布阵里消失，
+        // 323 事件到记录本这一拍再解时，道具实例只能从这张表对回 id。只收有效实例（> 0）。
+        for b in &boards {
+            for c in &b.chess {
+                if c.inst > 0 && !c.id.is_empty() {
+                    self.inst_chess.insert((b.index, c.inst), c.id.clone());
+                }
+            }
+        }
+        // 本机玩家这一拍收到的 323 事件（抓包线程写进队列）：按当前回合落成 itemUses。
+        // 回合号这一拍没读到（≤ 0）→ 事件直接丢弃，不留在队列里等下一拍错位。
+        let uses = crate::netsniff::take_item_uses();
+        self.absorb_item_uses(round, self_index, uses);
         // **策略 / 指令按回合记**（用户 2026-11-28）：策略会被道具换掉、追随者们每回合换，
         // 都不是整局常量。只写读到的那一格（没读到就沿用这一回合上一次读到的值）。
         if in_match && (1..=15).contains(&round) {
@@ -13593,6 +13691,7 @@ impl RecBook {
             escapes,
             bounties,
             picks,
+            item_uses: self.item_uses.clone(),
             bond_layers: prep_bond_layers(self.key),
             boss_damage,
             boss_hp,
@@ -13875,6 +13974,8 @@ fn record_book(key: Option<u64>, seed: i32) -> std::sync::MutexGuard<'static, Op
         }
         let prev_skill: std::collections::BTreeMap<i32, String> =
             last.into_iter().map(|(i, (_, s))| (i, s)).collect();
+        // 换局：抓包里上一局 / 还没开始记录时攒下的 323 一律作废（本局从空队列开始）
+        crate::netsniff::clear_item_uses();
         *g = Some(RecBook {
             key,
             seed,
@@ -21446,6 +21547,112 @@ mod rec_round_tests {
         let rounds: Vec<i32> = p.rounds.iter().map(|r| r.round).collect();
         assert_eq!(rounds, vec![9], "掉线后不再写新回合");
         assert_eq!(p.offline_at, Some(9));
+    }
+
+    /// 323 `UseEquipUp`：道具 / 目标干员按本局实例表解析，落成 `Records.itemUses`（ADR-0225）。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn 装备使用事件按实例表解析成_item_uses() {
+        use super::{RecBoard, RecBook, RecChess};
+        use crate::netsniff::ItemUseEvent;
+        let mut b = RecBook::default();
+        b.absorb(
+            5,
+            vec![RecBoard {
+                index: 1,
+                hp: 20,
+                chess: vec![
+                    RecChess { id: "chess_char_1_20_a".into(), kind: 0, inst: 90, ..Default::default() },
+                    RecChess {
+                        id: "chess_item_5_04_e_a".into(),
+                        kind: 1,
+                        inst: 91,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            vec![],
+            true,
+            1,
+        );
+        // 这一拍道具已经消耗掉、布阵里没了：实例表还要能把实例对回道具 id
+        b.absorb(
+            5,
+            vec![RecBoard {
+                index: 1,
+                hp: 20,
+                chess: vec![RecChess {
+                    id: "chess_char_1_20_a".into(),
+                    kind: 0,
+                    inst: 90,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            vec![],
+            true,
+            1,
+        );
+        b.absorb_item_uses(
+            5,
+            1,
+            vec![ItemUseEvent {
+                ms: 0,
+                char_inst: 90,
+                equip_inst: 91,
+                is_change: false,
+                unload_inst: -1,
+            }],
+        );
+        let snap = b.snapshot(1);
+        assert_eq!(snap.item_uses.len(), 1);
+        let u = &snap.item_uses[0];
+        assert_eq!(
+            (
+                u.round,
+                u.item.as_str(),
+                u.target.as_str(),
+                u.item_inst,
+                u.target_inst
+            ),
+            (5, "chess_item_5_04_e_a", "chess_char_1_20_a", 91, 90)
+        );
+        let v = serde_json::to_value(&snap).unwrap();
+        assert_eq!(v["itemUses"][0]["item"], "chess_item_5_04_e_a");
+        assert_eq!(v["itemUses"][0]["target"], "chess_char_1_20_a");
+        assert!(v.get("item_uses").is_none(), "不许漏出 snake_case");
+
+        // 道具实例解析不到的不记（不拿实例号冒充 id）
+        let mut miss = RecBook::default();
+        miss.absorb_item_uses(
+            5,
+            1,
+            vec![ItemUseEvent {
+                ms: 0,
+                char_inst: 90,
+                equip_inst: 999,
+                is_change: false,
+                unload_inst: -1,
+            }],
+        );
+        assert!(miss.snapshot(1).item_uses.is_empty());
+
+        // 回合号没读到（0）也不记
+        let mut no_round = RecBook::default();
+        no_round.inst_chess.insert((1, 91), "chess_item_5_04_e_a".into());
+        no_round.absorb_item_uses(
+            0,
+            1,
+            vec![ItemUseEvent {
+                ms: 0,
+                char_inst: 90,
+                equip_inst: 91,
+                is_change: false,
+                unload_inst: -1,
+            }],
+        );
+        assert!(no_round.snapshot(1).item_uses.is_empty());
     }
 }
 

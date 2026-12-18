@@ -22,6 +22,13 @@ export interface ChessEntry {
   tier: number;
   /** 道具（装备 / 法术，来自 `trapChesses`） */
   item: boolean;
+  /**
+   * **一次性（消耗型）道具**：装备时销毁（博士投影 / 盟约之币 / 玩偶等）。
+   *
+   * 判据是静态数据里的 `itemType === "EQUIP" && trapDuration === 0`（游戏表的口径，本季 16 种基础道具）。
+   * 干员恒为 false；未知 / 查不到的棋子也 false。
+   */
+  consume: boolean;
   /** 精锐态（`isGolden`） */
   golden: boolean;
 }
@@ -86,6 +93,7 @@ export function createChessResolver(input: ChessIdentityInput): ChessResolver {
       name: c.charName ?? c.chessId,
       tier: c.tier ?? 0,
       item: false,
+      consume: false,
       golden: c.isGolden === true,
     });
     if (c.charId && c.charName) nameByCharId.set(c.charId, c.charName);
@@ -97,6 +105,7 @@ export function createChessResolver(input: ChessIdentityInput): ChessResolver {
       name: c.charName ?? c.chessId,
       tier: c.tier ?? 0,
       item: true,
+      consume: c.itemType === "EQUIP" && c.trapDuration === 0,
       golden: c.isGolden === true,
     });
     if (c.charId && c.charName) nameByCharId.set(c.charId, c.charName);
@@ -152,6 +161,7 @@ export function createChessResolver(input: ChessIdentityInput): ChessResolver {
         name: displayName(charId, hit?.name ?? chessId),
         tier: hit?.tier ?? 0,
         item: hit?.item ?? false,
+        consume: hit?.consume ?? false,
         golden: hit?.golden ?? false,
       };
     },

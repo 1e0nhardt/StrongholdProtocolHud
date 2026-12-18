@@ -82,9 +82,79 @@ const ID_COOP_ESCAPE: u32 = 369;
 /// `367 HelpBattleKillEnemyUp`（联防击杀）
 const ID_COOP_KILL: u32 = 367;
 
+/// `323 UseEquipUp`（本机玩家把道具装到干员身上）：对局记录 `itemUses` 的唯一来源。
+const ID_USE_EQUIP: u32 = 323;
+
 /// 这几种上行帧都追加进 `leaks.jsonl`：`337` 自战漏怪 / `369` 联防漏怪 / `367` 联防击杀。
 fn is_leak_frame(id: u32) -> bool {
     matches!(id, ID_SELF_ESCAPE | ID_COOP_ESCAPE | ID_COOP_KILL)
+}
+
+/// 一条本机「把道具装到干员身上」事件（上行 323 `UseEquipUp` 的解码结果）。
+///
+/// 正文（大端）：`charChessInstId:i32` 目标干员实例 · `equipChessInstId:i32` 道具实例 ·
+/// `isChangeEquip:u8` 是否换装 · `unloadInstId:i32` 被卸下的装备实例（-1 = 没有）。
+/// 这是**本机玩家**的动作（上行）；其他玩家没有对应事件。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ItemUseEvent {
+    /// 收到帧的毫秒时间（`now_millis`）
+    pub ms: u64,
+    /// 目标干员实例（`charChessInstId`）
+    pub char_inst: i32,
+    /// 道具实例（`equipChessInstId`）
+    pub equip_inst: i32,
+    /// 是否换装（`isChangeEquip`）
+    pub is_change: bool,
+    /// 被卸下的装备实例（`unloadInstId`；-1 = 没有）
+    pub unload_inst: i32,
+}
+
+/// 323 事件队列：抓包线程写、对局记录本每拍取走。
+///
+/// 为什么不落盘：记录本和抓包在同一进程，只是两条线程；一局的 323 只有几十条，
+/// 内存队列就够，而且 `Records.itemUses` 才是落盘的唯一出口（由 `RecBook` 决定归哪一局）。
+static ITEM_USE_EVENTS: Mutex<Vec<ItemUseEvent>> = Mutex::new(Vec::new());
+
+/// 队列上限（兜底：长期不开扫描时别无限涨；真超了丢最旧的一条）。
+const ITEM_USE_QUEUE_MAX: usize = 4096;
+
+/// 把一帧 323 解出来的事件放进队列。解不开就丢（不是本局该用的东西，不猜）。
+fn on_use_equip(body: &[u8]) {
+    let Ok(ev) = decode_use_equip(body) else { return };
+    let mut g = ITEM_USE_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() >= ITEM_USE_QUEUE_MAX {
+        let drop = g.len() - ITEM_USE_QUEUE_MAX + 1;
+        g.drain(..drop);
+    }
+    g.push(ev);
+}
+
+/// 解 `323 UseEquipUp`：`i32 目标干员实例 · i32 道具实例 · u8 是否换装 · i32 卸下实例`。
+fn decode_use_equip(body: &[u8]) -> Result<ItemUseEvent, String> {
+    let mut r = R::new(body);
+    let char_inst = r.i32()?;
+    let equip_inst = r.i32()?;
+    let is_change = r.u8()? != 0;
+    let unload_inst = r.i32()?;
+    Ok(ItemUseEvent {
+        ms: now_millis(),
+        char_inst,
+        equip_inst,
+        is_change,
+        unload_inst,
+    })
+}
+
+/// 取走队列里攒下的 323 事件（对局记录本每拍调一次）。
+pub fn take_item_uses() -> Vec<ItemUseEvent> {
+    let mut g = ITEM_USE_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *g)
+}
+
+/// 换局时清掉上一局残留的事件（新一局从空队列开始）。
+pub fn clear_item_uses() {
+    let mut g = ITEM_USE_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+    g.clear();
 }
 /// `802` 本局全量同步（选策略屏就发，比 `300` 早几分钟；在**匹配服**上）
 const ID_MATCH_SYNC: u32 = 802;
@@ -905,6 +975,9 @@ fn thread_main(ip: Ipv4Addr) -> Result<(), String> {
                     // 每个 action 是 `{ operate:int32, paramList:List<int> }`（`AutoChessBattleStepActionData.Write`
                     // 在 RVA `0x0214ba00`）。count 的宽度（`WriteList2` 写 ushort）还没实机核过，
                     // 所以先把**不认识的上行帧**原样留一份，离线再解 —— 按 id 去重，每个 id 最多 3 条。
+                    if is_game && !GAME_PORTS.contains(&sp) && frame.0 == ID_USE_EQUIP {
+                        on_use_equip(&frame.1);
+                    }
                     if is_game && !GAME_PORTS.contains(&sp) && frame.0 == ID_STEP_ACTION {
                         on_step_action(&frame.1);
                     }
@@ -1259,8 +1332,8 @@ fn parse_tcp(pkt: &[u8]) -> Option<(StreamKey, u32, &[u8])> {
 
 /// 已经见过的协议 ID（2026-11-27 的两局实测）。用来判「这条流像不像我们的协议」。
 const KNOWN_IDS: &[u32] = &[
-    1, 2, 300, 302, 306, 310, 315, 317, 320, 328, 332, 337, 339, 348, 354, 364, 366, 367, 369, 371,
-    376, 379,
+    1, 2, 300, 302, 306, 310, 315, 317, 320, 323, 328, 332, 337, 339, 348, 354, 364, 366, 367, 369,
+    371, 376, 379,
 ];
 
 // ---------------------------------------------------------------------------
@@ -3033,6 +3106,23 @@ mod tests {
         b.push(0); // currQueueIndex
         let (uid, choice, fin) = decode_332_pick(&b).expect("该解得出来");
         assert_eq!((uid, choice, fin), (2, -1, 1795790000));
+    }
+
+    #[test]
+    fn 使用装备_323_解得对() {
+        // 实机样本：`00000078 00000092 00 ffffffff`（13 字节）
+        let mut b = Vec::new();
+        b.extend_from_slice(&120i32.to_be_bytes()); // charChessInstId 目标干员
+        b.extend_from_slice(&146i32.to_be_bytes()); // equipChessInstId 道具
+        b.push(0); // isChangeEquip
+        b.extend_from_slice(&(-1i32).to_be_bytes()); // unloadInstId
+        let ev = decode_use_equip(&b).expect("13 字节该解得出来");
+        assert_eq!(
+            (ev.char_inst, ev.equip_inst, ev.is_change, ev.unload_inst),
+            (120, 146, false, -1)
+        );
+        // 少一字节不许瞎解
+        assert!(decode_use_equip(&b[..12]).is_err());
     }
 
     fn u16_str(b: &mut Vec<u8>, s: &str) {
