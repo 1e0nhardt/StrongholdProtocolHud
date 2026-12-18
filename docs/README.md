@@ -206,12 +206,16 @@
 | [`adr/0223-remove-output-anchors-keep-data.md`](./adr/0223-remove-output-anchors-keep-data.md) | ADR-0223：输出卡榜单下三行锚点下线，数据只留在对局记录（存档） | 实况窗「输出」卡里「对领袖 · 榜单前三」下面的三行 —— |
 | [`adr/0224-battle-duration-game-seconds.md`](./adr/0224-battle-duration-game-seconds.md) | ADR-0224：战斗时长统一显示为「游戏时间 N秒」 | 所有「战斗时长」统一显示成 **游戏时间 N秒**（整数秒、`gameSecs` 口径）， |
 | [`adr/0225-consumable-item-use-in-record.md`](./adr/0225-consumable-item-use-in-record.md) | ADR-0225：对局记录里的本机一次性道具使用 | 对局记录新增 `records.itemUses`：把本机玩家「把道具装到干员身上」的每次动作按 |
+| [`adr/0226-obs-browser-source.md`](./adr/0226-obs-browser-source.md) | ADR-0226：OBS 浏览器源 —— 本机只读直播源与两项记录趣味数据 | HUD 内置一个**只监听 `127.0.0.1`** 的只读 HTTP 服务（默认关闭，端口 17310，设置页 |
+| [`adr/0227-obs-single-column-300.md`](./adr/0227-obs-single-column-300.md) | ADR-0227：OBS 直播源在约 300px 宽下用单列卡片，四维一行 | OBS 浏览器源（ADR-0226）的实时卡在 300px 左右宽度下：出怪卡、悬赏卡、首领卡一律 |
+| [`adr/0228-obs-liveconsole-control.md`](./adr/0228-obs-liveconsole-control.md) | ADR-0228：OBS 直播页接中控台控制通道（只动六张卡的折叠视图） | OBS 浏览器源页面在 URL 带 `lcHub` / `lcClient` / `lcToken` 三段参数时，用 WebSocket |
 
 
 ## guides —— 操作手册
 
 | 文档 | 标题 | 一句话 |
 |---|---|---|
+| [`guides/OBS浏览器源.md`](./guides/OBS浏览器源.md) | OBS 浏览器源 | HUD 自带一个只在本机监听、只读的直播源页面：把桌面实况窗的六张实时卡片与两项记录趣味数据放进 |
 | [`guides/卫戍协议HUD结构总览.md`](./guides/卫戍协议HUD结构总览.md) | 卫戍协议 HUD：界面逻辑 / 中间产物 / 依赖关系 | HUD = **实况窗** `hud`（游戏状态 / 盟约 / 悬赏，固定 320 宽、高度跟内容、**整窗透明、一直收鼠标**，ADR-0094）+ **信息窗** `hud-info`（敌人图鉴 / 棋子图鉴 / 对局记录 / 内存转储，普通置顶窗、可自由缩放）+ 游戏画面上的路线覆盖层 `… |
 | [`guides/发版流水线.md`](./guides/发版流水线.md) | 发版流水线（数据包作资产 + CI 构建 + 来源证明） | 发行包不再由本机构建，改由 GitHub Actions 在 tag 上构建——数据包（1,508 个文件 / 76.4 MB） |
 | [`guides/数据包复现.md`](./guides/数据包复现.md) | 数据包复现与校验（`public/`） | 数据包不入库（1509 个文件 / 76.4 MB），重建靠上游 `arknights_actool` 的管线； |

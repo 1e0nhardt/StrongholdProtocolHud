@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./runtime";
 import type { CameraProjectionState } from "./cameraProjection";
 import type { HudRun } from "./hudModel";
 import type { LiveRounds, NetState } from "./liveRounds";
@@ -92,6 +92,16 @@ export interface SelfCheck {
   selfFromGame: boolean;
   /** 托盘图标建起来了吗（false = 「最小化到托盘」会把窗口找不回来） */
   trayOk: boolean;
+}
+
+/** OBS 浏览器源状态（Rust `obs_status` / `obs_set`，ADR-0226） */
+export interface ObsStatus {
+  enabled: boolean;
+  port: number;
+  running: boolean;
+  error: string | null;
+  /** 给 OBS 浏览器源填的地址（只显示，不自动打开） */
+  url: string;
 }
 
 /** 两个窗口的状态（Rust `hud::hud_state_of`，ADR-0099） */
@@ -270,6 +280,9 @@ export const api = {
     invoke<void>("save_live_layout", { layout }),
   /** 两条热键此刻各自登记上了没有（`false` = 被别的程序占着；ADR-0144） */
   hotkeyState: () => invoke<{ toggle: boolean; shot: boolean }>("hotkey_state"),
+  /** OBS 浏览器源（ADR-0226）：当前状态 / 改开关与端口（立即启停，落盘） */
+  obsStatus: () => invoke<ObsStatus>("obs_status"),
+  setObs: (enabled: boolean, port: number) => invoke<ObsStatus>("obs_set", { enabled, port }),
   /**
    * 改全局热键（ADR-0144）：落盘 + 叫醒热键线程重新登记。
    *

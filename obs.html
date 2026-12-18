@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>卫戍 HUD · 直播源</title>
+    <script>
+      // 运行期桥接的标记（ADR-0226）：必须在模块脚本之前写上。
+      // 桥接模块把它当作「当前是 OBS 浏览器源，不是 Tauri 桌面窗口」的判据。
+      window.__SPH_OBS__ = true;
+    </script>
+  </head>
+
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/obs/main.ts"></script>
+  </body>
+</html>

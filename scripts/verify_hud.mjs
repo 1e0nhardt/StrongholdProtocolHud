@@ -46,6 +46,8 @@ const hudRecordsKernel = await import(new URL("../src/hudRecords.ts", import.met
 // 走上面的 verify_ts_loader；不能 import 同样判红，不静默跳过。
 const liveRoundsKernel = await import(new URL("../src/liveRounds.ts", import.meta.url).href);
 const hudStatusKernel = await import(new URL("../src/hudStatus.ts", import.meta.url).href);
+// OBS 浏览器源的趣味数据纯内核（ADR-0226）
+const obsFunKernel = await import(new URL("../src/obsFun.ts", import.meta.url).href);
 
 // ── 1. 窗口：实况窗 + 信息窗 + 覆盖层（ADR-0091）──
 const conf = JSON.parse(read("src-tauri", "tauri.conf.json"));
@@ -3796,6 +3798,229 @@ check(
       itemAt > leakAt &&
       pickAt > itemAt &&
       /<div v-if="p\.self" class="rec-leaks">[\s\S]{0,200}一次性道具/.test(hudSrc),
+  );
+}
+
+// ── OBS 浏览器源（ADR-0226）：趣味数据口径 + 接线 ──
+{
+  const {
+    coinItemIdsOf,
+    coinAverageOf,
+    coinSamplesOfRecords,
+    matchCoverLeakOf,
+    liveBoardVisibleOf,
+  } = obsFunKernel;
+  const chessFile = {
+    trapChesses: [
+      { chessId: "chess_item_3_11_e_a", charName: "驮兽储蓄罐" },
+      { chessId: "chess_item_3_11_e_b", charName: "驮兽储蓄罐" },
+      { chessId: "chess_item_3_11_x", charName: "别的道具" },
+    ],
+  };
+  const ids = coinItemIdsOf(chessFile);
+  const samples = [
+    { item: "chess_item_3_11_e_a", gain: 5 },
+    { item: "chess_item_3_11_e_b", gain: 1 },
+    { item: "chess_item_3_11_e_a", gain: 0 },
+    { item: "chess_item_3_11_e_a", gain: 7 },
+    { item: "chess_item_3_11_x", gain: 6 },
+  ];
+  const coin = coinAverageOf(samples, ids);
+  check(
+    "OBS 驮兽储蓄罐平均金币收益（ADR-0226）：按名字认 id，只算 1~6，按次平均并带次数",
+    ids.size === 2 &&
+      ids.has("chess_item_3_11_e_a") &&
+      ids.has("chess_item_3_11_e_b") &&
+      coin?.count === 2 &&
+      coin?.total === 6 &&
+      coin?.avg === 3 &&
+      coinAverageOf([], ids) === null &&
+      coinAverageOf([{ item: "chess_item_3_11_e_a", gain: 8 }], ids) === null,
+  );
+  const liveCoinSamples = coinSamplesOfRecords({
+    itemUses: [
+      { item: "chess_item_3_11_e_a", coinBefore: 4, coinAfter: 7 },
+      { item: "chess_item_3_11_e_b", coinBefore: null, coinAfter: 3 },
+      { item: "chess_item_3_11_e_b" },
+      { item: "chess_item_3_11_e_b", coinBefore: 2, coinAfter: 8 },
+    ],
+  });
+  const liveCoinAvg = coinAverageOf([...samples, ...liveCoinSamples], ids);
+  check(
+    "OBS 驮兽储蓄罐：本局已确认的 coinBefore/After 也先进平均（缺一半不算）",
+    liveCoinSamples.length === 2 &&
+      liveCoinSamples[0].gain === 3 &&
+      liveCoinSamples[1].gain === 6 &&
+      liveCoinAvg?.count === 4 &&
+      liveCoinAvg?.total === 15 &&
+      liveCoinAvg?.avg === 3.75,
+  );
+
+  const p = (index, name, extra = {}) => ({
+    index,
+    name,
+    band: null,
+    hp: 20,
+    shopLv: 1,
+    chess: [],
+    bonds: [],
+    rounds: [{ round: 1, chess: [], bonds: [] }],
+    escaped: [],
+    selfLeaks: [],
+    ...extra,
+  });
+  const records = {
+    selfIndex: 1,
+    players: [
+      p(1, "甲"),
+      p(2, "乙", {
+        rounds: [
+          { round: 1, chess: [], bonds: [] },
+          { round: 2, chess: [], bonds: [] },
+        ],
+        escaped: [{ round: 2, owner: 2, enemy: "enemy_x", token: false }],
+      }),
+    ],
+    helpBattles: [
+      {
+        round: 1,
+        pool: 5,
+        escaped: 1,
+        kills: [
+          { player: 1, count: 2 },
+          { player: 2, count: 1 },
+        ],
+      },
+    ],
+  };
+  const coverLeak = matchCoverLeakOf(records, 1);
+  const selfRow = coverLeak?.players.find((x) => x.self);
+  const otherRow = coverLeak?.players.find((x) => !x.self);
+  check(
+    "OBS 本局兜漏（ADR-0226）：兜=每回合实际兜之和、漏=leakShown、合计；自己昵称、别人 P#",
+    coverLeak?.players.length === 2 &&
+      selfRow?.label === "甲" &&
+      selfRow?.cover === 2 &&
+      selfRow?.leaks === 0 &&
+      otherRow?.index === 2 &&
+      otherRow?.label === "P2" &&
+      otherRow?.cover === 1 &&
+      otherRow?.leaks === 1 &&
+      coverLeak?.coverTotal === 3 &&
+      coverLeak?.leaksTotal === 1 &&
+      coverLeak?.leaksTop === false,
+  );
+  const noCover = matchCoverLeakOf({ ...records, helpBattles: undefined }, 1);
+  check(
+    "OBS 本局兜漏：没有 helpBattles 时兜为 null（不拿 0 冒充），漏照算",
+    noCover?.players.every((x) => x.cover === null) === true &&
+      noCover?.coverTotal === null &&
+      noCover?.leaksTotal === 1 &&
+      matchCoverLeakOf(null) === null &&
+      matchCoverLeakOf({ selfIndex: 1, players: [] }) === null,
+  );
+  const topRecord = {
+    selfIndex: 1,
+    players: [
+      p(1, "甲", {
+        rounds: [{ round: 1, chess: [], bonds: [], hpStart: 20, hpEnd: 10 }],
+      }),
+    ],
+  };
+  const top = matchCoverLeakOf(topRecord, 1);
+  check(
+    "OBS 本局兜漏：按掉血补足且封顶回合标下界（+）",
+    top?.players[0]?.leaks === 10 && top?.players[0]?.leakTop === true && top?.leaksTop === true,
+  );
+  check(
+    "OBS 看板空闲时隐藏（ADR-0226）：没对局 / 没身份就不显示六张卡",
+    liveBoardVisibleOf(null, null) === false &&
+      liveBoardVisibleOf({ phase: "idle" }, null) === false &&
+      liveBoardVisibleOf({ phase: "live", status: { round: 1 } }, null) === true &&
+      liveBoardVisibleOf(null, { round: 1, bossId: "boss_1", battlefieldNo: null, enemyTypes: [], bannedBonds: [], bountyKeys: [] }) === true,
+  );
+
+  const obsHtml = read("obs.html");
+  const vite = read("vite.config.ts");
+  const runtimeSrc = read("src", "runtime.ts");
+  const bridgeSrc = read("src", "obs", "bridge.ts");
+  const obsFunSrc = read("src", "obs", "ObsFun.vue");
+  const obsAppSrc = read("src", "obs", "ObsApp.vue");
+  const liveControlSrc = read("src", "obs", "liveControl.ts");
+  const libSrc = read("src-tauri", "src", "lib.rs");
+  const obsRs = read("src-tauri", "src", "obs.rs");
+  const hudSrc = read("src", "components", "HudApp.vue");
+  const apiSrc = read("src", "api.ts");
+  check(
+    "OBS 浏览器源接线（ADR-0226）：独立入口 / 多页构建 / 运行期分流 / 命令与设置页",
+    obsHtml.includes("__SPH_OBS__") &&
+      /src="\/src\/obs\/main\.ts"/.test(obsHtml) &&
+      vite.includes("./obs.html") &&
+      runtimeSrc.includes("__SPH_OBS__") &&
+      runtimeSrc.includes("./obs/bridge") &&
+      bridgeSrc.includes("/api/state") &&
+      bridgeSrc.includes("/api/events") &&
+      bridgeSrc.includes("rounds_state") &&
+      bridgeSrc.includes("net_state") &&
+      !bridgeSrc.includes("save_live_layout") &&
+      obsFunSrc.includes("coinAverageOf") &&
+      obsFunSrc.includes("matchCoverLeakOf"),
+  );
+  check(
+    "OBS 服务只监听回环、只读、默认关闭（ADR-0226）",
+    obsRs.includes("Ipv4Addr::LOCALHOST") &&
+      obsRs.includes("host_allowed") &&
+      obsRs.includes("/api/state") &&
+      obsRs.includes("/api/events") &&
+      obsRs.includes("fn obs_set") &&
+      obsRs.includes("obs_port_ok") &&
+      obsRs.includes("Method::GET") &&
+      obsRs.includes("sanitize_net_value") &&
+      libSrc.includes("keep_obs") &&
+      libSrc.includes("obs::obs_status") &&
+      libSrc.includes("obs::obs_set") &&
+      libSrc.includes("app.manage(obs::ObsManager::default())") &&
+      libSrc.includes("obs::apply(app.handle())") &&
+      apiSrc.includes("obsStatus") &&
+      apiSrc.includes("setObs") &&
+      read("src-tauri", "src", "config.rs").includes("obs_enabled: false") &&
+      read("src-tauri", "src", "config.rs").includes("OBS_PORT_DEFAULT: u16 = 17310"),
+  );
+  const obsCss = read("src", "obs", "obs.css");
+  check(
+    "OBS 直播源按约 300px 宽单列 + 四维一行（ADR-0227）：出怪 / 悬赏 / 首领卡、作用域只在 .obs-live",
+    obsCss.includes("grid-template-columns: minmax(0, 1fr) !important") &&
+      obsCss.includes("grid-template-columns: repeat(4, minmax(0, 1fr)) !important") &&
+      obsCss.includes(".obs-live .st-bosses") &&
+      obsCss.includes("flex-direction: column") &&
+      obsCss.includes(".obs-live .st-name") &&
+      !/^\s*\.st-cards\s*\{/m.test(obsCss),
+  );
+  check(
+    "OBS 直播页控制通道（ADR-0228）：只认 URL 参数连本机中控台、只改六张卡折叠状态，不带参数不连接",
+    liveControlSrc.includes("lcHub") &&
+      liveControlSrc.includes("lcClient") &&
+      liveControlSrc.includes("lcToken") &&
+      liveControlSrc.includes("startLiveControl") &&
+      liveControlSrc.includes("loopbackWsUrl") &&
+      liveControlSrc.includes("lcGetLiveFolds") &&
+      liveControlSrc.includes("lcSetLiveFold") &&
+      liveControlSrc.includes('type: "ack"') &&
+      !liveControlSrc.includes("fetch(") &&
+      !liveControlSrc.includes("/api/") &&
+      obsAppSrc.includes("startLiveControl(hudRef.value)") &&
+      obsAppSrc.includes("onBeforeUnmount") &&
+      hudSrc.includes("function lcSetLiveFold(") &&
+      hudSrc.includes("defineExpose({ lcGetLiveFolds, lcSetLiveFold })"),
+  );
+  check(
+    "OBS 设置页有启用 / 端口 / 地址（ADR-0226），页面文案不写操作引导",
+    hudSrc.includes("OBS 浏览器源") &&
+      hudSrc.includes("obsStateShort") &&
+      hudSrc.includes("copyObsUrl") &&
+      hudSrc.includes("OBS_PORT_DEFAULT") &&
+      hudSrc.includes("IS_OBS") &&
+      hudSrc.includes("P{{ p.uid }}"),
   );
 }
 

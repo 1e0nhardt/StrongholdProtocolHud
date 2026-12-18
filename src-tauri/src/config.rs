@@ -60,6 +60,18 @@ pub struct Config {
     // 卫戍协议 HUD · 记录页「我方输出」用哪一档（ADR-0204 §17）：
     // `false`（默认）= 对领袖（上行 `341` 逐击）；`true` = 客户端统计的总输出（含小怪）。
     pub record_output_total: bool,
+    // 卫戍协议 HUD · OBS 浏览器源（ADR-0226）：只监听 127.0.0.1 的只读直播源。
+    // 默认关闭；端口 17310。写入口是补丁命令 `obs_set`（落盘 + 立即启停）。
+    pub obs_enabled: bool,
+    pub obs_port: u16,
+}
+
+/// OBS 浏览器源的默认端口（ADR-0226）。设置页与 `obs_set` 的校验共用这一份。
+pub const OBS_PORT_DEFAULT: u16 = 17310;
+
+/// 端口是否可用：交给用户填的端口从 1024 起（避免和系统保留端口打架），到 65535 为止。
+pub fn obs_port_ok(port: u16) -> bool {
+    (1024..=65535).contains(&port)
 }
 
 /// 桌宠窗口左上角位置（物理像素）。
@@ -97,6 +109,8 @@ impl Default for Config {
             live_cards: Value::Null,
             hotkeys: Value::Null,
             record_output_total: false,
+            obs_enabled: false,
+            obs_port: OBS_PORT_DEFAULT,
         }
     }
 }

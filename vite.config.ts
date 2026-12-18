@@ -33,5 +33,13 @@ export default defineConfig({
   build: {
     outDir: "dist",
     emptyOutDir: true,
+    // 两个入口（ADR-0226）：桌面窗口的 index.html + OBS 浏览器源的 obs.html。
+    // 同一次构建，OBS 页与桌面端共用静态数据包与纯计算模块。
+    rollupOptions: {
+      input: {
+        main: fileURLToPath(new URL("./index.html", import.meta.url)),
+        obs: fileURLToPath(new URL("./obs.html", import.meta.url)),
+      },
+    },
   },
 });

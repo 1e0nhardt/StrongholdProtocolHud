@@ -1,0 +1,391 @@
+/* OBS 浏览器源（ADR-0226）：直播专用排版
+ *
+ * 六张实时卡沿用桌面实况窗（同一套组件与 CSS），这里只做三件事：
+ *   ① 把桌面窗口相关的交互痕迹从直播画面上拿掉（折叠箭头 / 路线按钮 / 点击）；
+ *   ② 按约 300px 的直播宽度重排（ADR-0227）：出怪 / 悬赏 / 首领卡一律单列，四维一行四格，
+ *      字号与关键图标比桌面窗口放大一档（直播画面会被 OBS 再缩放，小字最先糊）；
+ *   ③ 新写的趣味数据卡：与实况窗卡片同一套薄底 + 细描边语言，字号同档。
+ * 整个页面透明；实况看板没有对局时由 ObsApp 隐藏（v-show）。
+ */
+
+html[data-obs],
+html[data-obs] body {
+  background: transparent;
+  overflow: hidden;
+}
+
+html[data-obs] #app {
+  height: auto;
+}
+
+.obs-root {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  color: #eae6da;
+  font-family: "Microsoft YaHei UI", "Microsoft YaHei", "微软雅黑", "PingFang SC", sans-serif;
+  line-height: 1.4;
+}
+
+.obs-live {
+  width: 100%;
+  /* 纯展示：不接收 OBS「交互」里的悬停 / 点击（详情浮层、折叠、路线按钮都不会触发） */
+  pointer-events: none;
+}
+
+/* 实况看板的卡片底边距交给 .obs-fun 的开头上边距，避免两段之间空一截 */
+.obs-live .hud.live {
+  padding: 6px 7px 0;
+  gap: 6px;
+}
+
+/* ── 直播专用布局：单列卡片 + 四维一行 ───────────────────────────────
+ * 桌面实况窗 ADR-0169 是「两列 / 四维 2×2」；OBS 页面宽度只有 300 左右，
+ * 两列会把每张卡压到 130px 上下、字号肉眼可见地糊。这里全部单列，
+ * 单卡拿到整行宽度后四维铺成一行四格。只作用于 .obs-live，桌面窗口不改。 */
+.obs-live .st-cards,
+.obs-live .bounty-grid {
+  grid-template-columns: minmax(0, 1fr) !important;
+}
+
+.obs-live .st-bosses {
+  flex-direction: column !important;
+}
+
+.obs-live .st-boss {
+  flex: none !important;
+  width: 100%;
+}
+
+.obs-live .st-stats,
+.obs-live .st-boss-stats,
+.obs-live .st-bosses.two .st-boss-stats {
+  grid-template-columns: repeat(4, minmax(0, 1fr)) !important;
+  gap: 0 5px;
+}
+
+/* 卡片块头：桌面是暗金小字；直播里抬亮 + 放大一档，标题一眼能认 */
+.obs-live .st-bh {
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.obs-live .st-bh::before {
+  height: 12px;
+}
+
+.obs-live .st-bh b {
+  color: rgba(234, 230, 218, 0.92);
+  font-size: 11.5px;
+  letter-spacing: 0.14em;
+}
+
+.obs-live .st-bh i {
+  color: rgba(234, 230, 218, 0.62);
+  font-size: 10.5px;
+}
+
+.obs-live .st-bh-end {
+  gap: 5px;
+}
+
+.obs-live .st-seg-btn {
+  padding: 1px 5px;
+  font-size: 10px;
+}
+
+/* 本局首领：单列；头像、名字、四维放大 */
+.obs-live .st-boss {
+  padding: 5px 6px;
+}
+
+.obs-live .st-boss-top {
+  gap: 8px;
+}
+
+.obs-live .st-boss-face {
+  width: 42px;
+  height: 42px;
+}
+
+.obs-live .st-boss-name {
+  font-size: 13px;
+}
+
+.obs-live .st-boss-meta {
+  color: var(--ak-dim);
+  font-size: 10.5px;
+}
+
+/* 出怪 / 悬赏卡：单列后头像、名字、第二行、计数与四维同档放大 */
+.obs-live .st-card,
+.obs-live .bounty-card {
+  padding: 5px 6px 6px;
+}
+
+.obs-live .st-top {
+  gap: 6px;
+}
+
+.obs-live .st-face {
+  width: 34px;
+  height: 34px;
+}
+
+.obs-live .st-name {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.obs-live .st-meta {
+  font-size: 10px;
+}
+
+.obs-live .st-count {
+  font-size: 14px;
+}
+
+.obs-live .st-ov {
+  font-size: 9.5px;
+}
+
+.obs-live .st-stat {
+  gap: 2px;
+  line-height: 1.55;
+}
+
+.obs-live .st-stat .k {
+  font-size: 10px;
+}
+
+.obs-live .st-stat .v {
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+/* 出现回合：图标 24 → 26，名称 / 计数放大；间距收紧一点保证四项仍在一行 */
+.obs-live .count-strip {
+  gap: 3px 8px;
+}
+
+.obs-live .count-item {
+  gap: 4px;
+  padding: 2px 3px;
+}
+
+.obs-live .count-item .hud-ico {
+  width: 26px !important;
+  height: 26px !important;
+}
+
+.obs-live .count-name {
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.obs-live .count-num {
+  font-size: 13px;
+}
+
+.obs-live .count-num s {
+  font-size: 10px;
+}
+
+/* 盟约：圆盘 26 → 30、名字 8 → 9.5；列宽跟着放大，行数略增但每个名字读得清 */
+.obs-live .bond-title {
+  color: rgba(234, 230, 218, 0.62);
+  font-size: 11px;
+}
+
+.obs-live .bond-title .hud-ico {
+  width: 14px !important;
+  height: 14px !important;
+}
+
+.obs-live .bond-items {
+  grid-template-columns: repeat(auto-fill, minmax(40px, 1fr));
+  gap: 4px;
+}
+
+.obs-live .bond {
+  font-size: 9.5px;
+}
+
+.obs-live .bond-disc {
+  width: 30px;
+  height: 30px;
+}
+
+.obs-live .bond-disc .hud-ico {
+  width: 20px !important;
+  height: 20px !important;
+}
+
+/* 输出卡：榜单行 / 头像 / 百分比放大 */
+.obs-live .bd-sub {
+  color: rgba(234, 230, 218, 0.62);
+  font-size: 10.5px;
+}
+
+.obs-live .bd-row {
+  gap: 5px;
+  padding: 2px 0;
+  font-size: 12px;
+}
+
+.obs-live .bd-rank {
+  width: 12px;
+  font-size: 10.5px;
+}
+
+.obs-live .bd-face {
+  width: 24px;
+  height: 24px;
+}
+
+.obs-live .bd-name em {
+  font-size: 10px;
+}
+
+.obs-live .bd-dmg {
+  font-size: 12.5px;
+}
+
+.obs-live .bd-pct {
+  width: 42px;
+  font-size: 11px;
+}
+
+.obs-live .bounty-group {
+  color: rgba(234, 230, 218, 0.62);
+  font-size: 10.5px;
+}
+
+.obs-live .bounty-picks-h,
+.obs-live .bounty-pick {
+  font-size: 10.5px;
+}
+
+.obs-live .hud-empty {
+  font-size: 12px;
+}
+
+.obs-live .st-fold,
+.obs-live .st-route {
+  display: none !important;
+}
+
+/* ── 趣味数据卡：与实况卡同一套薄底，字号跟着实况卡放大 ── */
+.obs-fun {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 7px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.obs-card {
+  background: rgba(10, 11, 13, 0.62);
+  border: 1px solid rgba(234, 230, 218, 0.1);
+  border-radius: 6px;
+  padding: 7px 8px 8px;
+}
+
+.obs-card-h {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  color: rgba(234, 230, 218, 0.62);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+}
+
+.obs-card-h b {
+  color: #eae6da;
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+}
+
+.obs-card-end {
+  margin-left: auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.obs-coin {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.obs-coin-k {
+  color: rgba(234, 230, 218, 0.62);
+  font-size: 11px;
+}
+
+.obs-coin-v {
+  color: #f2b62e;
+  font-size: 22px;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.obs-coin-u {
+  color: rgba(234, 230, 218, 0.82);
+  font-size: 11px;
+}
+
+.obs-empty {
+  margin-top: 6px;
+  color: rgba(234, 230, 218, 0.55);
+  font-size: 12px;
+}
+
+.obs-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 7px;
+}
+
+.obs-prow {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  color: rgba(234, 230, 218, 0.78);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.obs-who {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: rgba(234, 230, 218, 0.7);
+}
+
+.obs-prow.me .obs-who {
+  color: #f2b62e;
+  font-weight: 600;
+}
+
+.obs-cell {
+  flex: none;
+  white-space: nowrap;
+}
+
+.obs-cell b {
+  color: #eae6da;
+  font-weight: 700;
+}

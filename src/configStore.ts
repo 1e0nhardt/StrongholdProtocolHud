@@ -38,6 +38,9 @@ const DEFAULTS: Config = {
   chessBonus: null,
   // 记录页我方输出：默认「对领袖」（ADR-0204 §17）
   recordOutputTotal: false,
+  // OBS 浏览器源（ADR-0226）：默认关闭，端口 17310
+  obsEnabled: false,
+  obsPort: 17310,
 };
 
 export const config: Config = (S.config ??= reactive<Config>({ ...DEFAULTS }));

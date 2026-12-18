@@ -25,13 +25,12 @@
  * 盟约（`autochess_bonds`）、敌名（`enemies`）。裁决都在 `src/hudModel.ts`。
  */
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { listen, currentWindowLabel, isObsRuntime, type UnlistenFn } from "../runtime";
 import { api } from "../api";
 import { ACT3_STAGE_CALIBRATIONS } from "../stageCalibrations";
 import type { RouteOverlayMarker, RouteOverlayPayload, RouteOverlayStroke } from "../api";
 import type { PrepBondEntry, PrepBondProbe } from "../api";
-import type { HudState } from "../api";
+import type { HudState, ObsStatus } from "../api";
 import { battleText, createOutputProjection, recSecs, type DmgTipData } from "../hudOutput";
 import { createChessResolver, type ChessResolver } from "../chessIdentity";
 import { dataApi } from "@kit/data";
@@ -165,6 +164,7 @@ import {
   type MatchSummary,
 } from "../matchHistory";
 import type { GarrisonInfo, HotkeySpec, RichTextData } from "../types";
+import { OBS_PORT_DEFAULT, OBS_PORT_MAX, OBS_PORT_MIN } from "../types";
 import type {
   AutochessBountiesFile,
   AutochessChoiceEffectsFile,
@@ -1017,13 +1017,15 @@ const unlisteners: UnlistenFn[] = [];
  */
 const GROUP: HudWindowGroup = (() => {
   try {
-    return groupOfLabel(getCurrentWindow().label);
+    return groupOfLabel(currentWindowLabel());
   } catch {
     return "info"; // 拿不到窗口（极端情况）：按信息窗那一面画
   }
 })();
 /** 这一窗是不是实况窗（只有它要把内容高度报给 Rust） */
 const IS_LIVE = GROUP === "live";
+/** OBS 浏览器源（ADR-0226）：玩家一律 `P#`（自己的昵称由趣味数据卡照常显示） */
+const IS_OBS = isObsRuntime();
 
 /** 这一块**画在这个窗口里**吗 */
 function showsHere(id: HudComponentId): boolean {
@@ -1063,6 +1065,113 @@ function openSettings(): void {
 /** 浮窗一关就停掉录制：否则下一次按键会被「录制中」吃进设置里 */
 watch(settingsOpen, (open) => {
   if (!open) hotkeyCapturing.value = null;
+});
+
+// ---- OBS 浏览器源（ADR-0226）：设置页开关 / 端口 / 地址 / 运行状态 ----
+const obsStatus = ref<ObsStatus | null>(null);
+const obsError = ref<string | null>(null);
+const obsBusy = ref(false);
+const obsCopied = ref(false);
+let obsPoll: number | null = null;
+const obsUrl = computed(
+  () => obsStatus.value?.url ?? `http://127.0.0.1:${config.obsPort ?? OBS_PORT_DEFAULT}/`,
+);
+const obsStateShort = computed(() => {
+  if (obsError.value || obsStatus.value?.error) return "失败";
+  if (!config.obsEnabled) return "已关闭";
+  return obsStatus.value?.running ? "运行中" : "启动中";
+});
+const obsNotice = computed(() => obsError.value ?? obsStatus.value?.error ?? "");
+
+async function refreshObsStatus(): Promise<void> {
+  try {
+    const s = await api.obsStatus();
+    obsStatus.value = s;
+    config.obsEnabled = s.enabled;
+    config.obsPort = s.port;
+  } catch {
+    /* 老后端 / 预览：不显示这一组的状态 */
+  }
+}
+
+async function patchObs(patch: { enabled?: boolean; port?: number }): Promise<boolean> {
+  const enabled = patch.enabled ?? config.obsEnabled === true;
+  const port = patch.port ?? config.obsPort ?? OBS_PORT_DEFAULT;
+  obsBusy.value = true;
+  obsError.value = null;
+  try {
+    const s = await api.setObs(enabled, port);
+    obsStatus.value = s;
+    config.obsEnabled = s.enabled;
+    config.obsPort = s.port;
+    return true;
+  } catch (e) {
+    obsError.value = errText(e);
+    return false;
+  } finally {
+    obsBusy.value = false;
+    // 监听是异步绑的：稍后再拉一次状态，让「启动中 → 运行中 / 失败」落下来
+    window.setTimeout(() => void refreshObsStatus(), 400);
+  }
+}
+
+async function toggleObsEnabled(e: Event): Promise<void> {
+  const el = e.target as HTMLInputElement;
+  const ok = await patchObs({ enabled: el.checked });
+  if (!ok) el.checked = config.obsEnabled === true;
+}
+
+async function setObsPort(e: Event): Promise<void> {
+  const el = e.target as HTMLInputElement;
+  const v = Number(el.value);
+  if (!Number.isInteger(v) || v < OBS_PORT_MIN || v > OBS_PORT_MAX) {
+    obsError.value = `端口要在 ${OBS_PORT_MIN}~${OBS_PORT_MAX} 之间`;
+    el.value = String(config.obsPort ?? OBS_PORT_DEFAULT);
+    return;
+  }
+  const ok = await patchObs({ port: v });
+  if (!ok) el.value = String(config.obsPort ?? OBS_PORT_DEFAULT);
+}
+
+async function copyObsUrl(): Promise<void> {
+  const text = obsUrl.value;
+  let ok = false;
+  try {
+    await navigator.clipboard.writeText(text);
+    ok = true;
+  } catch {
+    // WebView 里偶尔没有 async clipboard 权限：退回复制 textarea
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      ok = document.execCommand("copy");
+    } catch {
+      ok = false;
+    } finally {
+      ta.remove();
+    }
+  }
+  if (!ok) {
+    obsError.value = "复制失败";
+    return;
+  }
+  obsCopied.value = true;
+  window.setTimeout(() => (obsCopied.value = false), 1500);
+}
+
+// 设置页开着的时候每秒问一次：启停 / 绑端口的最终结果由服务端状态说话
+watch(settingsOpen, (open) => {
+  if (obsPoll !== null) {
+    window.clearInterval(obsPoll);
+    obsPoll = null;
+  }
+  if (!open) return;
+  void refreshObsStatus();
+  obsPoll = window.setInterval(() => void refreshObsStatus(), 1000);
 });
 /** 两个图鉴页共用的「网格 / 列表」，默认网格（用户 2026-12-05 定） */
 const infoView = ref<"grid" | "list">("grid");
@@ -1568,6 +1677,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   unlisteners.forEach((fn) => fn());
+  if (obsPoll !== null) window.clearInterval(obsPoll);
 });
 
 // 数据到位那一帧内容高度会变（「加载中…」→ 整块看板），补报一次；ResizeObserver 也会触发，这里是兜底
@@ -4926,6 +5036,27 @@ function bossLabel(bossId: string | null): string {
 
 /** 本局首领是不是隐藏（隐秘核心）那一套 */
 const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bossId));
+
+/**
+ * OBS 直播页控制通道（ADR-0228）：只暴露六张实况卡片的折叠状态，给独立的直播中控台用。
+ * 只改本页的 `liveShut` 视图状态，不写配置、不落盘；`shut()` 的默认值仍按原口径。
+ */
+function lcGetLiveFolds(): Record<string, boolean> {
+  const folds: Record<string, boolean> = {};
+  for (const c of LIVE_CARDS) folds[c.id] = shut(c.id);
+  return folds;
+}
+
+function lcSetLiveFold(id: string, folded: boolean): boolean {
+  if (!LIVE_CARDS.some((c) => c.id === id)) return false;
+  const want = folded === true;
+  if (shut(id as LiveCardId) !== want) {
+    liveShut.value = { ...liveShut.value, [id]: want };
+  }
+  return true;
+}
+
+defineExpose({ lcGetLiveFolds, lcSetLiveFold });
 </script>
 
 <template>
@@ -5782,7 +5913,8 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
             :class="{ dim: !p.chosen }"
             :title="p.tip"
           >
-            {{ p.uid }} 号：{{ p.title }}
+            <template v-if="IS_OBS">P{{ p.uid }}：{{ p.title }}</template>
+            <template v-else>{{ p.uid }} 号：{{ p.title }}</template>
           </span>
         </p>
         <!-- ①-3 **你自己选的那张**（用户 2026-11-29）：选卡那一屏关了、这一档还没打完时，
@@ -6956,6 +7088,47 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
               含小怪
             </label>
           </div>
+        </div>
+
+        <div class="set-group">
+          <p class="set-group-h">OBS 浏览器源</p>
+          <div class="set-row">
+            <span class="set-k">直播源</span>
+            <span class="grow" />
+            <label class="set-tgl">
+              <input
+                type="checkbox"
+                :checked="config.obsEnabled === true"
+                :disabled="obsBusy"
+                title="只监听 127.0.0.1，只读"
+                @change="toggleObsEnabled"
+              />
+              启用
+            </label>
+          </div>
+          <div class="set-row">
+            <span class="set-k">端口</span>
+            <input
+              class="set-num"
+              type="number"
+              :min="OBS_PORT_MIN"
+              :max="OBS_PORT_MAX"
+              :value="config.obsPort ?? OBS_PORT_DEFAULT"
+              :disabled="obsBusy"
+              title="换端口后立即重新监听"
+              @change="setObsPort"
+            />
+            <span class="grow" />
+            <span class="set-v">{{ obsStateShort }}</span>
+          </div>
+          <div class="set-row">
+            <span class="set-k">地址</span>
+            <span class="set-url" :title="obsUrl">{{ obsUrl }}</span>
+            <button class="set-copy" title="复制地址" @click="copyObsUrl">
+              {{ obsCopied ? "已复制" : "复制" }}
+            </button>
+          </div>
+          <p v-if="obsNotice" class="set-note">{{ obsNotice }}</p>
         </div>
 
         <div class="set-group">
@@ -10403,6 +10576,49 @@ const runBossHidden = computed(() => isHiddenBoss(acEnemies.value, run.value.bos
 .set-key.on {
   border-color: var(--ia-accent-dim);
   background: rgba(159, 180, 204, 0.14);
+}
+/* OBS 浏览器源（ADR-0226）：端口输入 / 地址 / 复制 */
+.set-num {
+  flex: none;
+  width: 72px;
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid var(--ia-line-2);
+  border-radius: 6px;
+  background: var(--ia-raise);
+  color: var(--ia-text);
+  font: inherit;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.set-num:disabled {
+  opacity: 0.45;
+}
+.set-url {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ia-text);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  user-select: text;
+}
+.set-copy {
+  flex: none;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--ia-line-2);
+  border-radius: 6px;
+  background: var(--ia-raise);
+  color: var(--ia-text);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.set-copy:hover {
+  border-color: var(--ia-line-3);
 }
 /* 页脚：版本 / 数据包 —— 只读，一行小字 */
 .set-foot {

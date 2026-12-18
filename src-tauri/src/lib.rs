@@ -15,6 +15,7 @@ mod instance;
 mod memread;
 mod memrounds;
 mod netsniff;
+mod obs;
 mod overlay;
 mod settlement;
 mod shot;
@@ -166,6 +167,8 @@ fn save_config(state: tauri::State<AppState>, config: Config) -> Result<(), Stri
             cur.live_cards.clone(),
             cur.hotkeys.clone(),
         );
+        // OBS 浏览器源（ADR-0226）也由服务端拥有：整份配置写入不能把开关 / 端口改回旧值
+        let keep_obs = (cur.obs_enabled, cur.obs_port);
         *cur = config;
         cur.pet_pos = keep.0;
         cur.hud_pos = keep.1;
@@ -177,6 +180,8 @@ fn save_config(state: tauri::State<AppState>, config: Config) -> Result<(), Stri
         cur.live_width = keep.7;
         cur.live_cards = keep.8;
         cur.hotkeys = keep.9;
+        cur.obs_enabled = keep_obs.0;
+        cur.obs_port = keep_obs.1;
         cur.save(&path)?;
     }
     Ok(())
@@ -895,6 +900,9 @@ pub fn run() {
                 config: Mutex::new(config),
                 config_path,
             });
+            // OBS 浏览器源（ADR-0226）：只监听 127.0.0.1；默认关闭，启用才起监听
+            app.manage(obs::ObsManager::default());
+            obs::apply(app.handle());
 
             // 网络旁路：app 一起来就抓（`300` 一局只发一次，不能等窗口）
             netsniff::start();
@@ -931,6 +939,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_config,
             save_config,
+            // OBS 浏览器源（ADR-0226）：只读直播源的开关 / 端口
+            obs::obs_status,
+            obs::obs_set,
             save_hud_run,
             hud_run_snapshot,
             save_stage_calibrations,

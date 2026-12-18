@@ -121,7 +121,7 @@ fn cache() -> &'static Mutex<HashMap<String, Cached>> {
 }
 
 /// `%APPDATA%\com.arknights.strongholdhud\matches`
-fn matches_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn matches_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     app.path()
         .app_data_dir()
         .map(|d| d.join("matches"))
@@ -132,7 +132,7 @@ fn matches_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 ///
 /// 为什么不在前端拼路径：IPC 面一旦接受路径，任意读盘就成了一个随手可用的口子
 /// （`..\config.json` 这种），而这里只需要「这个目录里的一份记录」。
-fn is_match_file(name: &str) -> bool {
+pub(crate) fn is_match_file(name: &str) -> bool {
     if !name.starts_with("match-") || !name.ends_with(".json") {
         return false;
     }

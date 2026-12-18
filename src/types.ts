@@ -80,7 +80,18 @@ export interface Config {
    * `false` / 缺省 = **对领袖**（上行 `341` 逐击，默认）；`true` = 客户端统计的总输出（含小怪）。
    */
   recordOutputTotal?: boolean;
+  /**
+   * OBS 浏览器源（ADR-0226）：默认关闭；端口缺省 17310。
+   * 写入口是补丁命令 `obs_set`（Rust 落盘 + 立即启停），整份 `save_config` 不会改它。
+   */
+  obsEnabled?: boolean;
+  obsPort?: number;
 }
+
+/** OBS 浏览器源（ADR-0226）的端口口径：Rust `config::obs_port_ok` 与设置页共用。 */
+export const OBS_PORT_DEFAULT = 17310;
+export const OBS_PORT_MIN = 1024;
+export const OBS_PORT_MAX = 65535;
 
 /**
  * **首领在卫戍协议里的实际数据**（敌人详情页「卫戍数据」区，ADR-0121）。
