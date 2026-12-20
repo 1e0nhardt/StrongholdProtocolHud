@@ -2922,6 +2922,7 @@ name = "stronghold-hud"
 version = "0.2.2"
 dependencies = [
  "bytes",
+ "flate2",
  "hyper",
  "hyper-util",
  "image",

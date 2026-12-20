@@ -17,7 +17,7 @@
                │                act3StageCalibrations / act3OverlayHomography / chessBonus）
                │        │ 结算那一拍（Rust 侧）
                │        ▼
-               └──  matches/match-*.json + saved-seeds.tsv
+               └──  matches/match-*.json.gz（旧 .json 仍可读）+ saved-seeds.tsv
 ```
 
 | # | 边界 | 事实 |
@@ -150,7 +150,7 @@ memrounds::start(force)
 ```
 
 - **同一拍读全**：`rounds`（15 回合排期）/ `status`（阶段 / 回合 / 倒计时 / 4 人 / 漏怪 / 自战）/ `scene`（禁用盟约 / 首领 / 自位 / 种子）/ `bounty`（应出 / 悬赏额外 / 机变候选 / 选卡）/ `battlefield`（`LevelData.levelId` 的 `_mNN`）/ `records` / `session`。
-- **结算**：`state ∈ {7,8}` 第一拍 → `RecBook` 落 `matches/match-*.json`；写成功 → `Poll::Done` → worker 返回 `Done(Settled)` → 线程外层 `snapshot::finished`（`phase = done` + `endedSeq += 1` + **清空运行时**，只留 `session`）；中途退出 / 扫到已落盘局走同一个 `finished`，只差 `note` 与 `scannedMs`；同一 `seed` 只收一次工（`DONE_SEED` + `saved-seeds.tsv`）。落盘决定 / 文件名 / JSON 模型在 `settlement.rs`（ADR-0214）：`RecBook` 锁内只做 `observe`，同步读称号和写文件在锁外，保存认领防重复写。
+- **结算**：`state ∈ {7,8}` 第一拍 → `RecBook` 落 `matches/match-*.json.gz`（ADR-0234 紧凑 gzip；旧 `.json` 兼容读）；写成功 → `Poll::Done` → worker 返回 `Done(Settled)` → 线程外层 `snapshot::finished`（`phase = done` + `endedSeq += 1` + **清空运行时**，只留 `session`）；中途退出 / 扫到已落盘局走同一个 `finished`，只差 `note` 与 `scannedMs`；同一 `seed` 只收一次工（`DONE_SEED` + `saved-seeds.tsv`）。落盘决定 / 文件名 / JSON 模型在 `settlement.rs`（ADR-0214）：`RecBook` 锁内只做 `observe`，同步读称号和写文件在锁外，保存认领防重复写。
 - **退化路径**：抓包起不来（`stats().last_error` 非空）时 `show_hud` 退回「打开 HUD 就开扫」。**四维采样**：`lib.rs` setup 里自动起（发行版也起），每 ~2.5 s 采一次敌方四维、带 `enemyStatsRound`、写 `enemy-stats/*.jsonl`；读数**不上屏**，只在对不上「图鉴 / 覆盖值 × 加成」时写一行 `[enemy-stat]` 进 `app.log`（ADR-0101 / 0205）。
 
 ### 2.3 识别（OCR）——已下线
@@ -182,7 +182,7 @@ memrounds::start(force)
 | 产物 | 位置 | 谁写 | 谁读 |
 |---|---|---|---|
 | `config.json` | `%APPDATA%\com.arknights.strongholdhud\` | `save_config` / `save_hud_run` / `save_stage_calibrations` / `save_chess_bonus` / 位置与尺寸落盘线程 | 所有窗口启动时 |
-| `matches/match-<本地时间>-<seed>-<addr>.json` | 同上 `/matches/` | `settlement::observe` 判定 + `write_match_plan`（结算第一拍，一局一次；ADR-0214） | 对局历史（ADR-0065） |
+| `matches/match-<本地时间>-<seed>-<addr>.json.gz` | 同上 `/matches/` | `settlement::observe` 判定 + `write_match_plan`（结算第一拍，一局一次；ADR-0214 / 0234） | 对局历史（ADR-0065） |
 | `matches/saved-seeds.tsv` | 同上 | 落盘后追加 `seed<TAB>路径` | 下一局判「是否已落过盘」 |
 | `netsniff/scene.json` | 同上 `/netsniff/` | 采集端（收到 300/802 写，结束时删） | `snapshot()`、自动编排 |
 | `netsniff/ended.json` | 同上 | 采集端（判结束时写，新局删） | 自动编排、前端清场、`lib.rs` 启动清理 |
@@ -249,7 +249,7 @@ memrounds::start(force)
 
 ### 3.4 落盘产物（持久）
 
-见 §2.5，语义四条：`hudRun` 是「这一局的记录板」，**重启不丢、换局才清**（换局信号：`battleSig` 变 / `endedSeq` +1 / `net.endedAt`）；`hudPos` / `hudInfoPos` / `hudInfoSize` 是「用户的窗口位置与尺寸」，不跟对局走；`matches/*.json` 是「这一局的存档」；`netsniff/*` 是「输入线的中转」，随时可删。
+见 §2.5，语义四条：`hudRun` 是「这一局的记录板」，**重启不丢、换局才清**（换局信号：`battleSig` 变 / `endedSeq` +1 / `net.endedAt`）；`hudPos` / `hudInfoPos` / `hudInfoSize` 是「用户的窗口位置与尺寸」，不跟对局走；`matches/*.json.gz`（旧 `.json` 仍可读）是「这一局的存档」；`netsniff/*` 是「输入线的中转」，随时可删。
 
 ### 3.5 静态数据产物（构建期）
 
@@ -289,7 +289,7 @@ lib.rs（setup / commands / events；`log_line` / `win_of` 在这里）
   ├─ snapshot.rs ───→ memrounds.rs（Snapshot 类型与排期展示归一函数；ADR-0213）
   ├─ settlement.rs ─→ memrounds.rs（Records / 场景 / 状态类型）、netsniff.rs（NetScene）
   ├─ history.rs ────→ settlement.rs（settle_of_json / trophy_of_json；ADR-0214）；
-  │                   外部：%APPDATA%/matches/*.json
+  │                   外部：%APPDATA%/matches/*.json.gz（旧 .json 兼容）
   ├─ netsniff.rs ───→ memrounds.rs（start / stop / live_state / snapshot_now）；
   │                   外部：%APPDATA%/netsniff/*.json（采集线程写、下一进程接着读）
   ├─ overlay.rs ────→ 游戏窗口几何 + `hud-overlay`（ADR-0071）
@@ -354,7 +354,6 @@ Rust 侧不用动：`hud.rs` 只认窗口，不认块。窗口数量也不动（
 - 验证分工（ADR-0215）：JS 纯内核（输出 / 身份 / 记录 / 快照状态）由 `verify_hud` 直接 import 跑 fixture；Rust Snapshot / settlement / memrounds 的行为由 `cargo test --lib` 守；`verify_hud` 的源码正则只留接线、窗口、配置 / 类型、模板 / CSS 与 Rust 取数偏移。enemyModel / bondModel 仍依赖数据包：有数据跑行为，无数据保留源码 / 接线兜底。
 - 内存快照的清场 / 收尾维护一份字段表，排期冻结与当前回合权威行覆盖只在 `snapshot.rs`（ADR-0213）；新增对局字段时先归到那张表，再改 `memrounds` 的读取点。
 - 结算要写什么、文件名和 `matches` JSON 的键只在 `settlement.rs`（ADR-0214）；`memrounds` 的 adapter 只提供记录 / 场景 / 状态、时钟、称号、文件和探针，`history` 的摘要 / 详情复用同一份结算与奖杯派生。
-
 
 
 

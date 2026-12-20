@@ -1,4 +1,4 @@
-//! 对局历史（ADR-0065）：把 `matches/match-*.json` 读回来，给「对局记录」块的历史视图用。
+//! 对局历史（ADR-0065）：把 `matches/match-*.json(.gz)` 读回来，给「对局记录」块的历史视图用。
 //!
 //! 这三件事都在这一层定：
 //!   ① **只读**：本模块不改落盘格式、不碰游戏进程。唯一的写操作是 `history_delete`（用户主动
@@ -128,12 +128,12 @@ pub(crate) fn matches_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
         .map_err(|e| format!("拿不到数据目录：{e}"))
 }
 
-/// 文件名白名单：`match-*.json`、只有一段路径、字符集受限。
+/// 文件名白名单：`match-*.json` / `match-*.json.gz`、只有一段路径、字符集受限。
 ///
 /// 为什么不在前端拼路径：IPC 面一旦接受路径，任意读盘就成了一个随手可用的口子
 /// （`..\config.json` 这种），而这里只需要「这个目录里的一份记录」。
 pub(crate) fn is_match_file(name: &str) -> bool {
-    if !name.starts_with("match-") || !name.ends_with(".json") {
+    if !name.starts_with("match-") || !(name.ends_with(".json") || name.ends_with(".json.gz")) {
         return false;
     }
     if name.len() > 200 {
@@ -378,13 +378,9 @@ fn summary_of_path(file: &str, path: &Path, size: u64, mtime: i64) -> MatchSumma
     if size > MAX_MATCH_BYTES {
         return fail(format!("文件太大（{size} 字节），不敢整份读"));
     }
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) => return fail(format!("读不到：{e}")),
-    };
-    match serde_json::from_str::<serde_json::Value>(&text) {
+    match crate::matchfile::read_match_value(path) {
         Ok(v) => summary_of(file, size, mtime, &v),
-        Err(e) => fail(format!("JSON 解析失败：{e}")),
+        Err(e) => fail(e),
     }
 }
 
@@ -454,6 +450,126 @@ fn scan_dir(dir: &Path) -> Vec<MatchSummary> {
     out
 }
 
+/// 把旧的非压缩 `match-*.json` 迁成 `match-*.json.gz`（ADR-0234）。
+///
+/// 只迁能解析、且压缩往返后的 JSON 与原文件**语义相等**的：先写新的 gzip 文件并回读验证，
+/// 再把 `saved-seeds.tsv` 里的路径改成新路径，最后才删旧文件。读不了 / 写失败的原样留着，
+/// 不拿坏数据换一个「看起来更小」的文件。返回 `(成功份数, 失败份数)`；启动时调用一次。
+pub(crate) fn compact_legacy_matches(dir: &Path) -> (usize, usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    let mut names: Vec<String> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            (name.starts_with("match-") && name.ends_with(".json")).then_some(name)
+        })
+        .collect();
+    names.sort();
+    let mut ok = 0usize;
+    let mut failed = 0usize;
+    for name in names {
+        let path = dir.join(&name);
+        let target_name = format!("{name}.gz");
+        let target = dir.join(&target_name);
+        let raw = match std::fs::read(&path) {
+            Ok(v) => v,
+            Err(_) => {
+                failed += 1;
+                continue;
+            }
+        };
+        let value: serde_json::Value = match serde_json::from_slice(&raw) {
+            Ok(v) => v,
+            Err(_) => {
+                failed += 1;
+                continue;
+            }
+        };
+        let mut expected_plain: Option<Vec<u8>> = None;
+        if !target.exists() {
+            // 旧档只删字符串外的空白，数字词法与字符串转义保持原样，不经过 Value 重序列化。
+            let min = crate::matchfile::strip_json_whitespace(&raw);
+            if !matches!(serde_json::from_slice::<serde_json::Value>(&min), Ok(v) if v == value) {
+                failed += 1;
+                continue;
+            }
+            let bytes = match crate::matchfile::gzip_json_bytes(&min) {
+                Ok(b) => b,
+                Err(_) => {
+                    failed += 1;
+                    continue;
+                }
+            };
+            let tmp = dir.join(format!(".{target_name}.tmp"));
+            if std::fs::write(&tmp, bytes).is_err() {
+                failed += 1;
+                continue;
+            }
+            if std::fs::rename(&tmp, &target).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                failed += 1;
+                continue;
+            }
+            expected_plain = Some(min);
+        }
+        // 无论是刚写的还是上次中断留下的新档，都必须回读成同一份 JSON 才删旧文件。
+        let target_raw = match std::fs::read(&target) {
+            Ok(v) => v,
+            Err(_) => {
+                failed += 1;
+                continue;
+            }
+        };
+        if let Some(expected) = &expected_plain {
+            if crate::matchfile::decode_json_bytes(&target_raw).ok().as_deref() != Some(expected.as_slice()) {
+                failed += 1;
+                continue;
+            }
+        }
+        if !matches!(crate::matchfile::read_match_value(&target), Ok(v) if v == value) {
+            failed += 1;
+            continue;
+        }
+        let index = dir.join("saved-seeds.tsv");
+        let index_ok = match std::fs::read_to_string(&index) {
+            Ok(text) => {
+                let next = replace_index_path(&text, &path, &target);
+                next == text || std::fs::write(&index, next).is_ok()
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        };
+        if !index_ok || std::fs::remove_file(&path).is_err() {
+            failed += 1;
+            continue;
+        }
+        ok += 1;
+    }
+    (ok, failed)
+}
+
+fn replace_index_path(text: &str, old: &Path, new: &Path) -> String {
+    let old = old.to_string_lossy().to_lowercase();
+    let new = new.to_string_lossy();
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        if let Some((seed, path)) = line.split_once('\t') {
+            if path.trim().to_lowercase() == old {
+                out.push_str(seed);
+                out.push('\t');
+                out.push_str(&new);
+                out.push('\n');
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 fn list_impl(app: &tauri::AppHandle) -> Result<HistoryIndex, String> {
     let dir = matches_dir(app)?;
     Ok(HistoryIndex {
@@ -470,8 +586,7 @@ fn get_in(dir: &Path, file: &str) -> Result<serde_json::Value, String> {
     if size > MAX_MATCH_BYTES {
         return Err(format!("{file} 太大（{size} 字节）"));
     }
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("读不到 {file}：{e}"))?;
-    serde_json::from_str(&text).map_err(|e| format!("{file} 解析失败：{e}"))
+    crate::matchfile::read_match_value(&path).map_err(|e| format!("{file} 读取失败：{e}"))
 }
 
 fn get_impl(app: &tauri::AppHandle, file: &str) -> Result<serde_json::Value, String> {
@@ -747,6 +862,8 @@ mod tests {
     fn 文件名白名单挡住越界与陌生文件() {
         assert!(is_match_file("match-2026-11-29_21-04-29-1271580115-2C0A79780.json"));
         assert!(is_match_file("match-2026-11-29_03-48-49--261322848-3F23035A0.json"));
+        assert!(is_match_file("match-2026-12-20_21-00-00-42-GZ.json.gz"));
+        assert!(!is_match_file("match-2026-12-20_21-00-00-42-GZ.json.gz.bak"));
         assert!(!is_match_file("saved-seeds.tsv"));
         assert!(!is_match_file("../config.json"));
         assert!(!is_match_file("..\\config.json"));
@@ -871,6 +988,66 @@ mod tests {
         assert_eq!(scan_dir(&dir).len(), 1);
         assert!(delete_in(&dir, a).is_err(), "再删一次要报错，不许静默成功");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gzip_档能扫能读能删() {
+        let dir = std::env::temp_dir().join(format!("sph-history-gz-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = "match-2026-12-20_20-00-00-42-GZ.json.gz";
+        let value = parsed(SETTLE);
+        let bytes = crate::matchfile::encode_match_document(&value).unwrap();
+        std::fs::write(dir.join(file), &bytes).unwrap();
+
+        let list = scan_dir(&dir);
+        assert_eq!(list.len(), 1, "match-*.json.gz 也要被认出来");
+        assert_eq!(list[0].file, file);
+        assert!(list[0].parse_error.is_none(), "gzip 摘要能读");
+        assert_eq!(list[0].started_at, 1795513100);
+        assert!(list[0].size < 2000, "摘要里的 size 是压缩后的文件字节");
+        let full = get_in(&dir, file).unwrap();
+        assert_eq!(full["stageSeed"], 1271580115);
+        assert!(get_in(&dir, "match-x.json.gz").is_err(), "越界文件名要拒绝");
+        delete_in(&dir, file).unwrap();
+        assert!(!dir.join(file).exists());
+        assert!(scan_dir(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 旧json迁移成gzip并改索引() {
+        let dir = std::env::temp_dir().join(format!("sph-history-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old_name = "match-2026-12-20_20-00-00-42-MIG.json";
+        let new_name = format!("{old_name}.gz");
+        let old = dir.join(old_name);
+        std::fs::write(&old, SETTLE).unwrap();
+        std::fs::write(
+            dir.join("saved-seeds.tsv"),
+            format!(
+                "42\t{}\n7\t{}\n",
+                old.display(),
+                dir.join("other.json").display()
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(compact_legacy_matches(&dir), (1, 0));
+        assert!(!old.exists(), "验证通过后才删旧文件");
+        assert!(dir.join(&new_name).exists());
+        assert_eq!(
+            crate::matchfile::read_match_value(&dir.join(&new_name)).unwrap(),
+            parsed(SETTLE)
+        );
+        let tsv = std::fs::read_to_string(dir.join("saved-seeds.tsv")).unwrap();
+        let lines: Vec<&str> = tsv.lines().collect();
+        let new_path = dir.join(&new_name).to_string_lossy().to_string();
+        assert!(lines[0].ends_with(&new_path));
+        assert!(!lines.iter().any(|l| l.ends_with(old_name)), "索引里的旧路径要一起改");
+        assert_eq!(compact_legacy_matches(&dir), (0, 0), "再跑一次是 no-op");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

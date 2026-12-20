@@ -668,11 +668,8 @@ fn coin_samples_in(
         let samples = if size > MAX_MATCH_BYTES {
             Vec::new()
         } else {
-            match std::fs::read_to_string(&path) {
-                Ok(text) => match serde_json::from_str::<Value>(&text) {
-                    Ok(v) => coin_samples_of(&v),
-                    Err(_) => Vec::new(),
-                },
+            match crate::matchfile::read_match_value(&path) {
+                Ok(v) => coin_samples_of(&v),
                 Err(_) => Vec::new(),
             }
         };

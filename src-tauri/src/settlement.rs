@@ -1,7 +1,7 @@
 //! 结算决定与对局文件（ADR-0214）。
 //!
 //! 这里只做纯决定：
-//!   - 这一局要不要写 `matches/match-*.json`（未结束 / 空记录 / 内存或磁盘已落盘 / 可写）；
+//!   - 这一局要不要写 `matches/match-*.json.gz`（未结束 / 空记录 / 内存或磁盘已落盘 / 可写）；
 //!   - 要写时，文件名和整份 `MatchDocument` 长什么样；
 //!   - 结算结论 / 奖杯的派生规则（history 也复用）。
 //!
@@ -102,7 +102,7 @@ pub(crate) struct SavePlan {
     pub document: MatchDocument,
 }
 
-/// `matches/match-*.json` 的强类型形状：JSON 键由这个结构体拥有。
+/// `matches/match-*.json.gz` 的强类型形状：JSON 键由这个结构体拥有。
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MatchDocument {
@@ -177,7 +177,7 @@ impl SaveDraft {
         let addr = if addr.is_empty() { "0x0" } else { addr };
         let stamp = clock.local_stamp.replace(' ', "_").replace(':', "-");
         let file_name = format!(
-            "match-{stamp}-{stage_seed}-{}.json",
+            "match-{stamp}-{stage_seed}-{}.json.gz",
             addr.trim_start_matches("0x")
         );
         let phase = session_phase_of(self.status.as_ref());
@@ -444,7 +444,7 @@ mod tests {
     fn 文件名用本地时间_seed_与场景地址() {
         let rec = data_records();
         let plan = plan_of(input(&rec));
-        assert_eq!(plan.file_name, "match-2026-12-15_20-00-00-42-ABC.json");
+        assert_eq!(plan.file_name, "match-2026-12-15_20-00-00-42-ABC.json.gz");
         assert_eq!(plan.stage_seed, 42);
 
         // scene 的 seed / addr 优先；seed = 0 才退到 fallback
@@ -456,7 +456,7 @@ mod tests {
         let mut i = input(&rec);
         i.scene = Some(&scene);
         let plan = plan_of(i);
-        assert_eq!(plan.file_name, "match-2026-12-15_20-00-00-42-DEAD.json");
+        assert_eq!(plan.file_name, "match-2026-12-15_20-00-00-42-DEAD.json.gz");
 
         let scene = LiveScene {
             stage_seed: 99,
@@ -466,7 +466,7 @@ mod tests {
         let mut i = input(&rec);
         i.scene = Some(&scene);
         let plan = plan_of(i);
-        assert_eq!(plan.file_name, "match-2026-12-15_20-00-00-99-BEEF.json");
+        assert_eq!(plan.file_name, "match-2026-12-15_20-00-00-99-BEEF.json.gz");
     }
 
     #[test]
@@ -475,7 +475,7 @@ mod tests {
         let mut i = input(&rec);
         i.addr_fallback = "";
         let plan = plan_of(i);
-        assert_eq!(plan.file_name, "match-2026-12-15_20-00-00-42-0.json");
+        assert_eq!(plan.file_name, "match-2026-12-15_20-00-00-42-0.json.gz");
     }
 
     #[test]

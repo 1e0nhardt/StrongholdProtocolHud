@@ -12,6 +12,7 @@ mod config;
 mod history;
 mod hud;
 mod instance;
+mod matchfile;
 mod memread;
 mod memrounds;
 mod netsniff;
@@ -895,6 +896,16 @@ pub fn run() {
             // 否则老用户升级后记录板与本局记录全空（数据没丢，只是还在旧目录里）。
             migrate_from_panel(&config_path, &mut config);
             log_line(app.handle(), &format!("--- HUD started pid={}", std::process::id()));
+            // 旧对局记录一次性改成 gzip（ADR-0234）：只迁能回读验证的，失败的原样留着。
+            if let Ok(dir) = app.path().app_data_dir().map(|d| d.join("matches")) {
+                let (ok, failed) = history::compact_legacy_matches(&dir);
+                if ok > 0 || failed > 0 {
+                    log_line(
+                        app.handle(),
+                        &format!("[history] 旧对局记录 gzip 迁移：成功 {ok} 份，失败 {failed} 份"),
+                    );
+                }
+            }
 
             app.manage(AppState {
                 config: Mutex::new(config),

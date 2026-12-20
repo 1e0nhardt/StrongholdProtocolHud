@@ -214,6 +214,7 @@
 | [`adr/0231-obs-round-takeover-fixed-frame.md`](./adr/0231-obs-round-takeover-fixed-frame.md) | ADR-0231：OBS 按回合收放卡片，源固定 340×1200，底部趣味数据贴底 | OBS 浏览器源固定按 **340×1200** 的版式预留大小显示（页面 `height: 100%` 铺满源矩形，不再随内容伸缩）： |
 | [`adr/0232-shop-flow-in-record.md`](./adr/0232-shop-flow-in-record.md) | ADR-0232：对局记录里的商店流水（每次刷新的全部货物 + 本机买入 / 卖出） | 对局记录新增 `records.shopRefreshes` / `shopBuys` / `shopSells` 三段，只记本机玩家：商店每变一版就记一整版 `store.goods`（槽位 / 棋子 / 价格 / 冻结）与 `refreshSeq`，每次成功买入（槽位 / 棋子 / 价格），… |
 | [`adr/0233-record-section-folding-and-shop-layout.md`](./adr/0233-record-section-folding-and-shop-layout.md) | ADR-0233：对局记录子段折叠，商店展示整理 | 对局记录玩家卡里的「漏怪」「一次性道具」「商店」「卖出」各自成为可折叠子段，默认展开，换局 / 换文件时清空折叠状态。「商店」删掉独立的「买入」列表（货位上的「买」标已经够），「卖出」从商店块拆成独立子段；货位标记「已买」改「买」；商店序号用自适应宽度避免被货物盖住；商店货物按装备 / 法术在前… |
+| [`adr/0234-compressed-match-files.md`](./adr/0234-compressed-match-files.md) | ADR-0234：对局记录用紧凑 JSON + gzip 存档 | 新写的对局记录改成 `match-*.json.gz`：先 `serde_json::to_vec` 紧凑序列化，再 gzip（flate2）。 |
 
 
 ## guides —— 操作手册

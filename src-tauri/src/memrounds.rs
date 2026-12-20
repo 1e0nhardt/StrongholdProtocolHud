@@ -6587,7 +6587,7 @@ fn load_hud_run(app: &tauri::AppHandle) -> serde_json::Value {
         .unwrap_or(serde_json::Value::Null)
 }
 
-/// 写一份已经判定好的对局文件（ADR-0214）：目录、pretty JSON、`saved-seeds.tsv`。
+/// 写一份已经判定好的对局文件（ADR-0214 / ADR-0234）：目录、紧凑 gzip JSON、`saved-seeds.tsv`。
 ///
 /// 写前再查一次磁盘索引（最后一道保险）：同一个 seed 已有文件就返回旧路径，不再写第二份。
 #[cfg(target_os = "windows")]
@@ -6603,8 +6603,8 @@ fn write_match_plan(
         return Some(existing);
     }
     let path = dir.join(&plan.file_name);
-    let text = serde_json::to_string_pretty(&plan.document).ok()?;
-    std::fs::write(&path, text).ok()?;
+    let bytes = crate::matchfile::encode_match_document(&plan.document).ok()?;
+    std::fs::write(&path, bytes).ok()?;
     let out = path.to_string_lossy().to_string();
     saved_seed_remember(&dir, plan.stage_seed, &out);
     Some(out)
@@ -10595,13 +10595,21 @@ fn spawn_settle_titles_probe(app: tauri::AppHandle, path: String) {
     });
 }
 
-/// 把 `records.titles` **就地**写进已经落盘的那份 JSON（ADR-0192）。
+/// 把 `records.titles` **就地**写进已经落盘的那份 JSON（ADR-0192；gzip 存档见 ADR-0234）。
 ///
 /// `write_match_plan` 落盘的那份一定会写 `"titles": []`（`Records` 这一格没有 skip），所以这里只替换
-/// 方括号里的内容；`pic` 里没有 `]`，找第一个 `]` 就够。
+/// 方括号里的内容；`pic` 里没有 `]`，找第一个 `]` 就够。旧明文与新的 gzip 都走同一条文本补写，
+/// gzip 那份解压 → 改文本 → 再压缩，其他字节保持不动。
 #[cfg(target_os = "windows")]
 fn patch_saved_titles(path: &str, titles: &[RecTitle]) -> bool {
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(raw) = std::fs::read(path) else {
+        return false;
+    };
+    let compressed = crate::matchfile::is_gzip(&raw);
+    let Ok(plain) = crate::matchfile::decode_json_bytes(&raw) else {
+        return false;
+    };
+    let Ok(text) = String::from_utf8(plain) else {
         return false;
     };
     let Some(key) = text.find("\"titles\"") else {
@@ -10632,8 +10640,16 @@ fn patch_saved_titles(path: &str, titles: &[RecTitle]) -> bool {
     out.push_str(&text[..start]);
     out.push_str(&want);
     out.push_str(&text[end..]);
+    let out_bytes = if compressed {
+        match crate::matchfile::gzip_json_bytes(out.as_bytes()) {
+            Ok(b) => b,
+            Err(_) => return false,
+        }
+    } else {
+        out.into_bytes()
+    };
     let tmp = format!("{path}.titles.tmp");
-    if std::fs::write(&tmp, out).is_err() {
+    if std::fs::write(&tmp, out_bytes).is_err() {
         return false;
     }
     if std::fs::rename(&tmp, path).is_ok() {
@@ -22592,6 +22608,20 @@ mod settle_kind_tests {
         // 其余字节原样：缩进与 `"x": 1` 都没被重排
         assert!(after.contains("\"x\": 1"));
         assert!(after.starts_with("{\n  \"records\": {\n"));
+
+        // 新 gzip 存档同样只替换解压后文本里的 titles 方括号，再压回去。
+        let gz_path = dir.join("m2.json.gz");
+        let before_value: serde_json::Value = serde_json::from_str(before).unwrap();
+        let gz_before = crate::matchfile::encode_match_document(&before_value).unwrap();
+        std::fs::write(&gz_path, gz_before).unwrap();
+        assert!(patch_saved_titles(gz_path.to_str().unwrap(), &titles));
+        let gz_after = crate::matchfile::decode_json_bytes(
+            &std::fs::read(&gz_path).unwrap(),
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&gz_after).unwrap();
+        assert_eq!(v["records"]["titles"].as_array().unwrap().len(), 1);
+        assert!(String::from_utf8(gz_after).unwrap().contains("\"x\":1"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
