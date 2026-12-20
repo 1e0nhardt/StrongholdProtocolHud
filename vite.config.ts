@@ -26,8 +26,18 @@ export default defineConfig({
     port: 1430,
     strictPort: true,
     watch: {
-      // 同根仓：原子保存的临时目录、构建产物、数据包都别挂进 watcher
-      ignored: ["**/src-tauri/**", "**/*.tmpdir", "**/*.tmpdir/**", "**/dist/**", "**/public/**", "**/*.log"],
+      // 同根仓：原子保存的临时目录、构建产物、数据包都别挂进 watcher。
+      // `.dev/` 是本地草稿（截图 / 着色器试验），里面被占用的图会让 watcher 抛 EBUSY
+      // 把整个 Vite 带崩 —— debug HUD 的图标就全断了（2026-12-20 实遇）。
+      ignored: [
+        "**/.dev/**",
+        "**/src-tauri/**",
+        "**/*.tmpdir",
+        "**/*.tmpdir/**",
+        "**/dist/**",
+        "**/public/**",
+        "**/*.log",
+      ],
     },
   },
   build: {

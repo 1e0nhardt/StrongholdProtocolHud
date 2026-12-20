@@ -942,6 +942,69 @@ pub struct RecItemUse {
     pub coin_after: Option<i32>,
 }
 
+/// 商店一个货位的原值（`Records.shopRefreshes[].goods[]`，ADR-0232）。
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecShopGood {
+    /// 货位（`StoreGoodInfo.slotId`，0 起）
+    pub slot: i32,
+    /// 数字 `chessIdentifier`（前端按 `identifier` 查 `charChesses + trapChesses`）
+    pub chess: i32,
+    pub price: i32,
+    pub frozen: bool,
+}
+
+/// 商店的一版（`round + refreshSeq`；`Records.shopRefreshes` 的元素，ADR-0232）。
+///
+/// 服务端 `306 PreparationStatusDn` / `354` / 302 整帧扫描的 `store` 原值；
+/// 只有新的 `(round, seq)` 才记一条。`refreshSeq` 是版本号（特殊商店切换也会变）。
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecShopRefresh {
+    pub round: i32,
+    /// `StoreInfo.refreshSeq`
+    pub seq: i32,
+    pub level: i32,
+    pub coin: i32,
+    pub upgrade_price: i32,
+    pub refresh_price: i32,
+    /// 协议 `isSpecialGoods` 的枚举原值
+    pub goods_type: i32,
+    pub free_refresh_cnt: i32,
+    pub special_refresh: bool,
+    pub goods: Vec<RecShopGood>,
+}
+
+/// 一次**成功**的本机买入（`Records.shopBuys` 的元素，ADR-0232）。
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecShopBuy {
+    pub round: i32,
+    /// 下单时那一版商店的 `refreshSeq`
+    pub seq: i32,
+    pub slot: i32,
+    pub is_special: bool,
+    /// 被买走的棋子（数字 `chessIdentifier`）
+    pub chess: i32,
+    /// 标价（下单那一版 `goods[].price`）
+    pub price: i32,
+}
+
+/// 一次本机**卖出干员**（`Records.shopSells` 的元素，ADR-0232）。
+///
+/// 来源是上行 `325 DestroyChessUp` 且 `chessType == CHAR`；`price` 是服务端给的 `soldPrice`。
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecShopSell {
+    pub round: i32,
+    pub seq: i32,
+    /// 卖掉的棋子实例
+    pub inst: i32,
+    /// 干员的数字 `chessIdentifier`
+    pub chess: i32,
+    pub price: i32,
+}
+
 /// **首领回合里一名干员对领袖造成的伤害**（`Records.bossDamage` 的元素，ADR-0116）。
 ///
 /// 来源是游戏自己的排行数据（`AutoChessBattleStatusDataModel.bossDamageList`），
@@ -1093,6 +1156,21 @@ pub struct Records {
     ///
     /// 老存档没有这一格 → `None`；新局即使没有一条也写 `[]`（前端据此区分「没记录」与「没使用」）。
     pub item_uses: Vec<RecItemUse>,
+    /// **每次商店刷新的整版货物**（306 / 354 的 `store`，ADR-0232；按回合 / `refreshSeq` 升序）。
+    ///
+    /// 只在首次看到新的 `(round, refreshSeq)` 时记一条；同一刷新的后续状态（买完少一格、
+    /// 冻结、升级）不覆盖它。老存档没有这一格 → `None`；新局空也写 `[]`。
+    pub shop_refreshes: Vec<RecShopRefresh>,
+    /// **本机玩家的成功买入**（317 + 354 确认，ADR-0232；按回合 / `refreshSeq` 升序）。
+    ///
+    /// `chess` 是数字 `chessIdentifier`；`price` 是下单那一版 `goods[].price`。
+    /// 老存档没有这一格 → `None`；新局空也写 `[]`。
+    pub shop_buys: Vec<RecShopBuy>,
+    /// **本机玩家的干员卖出**（325 且 `chessType == CHAR`，ADR-0232）。
+    ///
+    /// 只记卖出干员；装备 / 法术 / 装置的销毁不是卖出，不进这一段。
+    /// 老存档没有这一格 → `None`；新局空也写 `[]`。
+    pub shop_sells: Vec<RecShopSell>,
     /// **每回合每人的盟约层数**（服务端 `AutoChessBattlePreparationStatus.bonds`）。
     ///
     /// 为什么单独一张表、而不是塞进 `players[].rounds[].bonds`：那份 `bonds` 来自**客户端**
@@ -4407,6 +4485,16 @@ fn poll(app: &tauri::AppHandle, my_epoch: u64, h: w::Handle, c: &mut Cache) -> P
                     // 这一行直接给答案。
                     log_escape_diag(app, h, c.status_addr, cur_round, n_status, n_chain);
                     let self_index_now = scene.as_ref().map(|s| s.self_index).unwrap_or(0);
+                    // **商店内存兜底**（ADR-0232）：网络 306 / 354 / 302 还没到时，内存里的
+                    // `PreparationStatus.store` 通常已经是开局首屏 / 新回合那一版。
+                    // 只在抓包侧没有同 (round, seq) 时才被采用；同键以网络状态为准。
+                    if self_index_now > 0 {
+                        if let Some(a) = c.status_addr {
+                            if let Some(st) = read_shop_state_from_memory(h, a, self_index_now) {
+                                crate::netsniff::offer_shop_state_from_memory(st);
+                            }
+                        }
+                    }
                     let new_escapes = b.absorb_at(
                         status.as_ref().map(|s| s.round).unwrap_or(0),
                         boards,
@@ -5721,6 +5809,107 @@ fn prep_entries_of_status(h: w::Handle, va: usize) -> Vec<(i32, usize)> {
         out.push((w::rd_i32(h, it + 0x10).unwrap_or(0), it));
     }
     out
+}
+
+/// 从**服务端状态对象**里读本机那一条 `PreparationStatus` 的商店前缀（`store` + `charChess`）。
+///
+/// 这是网络旁路的兜底来源：`306` / `354` 还没到（开局首屏、回合刚翻页、刷新回包前）时，
+/// 内存里的 `store` 已经是新的。字段与 `read_shop_state` 同构：
+/// `store@prep+0x20 → level@0x10 coin@0x14 upgradePrice@0x18 refreshPrice@0x1C
+/// isSpecialGoods@0x20 freeRefreshCnt@0x24 specialRefresh@0x28 goods@0x30 refreshSeq@0x38`；
+/// `goods[]` 每格 `chessIdentifier@0x10 slotId@0x14 price@0x18 isFrozen@0x1C`；
+/// `charChess@prep+0x28` 的每枚取 `instId@0x10 chessIdentifier@0x20 soldPrice@0x28`。
+///
+/// 只收形状完全对得上的对象（类名 / 计数 / 值域），读不出来就返回 `None`：
+/// 这是「补空窗」的兜底，不是新的权威来源（同 key 仍以网络状态为准，见 `offer_shop_state_from_memory`）。
+#[cfg(target_os = "windows")]
+fn read_shop_state_from_memory(
+    h: w::Handle,
+    status_va: usize,
+    self_index: i32,
+) -> Option<crate::netsniff::ShopMemoryState> {
+    use crate::netsniff::{ShopCharState, ShopGoodEvent, ShopMemoryState};
+
+    let (uid, prep) = prep_entries_of_status(h, status_va)
+        .into_iter()
+        .find(|(uid, _)| *uid == self_index)?;
+    let round = w::rd_i32(h, prep + 0x18)?;
+    if !(1..=15).contains(&round) {
+        return None;
+    }
+    let store_va = w::rd_u64(h, prep + 0x20)? as usize;
+    if store_va < 0x10000 {
+        return None;
+    }
+    let cls = w::rd_u64(h, store_va)?;
+    if w::class_name(h, cls).as_deref() != Some("AutoChessBattleStoreInfo") {
+        return None;
+    }
+    let level = w::rd_i32(h, store_va + 0x10)?;
+    let coin = w::rd_i32(h, store_va + 0x14)?;
+    let upgrade_price = w::rd_i32(h, store_va + 0x18)?;
+    let refresh_price = w::rd_i32(h, store_va + 0x1c)?;
+    let goods_type = w::rd_i32(h, store_va + 0x20)?;
+    let free_refresh_cnt = w::rd_i32(h, store_va + 0x24)?;
+    let special_refresh = (w::rd_i32(h, store_va + 0x28)? & 0xFF) != 0;
+    let seq = w::rd_i32(h, store_va + 0x38)?;
+    if !(1..=6).contains(&level)
+        || !(0..=3).contains(&goods_type)
+        || !(0..=255).contains(&seq)
+        || coin < 0
+    {
+        return None;
+    }
+    let goods_lp = w::rd_u64(h, store_va + 0x30)?;
+    let n = list_size(h, goods_lp)?;
+    if !(1..=12).contains(&n) {
+        return None;
+    }
+    let mut goods = Vec::with_capacity(n as usize);
+    for it in list_items(h, goods_lp, n as usize) {
+        let it = it as usize;
+        let chess = w::rd_i32(h, it + 0x10)?;
+        let slot = w::rd_i32(h, it + 0x14)?;
+        let price = w::rd_i32(h, it + 0x18)?;
+        let frozen = (w::rd_i32(h, it + 0x1c)? & 0xFF) != 0;
+        if !(0..=32767).contains(&chess)
+            || !(0..=15).contains(&slot)
+            || !(0..=99).contains(&price)
+        {
+            return None;
+        }
+        goods.push(ShopGoodEvent { slot, chess, price, frozen });
+    }
+    let chars_lp = w::rd_u64(h, prep + 0x28)?;
+    let nc = list_size(h, chars_lp)?;
+    if !(0..=64).contains(&nc) {
+        return None;
+    }
+    let mut chars = Vec::with_capacity(nc as usize);
+    for it in list_items(h, chars_lp, nc as usize) {
+        let it = it as usize;
+        let inst = w::rd_i32(h, it + 0x10)?;
+        let chess = w::rd_i32(h, it + 0x20)?;
+        let sold = w::rd_i32(h, it + 0x28)?;
+        if inst < 0 || !(0..=32767).contains(&chess) || !(0..=99).contains(&sold) {
+            return None;
+        }
+        chars.push(ShopCharState { inst, chess, sold_price: sold });
+    }
+    Some(ShopMemoryState {
+        uid_index: uid,
+        round,
+        seq,
+        level,
+        coin,
+        upgrade_price,
+        refresh_price,
+        goods_type,
+        free_refresh_cnt,
+        special_refresh,
+        goods,
+        chars,
+    })
 }
 
 /// 挑「自己那条」prep 条目（读不到自己就退回第一条，保持老行为）。`None` = 表都没有。
@@ -12538,6 +12727,14 @@ struct RecBook {
     players: std::collections::BTreeMap<i32, RecBoard>,
     /// **本机玩家把道具装到干员身上的流水**（上行 323，ADR-0225；按回合升序）
     item_uses: Vec<RecItemUse>,
+    /// 已经记过的商店刷新键 `(回合, refreshSeq)`（ADR-0232；同键重复的 306/354 不重复记）
+    shop_refresh_seen: std::collections::BTreeSet<(i32, i32)>,
+    /// **每次商店刷新的整版货物**（306 / 354 的 `store`，ADR-0232）
+    shop_refreshes: Vec<RecShopRefresh>,
+    /// **本机玩家的成功买入**（317 + 354，ADR-0232）
+    shop_buys: Vec<RecShopBuy>,
+    /// **本机玩家的干员卖出**（325 且 `chessType == CHAR`，ADR-0232）
+    shop_sells: Vec<RecShopSell>,
     /// **(玩家序号, 实例 id) → 棋子 id**：本局每拍读到的所有棋子（跨拍保留 ——
     /// 消耗型道具离手之后，323 才到、或者下一拍才取到事件，还要靠这张表把实例对回 id）
     inst_chess: std::collections::BTreeMap<(i32, i32), String>,
@@ -12914,6 +13111,65 @@ impl RecBook {
         }
     }
 
+    /// 把这一拍取到的商店事件落进 `Records.shop*`（ADR-0232）。
+    ///
+    /// 刷新按 `(round, refreshSeq)` 去重：同一刷新后续的 354 / 306 只更新抓包侧的当前货物，
+    /// 不再往这里塞第二条。回合号是事件自带的（来自那一帧的 PreparationStatus），
+    /// 不依赖这一拍内存回合号 —— 换回合那几拍也不会归错。
+    fn absorb_shop_events(&mut self, events: crate::netsniff::ShopEvents) {
+        for r in events.refreshes {
+            if !(1..=15).contains(&r.round) || !self.shop_refresh_seen.insert((r.round, r.seq)) {
+                continue;
+            }
+            self.shop_refreshes.push(RecShopRefresh {
+                round: r.round,
+                seq: r.seq,
+                level: r.level,
+                coin: r.coin,
+                upgrade_price: r.upgrade_price,
+                refresh_price: r.refresh_price,
+                goods_type: r.goods_type,
+                free_refresh_cnt: r.free_refresh_cnt,
+                special_refresh: r.special_refresh,
+                goods: r
+                    .goods
+                    .into_iter()
+                    .map(|g| RecShopGood {
+                        slot: g.slot,
+                        chess: g.chess,
+                        price: g.price,
+                        frozen: g.frozen,
+                    })
+                    .collect(),
+            });
+        }
+        for b in events.buys {
+            if !(1..=15).contains(&b.round) {
+                continue;
+            }
+            self.shop_buys.push(RecShopBuy {
+                round: b.round,
+                seq: b.seq,
+                slot: b.slot,
+                is_special: b.is_special,
+                chess: b.chess,
+                price: b.price,
+            });
+        }
+        for s in events.sells {
+            if !(1..=15).contains(&s.round) {
+                continue;
+            }
+            self.shop_sells.push(RecShopSell {
+                round: s.round,
+                seq: s.seq,
+                inst: s.inst,
+                chess: s.chess,
+                price: s.price,
+            });
+        }
+    }
+
     /// 给一条 `item_uses` 准备金币记录（ADR-0225）：`before` 是使用前那一拍读到的客户端金币，
     /// `cur` 是这一拍；当前已经变了就写 `coin_after`，否则挂起等下一次变化（超时放弃）。
     ///
@@ -12973,6 +13229,8 @@ impl RecBook {
             *self = RecBook { key, seed, ..Default::default() };
             // 换局：上一局还没取走的 323 不许带进新一局
             crate::netsniff::clear_item_uses();
+            // 同理，上一局没取走的商店事件也不许混进新一局
+            crate::netsniff::clear_shop_events();
         }
         if round > self.max_round {
             self.max_round = round;
@@ -13004,6 +13262,9 @@ impl RecBook {
         let first_new = self.item_uses.len();
         let uses = crate::netsniff::take_item_uses();
         self.absorb_item_uses(round, self_index, uses);
+        // 商店事件（ADR-0232）：自带回合号，不走上面那个 `round`；每拍照取。
+        let shop_events = crate::netsniff::take_shop_events();
+        self.absorb_shop_events(shop_events);
         if self_index > 0 {
             self.poll_coin_probes(round, cur_coin);
             // 同拍新增恰好 1 条 → 金币变化才归它；0 条 / 多条都不分摊，留未确认
@@ -13791,6 +14052,14 @@ impl RecBook {
                 }
             })
             .collect();
+        // 商店流水（ADR-0232）：拍到的顺序本来就是发送顺序；这里按 (回合, refreshSeq)
+        // 稳定排一遍，换回合边界那几拍也不让界面看到倒序。
+        let mut shop_refreshes = self.shop_refreshes.clone();
+        shop_refreshes.sort_by_key(|r| (r.round, r.seq));
+        let mut shop_buys = self.shop_buys.clone();
+        shop_buys.sort_by_key(|b| (b.round, b.seq));
+        let mut shop_sells = self.shop_sells.clone();
+        shop_sells.sort_by_key(|s| (s.round, s.seq));
         Records {
             self_index,
             players,
@@ -13798,6 +14067,9 @@ impl RecBook {
             bounties,
             picks,
             item_uses: self.item_uses.clone(),
+            shop_refreshes,
+            shop_buys,
+            shop_sells,
             bond_layers: prep_bond_layers(self.key),
             boss_damage,
             boss_hp,
@@ -21803,6 +22075,113 @@ mod rec_round_tests {
         }
         assert_eq!(b.item_uses[3].coin_after, None);
         assert!(b.coin_probes.is_empty());
+    }
+
+    /// 商店流水的落盘形状（ADR-0232）：camelCase、同 `(round, seq)` 去重、按 seq 排、回合号自带。
+    #[test]
+    fn 商店事件落成_记录_且同刷新去重() {
+        use super::{RecBook, RecShopGood};
+        use crate::netsniff::{
+            ShopBuyEvent, ShopEvents, ShopGoodEvent, ShopRefreshEvent, ShopSellEvent,
+        };
+        let refresh = |round: i32, seq: i32| ShopRefreshEvent {
+            round,
+            seq,
+            level: 4,
+            coin: 6,
+            upgrade_price: 8,
+            refresh_price: 1,
+            goods_type: 0,
+            free_refresh_cnt: 0,
+            special_refresh: false,
+            goods: vec![
+                ShopGoodEvent { slot: 0, chess: 116, price: 2, frozen: false },
+                ShopGoodEvent { slot: 1, chess: 92, price: 3, frozen: true },
+            ],
+        };
+        let mut b = RecBook::default();
+        b.absorb_shop_events(ShopEvents {
+            refreshes: vec![refresh(5, 4)],
+            buys: vec![ShopBuyEvent {
+                round: 5,
+                seq: 4,
+                slot: 0,
+                is_special: false,
+                chess: 116,
+                price: 2,
+            }],
+            sells: vec![ShopSellEvent {
+                round: 5,
+                seq: 4,
+                inst: 90,
+                chess: 92,
+                price: 1,
+            }],
+        });
+        let snap = b.snapshot(1);
+        assert_eq!(snap.shop_refreshes.len(), 1);
+        assert_eq!(snap.shop_buys.len(), 1);
+        assert_eq!(snap.shop_sells.len(), 1);
+        assert_eq!(
+            (
+                snap.shop_refreshes[0].round,
+                snap.shop_refreshes[0].seq,
+                snap.shop_refreshes[0].level,
+                snap.shop_refreshes[0].coin,
+                snap.shop_refreshes[0].upgrade_price,
+                snap.shop_refreshes[0].refresh_price,
+                snap.shop_refreshes[0].free_refresh_cnt,
+            ),
+            (5, 4, 4, 6, 8, 1, 0)
+        );
+        assert_eq!(
+            snap.shop_refreshes[0].goods[1],
+            RecShopGood { slot: 1, chess: 92, price: 3, frozen: true }
+        );
+        let v = serde_json::to_value(&snap).unwrap();
+        assert_eq!(v["shopRefreshes"][0]["seq"], 4);
+        assert_eq!(v["shopRefreshes"][0]["upgradePrice"], 8);
+        assert_eq!(v["shopRefreshes"][0]["goods"][0]["chess"], 116);
+        assert_eq!(v["shopRefreshes"][0]["goods"][1]["frozen"], true);
+        assert_eq!(v["shopBuys"][0]["isSpecial"], false);
+        assert_eq!(v["shopBuys"][0]["chess"], 116);
+        assert_eq!(v["shopBuys"][0]["price"], 2);
+        assert_eq!(v["shopSells"][0]["inst"], 90);
+        assert_eq!(v["shopSells"][0]["price"], 1);
+        assert!(v.get("shop_refreshes").is_none(), "不许漏出 snake_case");
+
+        // 同一个 (round, seq) 再来（306 的重复推送）：不新增，也不改已记的那一版
+        let mut dup = refresh(5, 4);
+        dup.goods.truncate(1);
+        b.absorb_shop_events(ShopEvents { refreshes: vec![dup], ..Default::default() });
+        let snap = b.snapshot(1);
+        assert_eq!(snap.shop_refreshes.len(), 1);
+        assert_eq!(snap.shop_refreshes[0].goods.len(), 2, "首次记下的整店不能被后来的少货覆盖");
+
+        // 新 seq 才新增；快照按 (round, seq) 排好（这里故意先喂 seq 7 再喂 seq 6）
+        b.absorb_shop_events(ShopEvents {
+            refreshes: vec![refresh(5, 7), refresh(5, 6)],
+            ..Default::default()
+        });
+        let snap = b.snapshot(1);
+        let seqs: Vec<i32> = snap.shop_refreshes.iter().map(|r| r.seq).collect();
+        assert_eq!(seqs, vec![4, 6, 7]);
+
+        // 回合号不在 1..=15：不记（买卖同样过滤）
+        b.absorb_shop_events(ShopEvents {
+            refreshes: vec![refresh(0, 1)],
+            buys: vec![ShopBuyEvent {
+                round: 16,
+                seq: 1,
+                slot: 0,
+                is_special: false,
+                chess: 116,
+                price: 2,
+            }],
+            ..Default::default()
+        });
+        assert_eq!(b.snapshot(1).shop_refreshes.len(), 3);
+        assert_eq!(b.snapshot(1).shop_buys.len(), 1);
     }
 }
 

@@ -3797,7 +3797,115 @@ check(
     leakAt > 0 &&
       itemAt > leakAt &&
       pickAt > itemAt &&
-      /<div v-if="p\.self" class="rec-leaks">[\s\S]{0,200}一次性道具/.test(hudSrc),
+      /<div v-if="p\.self" class="rec-leaks">[\s\S]{0,600}一次性道具/.test(hudSrc),
+  );
+
+  // ── 商店流水（ADR-0232）：每次刷新挂本身卡、数字 ident 含道具、买标、旧存档 undefined ──
+  const shopRecords = {
+    ...itemRecords,
+    shopRefreshes: [
+      {
+        round: 5,
+        seq: 4,
+        level: 3,
+        coin: 6,
+        upgradePrice: 8,
+        refreshPrice: 1,
+        goodsType: 0,
+        freeRefreshCnt: 1,
+        specialRefresh: false,
+        goods: [
+          { slot: 0, chess: 100, price: 2, frozen: false },
+          { slot: 1, chess: 900, price: 1, frozen: true },
+        ],
+      },
+    ],
+    shopBuys: [{ round: 5, seq: 4, slot: 0, isSpecial: false, chess: 100, price: 2 }],
+    shopSells: [{ round: 5, seq: 4, inst: 55, chess: 100, price: 1 }],
+  };
+  const shopViews = playerViewsOf(shopRecords, itemResolver, look, 1);
+  const shopSelf = shopViews.find((v) => v.index === 1);
+  const shopOther = shopViews.find((v) => v.index === 2);
+  const shopOld = playerViewsOf(itemRecords, itemResolver, look, 1).find((v) => v.index === 1);
+  const shopEmpty = playerViewsOf(
+    { ...itemRecords, shopRefreshes: [], shopBuys: [], shopSells: [] },
+    itemResolver,
+    look,
+    1,
+  ).find((v) => v.index === 1);
+  const sv = shopSelf?.shop;
+  const sgItem = sv?.refreshes[0]?.goods[0];
+  const sgChar = sv?.refreshes[0]?.goods[1];
+  const identTrap = itemResolver.chessByIdent(900, 1);
+  const identChar = itemResolver.chessByIdent(100, 1);
+  check(
+    "商店流水（ADR-0232）：刷新整版货物 / 数字 ident 含干员与道具 / 装备排前 / 买标 / 卖出 / 只有本人、老存档 undefined",
+    sv?.refreshes.length === 1 &&
+      sv?.refreshes[0]?.round === 5 &&
+      sv?.refreshes[0]?.seq === 4 &&
+      sv?.refreshes[0]?.level === 3 &&
+      sv?.refreshes[0]?.upgradePrice === 8 &&
+      sv?.refreshes[0]?.goods.length === 2 &&
+      sgItem?.name === "博士投影" &&
+      sgItem?.item === true &&
+      sgItem?.tier === 5 &&
+      sgItem?.frozen === true &&
+      sgItem?.bought === false &&
+      sgChar?.name === "甲" &&
+      sgChar?.charId === "char_1" &&
+      sgChar?.tier === 1 &&
+      sgChar?.item === false &&
+      sgChar?.bought === true &&
+      sgChar?.price === 2 &&
+      identTrap.name === "博士投影" &&
+      identTrap.item === true &&
+      identChar.name === "甲" &&
+      identChar.item === false &&
+      sv?.buys[0]?.name === "甲" &&
+      sv?.buys[0]?.price === 2 &&
+      sv?.buys[0]?.slot === 0 &&
+      sv?.sells[0]?.name === "甲" &&
+      sv?.sells[0]?.inst === 55 &&
+      sv?.sells[0]?.price === 1 &&
+      shopOther?.shop === undefined &&
+      shopOld?.shop === undefined &&
+      shopEmpty?.shop?.refreshes.length === 0 &&
+      shopEmpty?.shop?.buys.length === 0 &&
+      shopEmpty?.shop?.sells.length === 0,
+  );
+  // 摆放：`商店` 在 `一次性道具` 之后、`机变选择` 之前（ADR-0232）
+  const shopAt = hudSrc.indexOf('class="rec-leaks rec-shop"');
+  check(
+    "商店流水块在本人卡的一次性道具之后、机变选择之前（ADR-0232）",
+    shopAt > itemAt && pickAt > shopAt && /<div v-if="p\.self" class="rec-leaks rec-shop">/.test(hudSrc),
+  );
+  // 用户 2026-12-20 的展示整理（ADR-0233）：买入列表删掉 / 卖出独立 / 四段可折叠 / 序号不被压。
+  const sellAt = hudSrc.indexOf('class="rec-leaks rec-sells"');
+  const foldKinds = ["escapes", "items", "shop", "sells"];
+  check(
+    "卖出从商店块里拆成独立一节，在机变选择之前（ADR-0233）",
+    sellAt > shopAt &&
+      pickAt > sellAt &&
+      /<div v-if="p\.self && p\.shop && p\.shop\.sells\.length" class="rec-leaks rec-sells">/.test(hudSrc) &&
+      !hudSrc.includes("p.shop.buys") &&
+      !hudSrc.includes("shop-b-"),
+  );
+  check(
+    "对局记录的漏怪 / 一次性道具 / 商店 / 卖出都是可折叠子段（ADR-0233）",
+    foldKinds.every(
+      (k) =>
+        hudSrc.includes(`recSectionOpen(p.index, '${k}')`) &&
+        hudSrc.includes(`recSectionToggle(p.index, '${k}')`) &&
+        hudSrc.includes(`:aria-expanded="recSectionOpen(p.index, '${k}')"`),
+    ) &&
+      /watch\(recResetKey,\s*\(\)\s*=>\s*\{\s*recSectionFolded\.value = \{\};\s*\}\)/.test(hudSrc),
+  );
+  check(
+    "商店号码不沿用 24px 定宽（`.rec-shop-seq` 宽度自适应、两处都用）且买标为「买」（ADR-0233）",
+    /\.rec-shop-seq\s*\{\s*width:\s*auto;\s*white-space:\s*nowrap;\s*\}/.test(hudSrc) &&
+      (hudSrc.match(/class="rec-r rec-shop-seq"/g) ?? []).length >= 2 &&
+      hudSrc.includes('<span v-if="g.bought" class="rec-shop-tag bought">买</span>') &&
+      !hudSrc.includes("已买"),
   );
 }
 
@@ -3967,6 +4075,10 @@ check(
       obsFunSrc.includes("matchCoverLeakOf"),
   );
   check(
+    "Vite watcher 不监听 .dev 草稿目录（草稿文件 EBUSY 会带崩 dev server，debug HUD 的图标跟着断）",
+    /ignored:\s*\[[^\]]*"\*\*\/\.dev\/\*\*"/.test(vite),
+  );
+  check(
     "OBS 服务只监听回环、只读、默认关闭（ADR-0226）",
     obsRs.includes("Ipv4Addr::LOCALHOST") &&
       obsRs.includes("host_allowed") &&
@@ -3995,6 +4107,37 @@ check(
       obsCss.includes("flex-direction: column") &&
       obsCss.includes(".obs-live .st-name") &&
       !/^\s*\.st-cards\s*\{/m.test(obsCss),
+  );
+  check(
+    "OBS 直播源 340 宽整体放大、盟约一行最多 6 个（ADR-0229）：6 列均分、末行右侧留空不拉伸 + 窄宽兜底，只作用 OBS 页",
+    obsCss.includes(".obs-live .bond-items") &&
+      obsCss.includes("grid-template-columns: repeat(6, minmax(0, 1fr))") &&
+      !obsCss.includes("flex: 1 0 calc(") &&
+      obsCss.includes("@media (max-width: 319px)") &&
+      !/^\s*\.bond-items\s*\{/m.test(obsCss) &&
+      !/^\s*\.bond\s*\{/m.test(obsCss),
+  );
+  const adr0230 = read("docs/adr", "0230-obs-output-dual-damage-dps.md");
+  check(
+    "OBS 输出卡同格并排 总伤|DPS/s，切换按钮只在桌面（ADR-0230）：首领回合双值",
+    hudSrc.includes("function obsOutputDual(damage: number, dps: number): string {") &&
+      hudSrc.includes("function liveOutputDmgText(r: { damage: number; dps: number }): string {") &&
+      hudSrc.includes("return obsOutputDual(r.damage, r.dps);") &&
+      hudSrc.includes('<span v-if="!IS_OBS" class="st-seg">') &&
+      /<b class="bd-dmg">\{\{ liveOutputDmgText\(r\) \}\}<\/b>/.test(hudSrc) &&
+      hudSrc.includes("对领袖合计 {{ obsOutputDual(liveOutputTotal, liveOutputTotalDps) }}") &&
+      adr0230.includes("xxw|xxw/s"),
+  );
+  const adr0231 = read("docs/adr", "0231-obs-round-takeover-fixed-frame.md");
+  check(
+    "OBS 固定 340×1200、普通回合不显示输出卡、首领回合自动折叠三块、底部数据贴底（ADR-0231）",
+    hudSrc.includes("(!IS_OBS || bossRound)") &&
+      hudSrc.includes('const OBS_BOSS_AUTOFOLD: readonly LiveCardId[] = ["bonds", "rounds", "mobs"];') &&
+      hudSrc.includes("for (const k of OBS_BOSS_AUTOFOLD) next[k] = bossRoundNo > 0;") &&
+      obsCss.includes("html[data-obs] #app {\n  height: 100%;\n}") &&
+      /\.obs-root \{[\s\S]{0,120}?height: 100%;/.test(obsCss) &&
+      /\.obs-fun \{[\s\S]{0,220}?margin-top: auto;/.test(obsCss) &&
+      adr0231.includes("340×1200"),
   );
   check(
     "OBS 直播页控制通道（ADR-0228）：只认 URL 参数连本机中控台、只改六张卡折叠状态，不带参数不连接",
@@ -6238,9 +6381,3 @@ if (problems.length) {
   process.exit(1);
 }
 console.log(`\n[PASS] ${notes.length} 项断言全部通过`);
-
-
-
-
-
-

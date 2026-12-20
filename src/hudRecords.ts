@@ -22,6 +22,7 @@ import type {
   RecEscape,
   RecHelpBattle,
   RecItemUse,
+  RecShopBuy,
   Records,
 } from "./liveRounds";
 import type { ChessResolver } from "./chessIdentity";
@@ -196,6 +197,72 @@ export interface RecItemUseView {
    * 对不上 / 没读到 → `null`（界面写「金币未确认」）；别的道具 → `undefined`（不显示金币）。
    */
   coinGain?: number | null;
+}
+
+/**
+ * 商店一个货位的展示行（`Records.shopRefreshes[].goods[]`，ADR-0232）。
+ *
+ * 名字 / 干员 / 等阶 / 是不是道具由 `ChessResolver.chessByIdent` 翻（数字 ident
+ * 同时覆盖干员与 `trapChesses`）；`bought` 是同一 `(round, seq, slot)` 在 `shopBuys` 里有记录。
+ */
+export interface RecShopGoodView {
+  slot: number;
+  chess: number;
+  name: string;
+  charId: string | null;
+  tier: number;
+  item: boolean;
+  price: number;
+  frozen: boolean;
+  bought: boolean;
+}
+
+/** 一次刷新的整版商店（`Records.shopRefreshes` 投影后，ADR-0232）。 */
+export interface RecShopRefreshView {
+  round: number;
+  seq: number;
+  level: number;
+  coin: number;
+  upgradePrice: number;
+  refreshPrice: number;
+  goodsType: number;
+  freeRefreshCnt: number;
+  specialRefresh: boolean;
+  goods: RecShopGoodView[];
+}
+
+/** 一次成功买入的展示行（`Records.shopBuys` 投影后，ADR-0232）。 */
+export interface RecShopBuyView {
+  round: number;
+  seq: number;
+  slot: number;
+  isSpecial: boolean;
+  chess: number;
+  name: string;
+  charId: string | null;
+  tier: number;
+  item: boolean;
+  price: number;
+}
+
+/** 一次卖出干员的展示行（`Records.shopSells` 投影后，ADR-0232）。 */
+export interface RecShopSellView {
+  round: number;
+  seq: number;
+  inst: number;
+  chess: number;
+  name: string;
+  charId: string | null;
+  tier: number;
+  item: boolean;
+  price: number;
+}
+
+/** 本机玩家的商店流水（`Records.shopRefreshes / shopBuys / shopSells` 的投影，ADR-0232）。 */
+export interface RecShopView {
+  refreshes: RecShopRefreshView[];
+  buys: RecShopBuyView[];
+  sells: RecShopSellView[];
 }
 
 /** 只有这 4 个一次性道具显示「这次的目标干员」（ADR-0225；按道具名认，普通 / 精锐同名）。 */
@@ -389,6 +456,12 @@ export interface RecPlayerView {
    * `[]` = 有记录但这局没使用。
    */
   itemUses?: RecItemUseView[];
+  /**
+   * 本机玩家的**商店流水**（ADR-0232）：每次刷新整版货物 + 成功买入 + 卖出干员。
+   *
+   * 只有自己那张卡有：`undefined` = 这一格不存在（老存档 / 别的玩家）。
+   */
+  shop?: RecShopView;
   /** 这个人现在**还连着吗**（`undefined` = 老存档 / 没读到） */
   online?: boolean;
   /** 第一次看到这个人**掉线**的回合（没掉线 = `undefined`） */
@@ -927,6 +1000,85 @@ export function bandAtRoundOf(view: RecPlayerView, round: number): RecBandView |
 }
 
 /**
+ * 商店流水的投影（ADR-0232）：`Records.shopRefreshes / shopBuys / shopSells` → 界面行。
+ *
+ * 名字 / 干员 / 等阶 / 是否道具走 `ChessResolver.chessByIdent`（数字 ident 同时覆盖干员与
+ * `trapChesses`）；查不到照 `#ident` 原样写，不编名字。`bought` 标在这一版商店里同槽位
+ * 有成功买入的那一格。三格都没有（老存档）→ `undefined`；新局即使为空也返回三份空表。
+ */
+export function shopViewOf(
+  records: Records | null,
+  resolver: ChessResolver,
+  owner: number,
+): RecShopView | undefined {
+  if (!records) return undefined;
+  const rawRefreshes = records.shopRefreshes;
+  const rawBuys = records.shopBuys;
+  const rawSells = records.shopSells;
+  if (!Array.isArray(rawRefreshes) && !Array.isArray(rawBuys) && !Array.isArray(rawSells)) {
+    return undefined;
+  }
+  const ident = (chess: number) => {
+    const c = resolver.chessByIdent(chess, owner);
+    return { name: c.name, charId: c.charId, tier: c.tier, item: c.item };
+  };
+  const buySrc: RecShopBuy[] = Array.isArray(rawBuys) ? rawBuys : [];
+  const bought = new Set(buySrc.map((b) => `${b.round}|${b.seq}|${b.slot}`));
+  const refreshes: RecShopRefreshView[] = (Array.isArray(rawRefreshes) ? rawRefreshes : [])
+    .slice()
+    .sort((a, b) => a.round - b.round || a.seq - b.seq)
+    .map((r) => {
+      const goods: RecShopGoodView[] = (r.goods ?? [])
+        .map((g) => ({
+          slot: g.slot,
+          chess: g.chess,
+          ...ident(g.chess),
+          price: g.price,
+          frozen: g.frozen,
+          bought: bought.has(`${r.round}|${r.seq}|${g.slot}`),
+        }))
+        // **装备 / 法术在前，干员在后**（用户 2026-12-20）；同组保持原来的槽位顺序。
+        .sort((a, b) => (a.item === b.item ? a.slot - b.slot : a.item ? -1 : 1));
+      return {
+        round: r.round,
+        seq: r.seq,
+        level: r.level,
+        coin: r.coin,
+        upgradePrice: r.upgradePrice,
+        refreshPrice: r.refreshPrice,
+        goodsType: r.goodsType,
+        freeRefreshCnt: r.freeRefreshCnt,
+        specialRefresh: r.specialRefresh,
+        goods,
+      };
+    });
+  const buys: RecShopBuyView[] = buySrc
+    .slice()
+    .sort((a, b) => a.round - b.round || a.seq - b.seq)
+    .map((b) => ({
+      round: b.round,
+      seq: b.seq,
+      slot: b.slot,
+      isSpecial: b.isSpecial,
+      chess: b.chess,
+      ...ident(b.chess),
+      price: b.price,
+    }));
+  const sells: RecShopSellView[] = (Array.isArray(rawSells) ? rawSells : [])
+    .slice()
+    .sort((a, b) => a.round - b.round || a.seq - b.seq)
+    .map((s) => ({
+      round: s.round,
+      seq: s.seq,
+      inst: s.inst,
+      chess: s.chess,
+      ...ident(s.chess),
+      price: s.price,
+    }));
+  return { refreshes, buys, sells };
+}
+
+/**
  * 4 位玩家 → 界面行（**自己第一**，其余按序号升序）。
  *
  * 只保留「真读到东西」的玩家：`players` 里没有布阵 / 盟约 / 漏怪、也没有生命金币的，
@@ -1178,6 +1330,7 @@ export function playerViewsOf(
           }),
         selfLeakTotal: (p.selfLeaks ?? []).reduce((n, s) => n + Math.max(s.count, (s.escapes ?? []).length), 0),
         itemUses,
+        shop: p.index === self ? shopViewOf(records, resolver, p.index) : undefined,
         // 掉线标记（`connectStateType`）：老存档没有 → undefined，卡上不标
         online: typeof p.online === "boolean" ? p.online : undefined,
         offlineAt: typeof p.offlineAt === "number" && p.offlineAt > 0 ? p.offlineAt : undefined,

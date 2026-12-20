@@ -4,6 +4,7 @@
  *   ① 把桌面窗口相关的交互痕迹从直播画面上拿掉（折叠箭头 / 路线按钮 / 点击）；
  *   ② 按约 300px 的直播宽度重排（ADR-0227）：出怪 / 悬赏 / 首领卡一律单列，四维一行四格，
  *      字号与关键图标比桌面窗口放大一档（直播画面会被 OBS 再缩放，小字最先糊）；
+ *      2026-12-20（ADR-0229）在 340px 的源上再把整页放大一档，盟约固定「一行最多 6 个」并铺满宽度；
  *   ③ 新写的趣味数据卡：与实况窗卡片同一套薄底 + 细描边语言，字号同档。
  * 整个页面透明；实况看板没有对局时由 ObsApp 隐藏（v-show）。
  */
@@ -14,11 +15,13 @@ html[data-obs] body {
   overflow: hidden;
 }
 
+/* 源固定为版式预留的 340×1200：页面铺满源矩形，不随内容高度伸缩（ADR-0231）。 */
 html[data-obs] #app {
-  height: auto;
+  height: 100%;
 }
 
 .obs-root {
+  height: 100%;
   width: 100%;
   display: flex;
   flex-direction: column;
@@ -29,6 +32,7 @@ html[data-obs] #app {
 }
 
 .obs-live {
+  flex: none;
   width: 100%;
   /* 纯展示：不接收 OBS「交互」里的悬停 / 点击（详情浮层、折叠、路线按钮都不会触发） */
   pointer-events: none;
@@ -36,8 +40,15 @@ html[data-obs] #app {
 
 /* 实况看板的卡片底边距交给 .obs-fun 的开头上边距，避免两段之间空一截 */
 .obs-live .hud.live {
-  padding: 6px 7px 0;
-  gap: 6px;
+  padding: 7px 7px 0;
+  gap: 7px;
+}
+
+/* 块的内边距也抬一点：字与图标放大后不让内容贴边（只作用于 OBS 页） */
+.obs-live .st-block,
+.obs-live .hud-bonds,
+.obs-live .hud-bounty {
+  padding: 7px 9px 8px;
 }
 
 /* ── 直播专用布局：单列卡片 + 四维一行 ───────────────────────────────
@@ -67,87 +78,97 @@ html[data-obs] #app {
 
 /* 卡片块头：桌面是暗金小字；直播里抬亮 + 放大一档，标题一眼能认 */
 .obs-live .st-bh {
-  gap: 6px;
-  margin-bottom: 6px;
+  gap: 7px;
+  margin-bottom: 7px;
 }
 
 .obs-live .st-bh::before {
-  height: 12px;
+  height: 14px;
 }
 
 .obs-live .st-bh b {
   color: rgba(234, 230, 218, 0.92);
-  font-size: 11.5px;
+  font-size: 12.5px;
   letter-spacing: 0.14em;
 }
 
 .obs-live .st-bh i {
   color: rgba(234, 230, 218, 0.62);
-  font-size: 10.5px;
+  font-size: 11.5px;
 }
 
 .obs-live .st-bh-end {
-  gap: 5px;
+  gap: 6px;
 }
 
 .obs-live .st-seg-btn {
-  padding: 1px 5px;
-  font-size: 10px;
+  padding: 2px 6px;
+  font-size: 11px;
+}
+
+.obs-live .st-chev {
+  border-left-width: 5px;
+  border-right-width: 5px;
+  border-top-width: 6px;
 }
 
 /* 本局首领：单列；头像、名字、四维放大 */
 .obs-live .st-boss {
-  padding: 5px 6px;
+  padding: 6px 7px;
 }
 
 .obs-live .st-boss-top {
-  gap: 8px;
+  gap: 9px;
 }
 
 .obs-live .st-boss-face {
-  width: 42px;
-  height: 42px;
+  width: 46px;
+  height: 46px;
 }
 
 .obs-live .st-boss-name {
-  font-size: 13px;
+  font-size: 14.5px;
 }
 
 .obs-live .st-boss-meta {
   color: var(--ak-dim);
-  font-size: 10.5px;
+  font-size: 11.5px;
 }
 
 /* 出怪 / 悬赏卡：单列后头像、名字、第二行、计数与四维同档放大 */
 .obs-live .st-card,
 .obs-live .bounty-card {
-  padding: 5px 6px 6px;
+  padding: 6px 7px 7px;
 }
 
 .obs-live .st-top {
-  gap: 6px;
+  gap: 7px;
 }
 
 .obs-live .st-face {
-  width: 34px;
-  height: 34px;
+  width: 38px;
+  height: 38px;
 }
 
 .obs-live .st-name {
-  font-size: 12.5px;
+  font-size: 13.5px;
   font-weight: 600;
 }
 
 .obs-live .st-meta {
-  font-size: 10px;
+  font-size: 11px;
 }
 
 .obs-live .st-count {
-  font-size: 14px;
+  font-size: 15.5px;
 }
 
 .obs-live .st-ov {
-  font-size: 9.5px;
+  font-size: 10.5px;
+}
+
+.obs-live .st-count-diff {
+  font-size: 10px;
 }
 
 .obs-live .st-stat {
@@ -156,119 +177,134 @@ html[data-obs] #app {
 }
 
 .obs-live .st-stat .k {
-  font-size: 10px;
+  font-size: 11px;
 }
 
 .obs-live .st-stat .v {
-  font-size: 12px;
+  font-size: 13px;
   white-space: nowrap;
 }
 
-/* 出现回合：图标 24 → 26，名称 / 计数放大；间距收紧一点保证四项仍在一行 */
+.obs-live .st-stats,
+.obs-live .st-boss-stats {
+  margin-top: 5px;
+  padding-top: 5px;
+}
+
+/* 出现回合：图标 26 → 30，名称 / 计数放大；间距微收保证四项仍在一行 */
 .obs-live .count-strip {
-  gap: 3px 8px;
+  gap: 3px 7px;
 }
 
 .obs-live .count-item {
-  gap: 4px;
-  padding: 2px 3px;
+  gap: 5px;
+  padding: 3px 4px;
 }
 
 .obs-live .count-item .hud-ico {
-  width: 26px !important;
-  height: 26px !important;
+  width: 30px !important;
+  height: 30px !important;
 }
 
 .obs-live .count-name {
-  font-size: 10.5px;
+  font-size: 11.5px;
   font-weight: 600;
 }
 
 .obs-live .count-num {
-  font-size: 13px;
+  font-size: 15px;
 }
 
 .obs-live .count-num s {
-  font-size: 10px;
-}
-
-/* 盟约：圆盘 26 → 30、名字 8 → 9.5；列宽跟着放大，行数略增但每个名字读得清 */
-.obs-live .bond-title {
-  color: rgba(234, 230, 218, 0.62);
   font-size: 11px;
 }
 
+/* 盟约：圆盘 30 → 34、名字 9.5 → 11；一行最多 6 个，6 列均分铺满整行（ADR-0229）。
+   不满 6 个的末行保持列宽、左对齐，右侧留空（不拉伸）。
+   340 宽下每格约 48px，4 字名字（44px）仍放得下；320 以下走末尾的窄宽兜底。 */
+.obs-live .bond-title {
+  color: rgba(234, 230, 218, 0.62);
+  font-size: 12px;
+}
+
 .obs-live .bond-title .hud-ico {
-  width: 14px !important;
-  height: 14px !important;
+  width: 16px !important;
+  height: 16px !important;
 }
 
 .obs-live .bond-items {
-  grid-template-columns: repeat(auto-fill, minmax(40px, 1fr));
-  gap: 4px;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 6px 3px;
 }
 
 .obs-live .bond {
-  font-size: 9.5px;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.25;
 }
 
 .obs-live .bond-disc {
-  width: 30px;
-  height: 30px;
+  width: 34px;
+  height: 34px;
 }
 
 .obs-live .bond-disc .hud-ico {
-  width: 20px !important;
-  height: 20px !important;
+  width: 23px !important;
+  height: 23px !important;
 }
 
 /* 输出卡：榜单行 / 头像 / 百分比放大 */
 .obs-live .bd-sub {
   color: rgba(234, 230, 218, 0.62);
-  font-size: 10.5px;
+  font-size: 11.5px;
+  margin: 5px 0 1px;
+}
+
+.obs-live .bd-rows {
+  gap: 3px;
 }
 
 .obs-live .bd-row {
-  gap: 5px;
+  gap: 6px;
   padding: 2px 0;
-  font-size: 12px;
+  font-size: 13.5px;
 }
 
 .obs-live .bd-rank {
-  width: 12px;
-  font-size: 10.5px;
+  width: 14px;
+  font-size: 11.5px;
 }
 
 .obs-live .bd-face {
-  width: 24px;
-  height: 24px;
+  width: 28px;
+  height: 28px;
 }
 
 .obs-live .bd-name em {
-  font-size: 10px;
+  font-size: 11px;
 }
 
 .obs-live .bd-dmg {
-  font-size: 12.5px;
+  font-size: 14px;
 }
 
 .obs-live .bd-pct {
-  width: 42px;
-  font-size: 11px;
+  width: 46px;
+  font-size: 12px;
 }
 
 .obs-live .bounty-group {
   color: rgba(234, 230, 218, 0.62);
-  font-size: 10.5px;
+  font-size: 11.5px;
 }
 
 .obs-live .bounty-picks-h,
 .obs-live .bounty-pick {
-  font-size: 10.5px;
+  font-size: 11.5px;
 }
 
 .obs-live .hud-empty {
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .obs-live .st-fold,
@@ -278,33 +314,36 @@ html[data-obs] #app {
 
 /* ── 趣味数据卡：与实况卡同一套薄底，字号跟着实况卡放大 ── */
 .obs-fun {
+  flex: none;
+  /* 兜底贴住源的下沿：行数变多时从下往上长，上面的实况卡不跟着动（ADR-0231）。 */
+  margin-top: auto;
   width: 100%;
   box-sizing: border-box;
-  padding: 8px 7px 8px;
+  padding: 9px 7px 9px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 7px;
 }
 
 .obs-card {
   background: rgba(10, 11, 13, 0.62);
   border: 1px solid rgba(234, 230, 218, 0.1);
-  border-radius: 6px;
-  padding: 7px 8px 8px;
+  border-radius: 7px;
+  padding: 8px 9px 9px;
 }
 
 .obs-card-h {
   display: flex;
   align-items: baseline;
-  gap: 8px;
+  gap: 9px;
   color: rgba(234, 230, 218, 0.62);
-  font-size: 11px;
+  font-size: 12px;
   letter-spacing: 0.06em;
 }
 
 .obs-card-h b {
   color: #eae6da;
-  font-size: 12.5px;
+  font-size: 14px;
   font-weight: 700;
   letter-spacing: 0.06em;
   white-space: nowrap;
@@ -322,18 +361,18 @@ html[data-obs] #app {
 .obs-coin {
   display: flex;
   align-items: baseline;
-  gap: 4px;
-  margin-top: 6px;
+  gap: 5px;
+  margin-top: 7px;
 }
 
 .obs-coin-k {
   color: rgba(234, 230, 218, 0.62);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .obs-coin-v {
   color: #f2b62e;
-  font-size: 22px;
+  font-size: 25px;
   font-weight: 700;
   line-height: 1;
   font-variant-numeric: tabular-nums;
@@ -341,28 +380,28 @@ html[data-obs] #app {
 
 .obs-coin-u {
   color: rgba(234, 230, 218, 0.82);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .obs-empty {
-  margin-top: 6px;
+  margin-top: 7px;
   color: rgba(234, 230, 218, 0.55);
-  font-size: 12px;
+  font-size: 13.5px;
 }
 
 .obs-rows {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  margin-top: 7px;
+  gap: 5px;
+  margin-top: 8px;
 }
 
 .obs-prow {
   display: flex;
   align-items: baseline;
-  gap: 8px;
+  gap: 9px;
   color: rgba(234, 230, 218, 0.78);
-  font-size: 12px;
+  font-size: 13.5px;
   font-variant-numeric: tabular-nums;
 }
 
@@ -388,4 +427,66 @@ html[data-obs] #app {
 .obs-cell b {
   color: #eae6da;
   font-weight: 700;
+}
+
+/* 窄宽兜底（≤319px）：新尺寸在 320 宽仍排得下（四维四格、出现回合四项一行），
+   到 300 宽时四维标签与出现回合会换行 —— 窄源回到 ADR-0227 的小一档（仍比桌面大），
+   保证 300 宽的单列版式不破。340 的源走上面的放大尺寸。 */
+@media (max-width: 319px) {
+  .obs-live .st-stat .k {
+    font-size: 10px;
+  }
+
+  .obs-live .st-stat .v {
+    font-size: 12px;
+  }
+
+  .obs-live .count-strip {
+    gap: 3px 8px;
+  }
+
+  .obs-live .count-item {
+    gap: 4px;
+    padding: 2px 3px;
+  }
+
+  .obs-live .count-item .hud-ico {
+    width: 26px !important;
+    height: 26px !important;
+  }
+
+  .obs-live .count-name {
+    font-size: 10.5px;
+  }
+
+  .obs-live .count-num {
+    font-size: 13px;
+  }
+
+  .obs-live .count-num s {
+    font-size: 10px;
+  }
+
+  .obs-live .bond {
+    font-size: 10px;
+  }
+
+  .obs-live .bond-disc {
+    width: 32px;
+    height: 32px;
+  }
+
+  .obs-live .bond-disc .hud-ico {
+    width: 21px !important;
+    height: 21px !important;
+  }
+
+  /* 300 宽下输出行的「总伤|DPS/s」比原来的单个数字长：缩回列间距与名次列，名字不省略。 */
+  .obs-live .bd-row {
+    gap: 4px;
+  }
+
+  .obs-live .bd-rank {
+    width: 12px;
+  }
 }

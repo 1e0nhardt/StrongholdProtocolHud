@@ -925,6 +925,22 @@ function recIsOpen(index: number): boolean {
 function recToggle(index: number) {
   recCollapsed.value = { ...recCollapsed.value, [index]: !recCollapsed.value[index] };
 }
+/** 玩家卡内的四个明细子段（漏怪 / 一次性道具 / 商店 / 卖出）各自可折叠；默认展开。 */
+type RecSectionKind = "escapes" | "items" | "shop" | "sells";
+const recSectionFolded = ref<Record<string, boolean>>({});
+watch(recResetKey, () => {
+  recSectionFolded.value = {};
+});
+function recSectionKey(index: number, kind: RecSectionKind): string {
+  return `${index}:${kind}`;
+}
+function recSectionOpen(index: number, kind: RecSectionKind): boolean {
+  return !recSectionFolded.value[recSectionKey(index, kind)];
+}
+function recSectionToggle(index: number, kind: RecSectionKind) {
+  const key = recSectionKey(index, kind);
+  recSectionFolded.value = { ...recSectionFolded.value, [key]: !recSectionFolded.value[key] };
+}
 /**
  * 一回合的悬停：布阵 / 备战区分开列（卡片上只画头像与阶数，名字在悬停里 —— 用户 2026-11-25）。
  *
@@ -2683,6 +2699,26 @@ const liveOutputLabel = computed(() => {
 });
 
 /**
+ * OBS 直播源输出卡（ADR-0230）：不显示「总伤害 / DPS」切换，首领回合把两者并排写在一格 ——
+ * `总伤|DPS/s`，没读到时长那一侧写 `—`；普通回合只写总伤。桌面仍按 `liveMetric` 两档切换。
+ */
+function obsOutputDual(damage: number, dps: number): string {
+  return `${compactStat(damage)}|${dps > 0 ? `${compactStat(dps)}/s` : "—"}`;
+}
+
+/** 输出卡数值格的文案：OBS 只在首领回合画这张卡（ADR-0231），同格双值；桌面按 `liveMetric`（ADR-0161 / 0179）。 */
+function liveOutputDmgText(r: { damage: number; dps: number }): string {
+  if (!IS_OBS) {
+    return liveMetric.value === "dps"
+      ? r.dps > 0
+        ? compactStat(r.dps)
+        : "—"
+      : compactStat(r.damage);
+  }
+  return obsOutputDual(r.damage, r.dps);
+}
+
+/**
  * 是不是**联防阶段**（`state 5 = HELP_BATTLE`，ADR-0129）。
  *
  * 这一阶段队友的干员会整队站到你的场上，客户端报的行既不是你的、也没法稳定分出「谁是谁」，
@@ -2728,6 +2764,24 @@ function shut(key: LiveCardId): boolean {
 }
 function toggleLiveBlock(key: LiveCardId) {
   liveShut.value = { ...liveShut.value, [key]: !shut(key) };
+}
+
+/**
+ * OBS 直播源的自动折叠（ADR-0231）：首领回合自动把盟约 / 出现回合 / 本回合出怪收起，
+ * 给输出卡腾位置；离开首领回合再展开。只写本次视图状态 `liveShut`、不落盘；
+ * 中控台仍可在这一回合里 set 打开，下一个首领回合再自动收起。
+ */
+const OBS_BOSS_AUTOFOLD: readonly LiveCardId[] = ["bonds", "rounds", "mobs"];
+if (IS_OBS) {
+  watch(
+    () => (bossRound.value ? liveOutputRound.value || 1 : 0),
+    (bossRoundNo) => {
+      const next = { ...liveShut.value };
+      for (const k of OBS_BOSS_AUTOFOLD) next[k] = bossRoundNo > 0;
+      liveShut.value = next;
+    },
+    { immediate: true },
+  );
 }
 
 /**
@@ -5670,7 +5724,7 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
         />
       </section>
 
-      <!-- ③-2 输出（ADR-0116 / 0129 / 0176）：**一张卡、一个切换按钮** ——
+      <!-- ③-2 输出（ADR-0116 / 0129 / 0176）：**一张卡、一个切换按钮**（桌面；OBS 页不显示切换，ADR-0230） ——
            上半是游戏自己保留的**干员榜单前三**（对领袖伤害最高的三名，`bossDamageList` 恒 3 条，
            名单会随排名换人；每人的总伤害另有一格 `bossDamageRatio`），
            下半是**我方**每名干员的总输出（含小怪，`BattleStats.charAdvancedStats`，换回合清表）。
@@ -5681,17 +5735,19 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
         v-if="
           showsHere('output') &&
           liveCardOn('output') &&
-          (bossDmgRows.length || (liveOutputRows.length && !inHelpBattle))
+          (bossDmgRows.length || (liveOutputRows.length && !inHelpBattle)) &&
+          (!IS_OBS || bossRound)
         "
         class="hud-output ia-section"
       >
         <div class="st-block">
-          <!-- 块头 = 标题 + 右端「总伤害 / DPS」两档 + 折叠箭头（ADR-0179）：切换不再占正文一行，
-               游戏时长也不上屏（DPS 的分母仍留在悬停里说明）。块头本身仍可点折叠，折叠也交给右端箭头。 -->
+          <!-- 块头 = 标题 + 右端「总伤害 / DPS」两档（桌面；OBS 页不显示切换，ADR-0230）+ 折叠箭头（ADR-0179）：
+               切换不再占正文一行，游戏时长也不上屏（DPS 的分母仍留在悬停里说明）。
+               OBS 首领回合在数值格同格并排写 `xxw|xxw/s`，普通回合只写总伤。 -->
           <div class="st-bh" :class="{ shut: shut('output') }" @click="toggleLiveBlock('output')">
             <b>输出</b>
             <span class="st-bh-end">
-              <span class="st-seg">
+              <span v-if="!IS_OBS" class="st-seg">
                 <button
                   class="st-seg-btn"
                   :class="{ on: liveMetric === 'damage' }"
@@ -5709,6 +5765,9 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
               </span>
               <i v-if="bossDmgRows.length"
                 >R{{ bossDmgRound }} · 领袖总生命 {{ bossDmgHp ? compactStat(bossDmgHp) : "未读到" }}</i
+              >
+              <i v-else-if="IS_OBS && bossRound"
+                >R{{ liveOutputRound }} · {{ obsOutputDual(liveOutputTotal, liveOutputTotalDps) }}</i
               >
               <i v-else
                 >R{{ liveOutputRound }} ·
@@ -5755,13 +5814,7 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
                   {{ r.name }}
                   <em v-if="!r.self">P{{ r.uid }}</em>
                 </span>
-                <b class="bd-dmg">{{
-                  liveMetric === "dps"
-                    ? r.dps > 0
-                      ? compactStat(r.dps)
-                      : "—"
-                    : compactStat(r.damage)
-                }}</b>
+                <b class="bd-dmg">{{ liveOutputDmgText(r) }}</b>
                 <span class="bd-pct">{{ r.pct.toFixed(1) }}%</span>
               </div>
             </template>
@@ -5770,14 +5823,19 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
             <template v-if="liveOutputRows.length && !inHelpBattle">
               <p class="bd-sub" :title="outputScopeTip">
                 我方 {{ liveOutputRows.length }} 名 ·
-                {{ liveOutputLabel }}
-                {{
-                  liveMetric === "dps"
-                    ? liveBattleSecs > 0
-                      ? compactStat(liveOutputTotalDps)
-                      : "—"
-                    : compactStat(liveOutputTotal)
-                }}
+                <template v-if="IS_OBS">
+                  对领袖合计 {{ obsOutputDual(liveOutputTotal, liveOutputTotalDps) }}
+                </template>
+                <template v-else>
+                  {{ liveOutputLabel }}
+                  {{
+                    liveMetric === "dps"
+                      ? liveBattleSecs > 0
+                        ? compactStat(liveOutputTotalDps)
+                        : "—"
+                      : compactStat(liveOutputTotal)
+                  }}
+                </template>
               </p>
               <div
                 v-for="r in liveOutputRows"
@@ -5806,13 +5864,7 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
                   {{ r.name }}
                   <em v-if="r.copies > 1">×{{ r.copies }}</em>
                 </span>
-                <b class="bd-dmg">{{
-                  liveMetric === "dps"
-                    ? r.dps > 0
-                      ? compactStat(r.dps)
-                      : "—"
-                    : compactStat(r.damage)
-                }}</b>
+                <b class="bd-dmg">{{ liveOutputDmgText(r) }}</b>
                 <span class="bd-pct">{{ r.pct.toFixed(1) }}%</span>
               </div>
             </template>
@@ -6576,71 +6628,180 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
                      合成一张表；摘要写「漏怪回合数 N · 漏 M」—— 其他玩家没有自战漏、有些
                      只拿到数量，这一行保证每个人都有可比的数（按掉血补足，见 `leakShown`）。 -->
                 <div class="rec-leaks">
-                  <span class="rec-leaks-head">
+                  <button
+                    type="button"
+                    class="rec-leaks-head"
+                    :aria-expanded="recSectionOpen(p.index, 'escapes')"
+                    @click="recSectionToggle(p.index, 'escapes')"
+                  >
+                    <span class="rec-caret">{{ recSectionOpen(p.index, 'escapes') ? '▾' : '▸' }}</span>
                     <span class="rec-leaks-h">漏怪</span>
                     <span class="rec-leaks-sum">
                       漏怪回合数: {{ p.leakRounds }} · 漏 {{ p.leakShown }}{{ p.leakTop ? '+' : '' }}
                     </span>
-                  </span>
-                  <span
-                    v-for="(e, i) in p.escaped"
-                    :key="`${e.round}-${e.enemy}-${e.token ? 1 : 0}-${i}`"
-                    class="rec-leak-row"
-                    :title="
-                      e.missing
-                        ? `第 ${e.round} 回合另有 ${e.missing} 只只拿到数量（未识别）`
-                        : e.enemy
-                          ? `第 ${e.round} 回合漏了「${e.name}」${e.count > 1 ? ` ×${e.count}` : ''}${
-                              e.bounty ? '（悬赏额外）' : e.token ? '（召唤物）' : ''
-                            }`
-                          : `第 ${e.round} 回合漏了${e.token ? '一个召唤物' : '一只怪'}（未识别）`
-                    "
-                  >
-                    <span class="rec-r">R{{ e.round }}</span>
-                    <template v-if="e.missing">
-                      <span class="rec-leak-name">另有 {{ e.missing }} 只（未识别）</span>
-                    </template>
-                    <template v-else>
-                      <EnemyAvatar v-if="e.enemy" :id="e.enemy" :name="e.name" class="rec-leak-face" />
-                      <span class="rec-leak-name">{{
-                        e.enemy ? e.name : e.token ? '召唤物（未识别）' : '（未识别敌人）'
-                      }}</span>
-                      <span v-if="e.count > 1" class="rec-leak-n">×{{ e.count }}</span>
-                      <span v-if="e.bounty" class="rec-token rec-bounty">悬赏</span>
-                      <span v-else-if="e.token" class="rec-token">召唤</span>
-                    </template>
-                  </span>
+                  </button>
+                  <template v-if="recSectionOpen(p.index, 'escapes')">
+                    <span
+                      v-for="(e, i) in p.escaped"
+                      :key="`${e.round}-${e.enemy}-${e.token ? 1 : 0}-${i}`"
+                      class="rec-leak-row"
+                      :title="
+                        e.missing
+                          ? `第 ${e.round} 回合另有 ${e.missing} 只只拿到数量（未识别）`
+                          : e.enemy
+                            ? `第 ${e.round} 回合漏了「${e.name}」${e.count > 1 ? ` ×${e.count}` : ''}${
+                                e.bounty ? '（悬赏额外）' : e.token ? '（召唤物）' : ''
+                              }`
+                            : `第 ${e.round} 回合漏了${e.token ? '一个召唤物' : '一只怪'}（未识别）`
+                      "
+                    >
+                      <span class="rec-r">R{{ e.round }}</span>
+                      <template v-if="e.missing">
+                        <span class="rec-leak-name">另有 {{ e.missing }} 只（未识别）</span>
+                      </template>
+                      <template v-else>
+                        <EnemyAvatar v-if="e.enemy" :id="e.enemy" :name="e.name" class="rec-leak-face" />
+                        <span class="rec-leak-name">{{
+                          e.enemy ? e.name : e.token ? '召唤物（未识别）' : '（未识别敌人）'
+                        }}</span>
+                        <span v-if="e.count > 1" class="rec-leak-n">×{{ e.count }}</span>
+                        <span v-if="e.bounty" class="rec-token rec-bounty">悬赏</span>
+                        <span v-else-if="e.token" class="rec-token">召唤</span>
+                      </template>
+                    </span>
+                  </template>
                 </div>
                 <!-- **一次性道具使用**（ADR-0225）：只有自己那张卡有；放在漏怪明细下方。
                      数据只记本机 323 事件；展示再按 `trapDuration === 0` 过滤成消耗型。
                      博士投影 / 拟态物质 / 信标 / 随身身份牌 带目标干员（内核已判）。 -->
                 <div v-if="p.self" class="rec-leaks">
-                  <span class="rec-leaks-head">
-                    <span class="rec-leaks-h">一次性道具</span>
-                  </span>
-                  <span v-if="p.itemUses === undefined" class="ia-dim">旧存档没有记录</span>
-                  <span v-else-if="!p.itemUses.length" class="ia-dim">本局没有使用</span>
-                  <span
-                    v-for="(u, i) in p.itemUses ?? []"
-                    :key="`${u.round}-${u.item}-${i}`"
-                    class="rec-leak-row"
-                    :title="`第 ${u.round} 回合使用「${u.name}」${u.targetName ? ` → ${u.targetName}` : ''}`"
+                  <button
+                    type="button"
+                    class="rec-leaks-head"
+                    :aria-expanded="recSectionOpen(p.index, 'items')"
+                    @click="recSectionToggle(p.index, 'items')"
                   >
-                    <span class="rec-r">R{{ u.round }}</span>
-                    <HudIcon
-                      v-if="u.icon && hasHudIcon('item', u.icon)"
-                      kind="item"
-                      :name="u.icon"
-                      :size="14"
-                      class="rec-pick-face"
-                    />
-                    <span v-else class="rec-pick-glyph">装</span>
-                    <span class="rec-leak-name">{{ u.name }}</span>
-                    <span v-if="u.coinGain !== undefined" class="rec-item-gain">
-                      {{ u.coinGain === null ? "金币未确认" : `+${u.coinGain} 资金` }}
+                    <span class="rec-caret">{{ recSectionOpen(p.index, 'items') ? '▾' : '▸' }}</span>
+                    <span class="rec-leaks-h">一次性道具</span>
+                  </button>
+                  <template v-if="recSectionOpen(p.index, 'items')">
+                    <span v-if="p.itemUses === undefined" class="ia-dim">旧存档没有记录</span>
+                    <span v-else-if="!p.itemUses.length" class="ia-dim">本局没有使用</span>
+                    <span
+                      v-for="(u, i) in p.itemUses ?? []"
+                      :key="`${u.round}-${u.item}-${i}`"
+                      class="rec-leak-row"
+                      :title="`第 ${u.round} 回合使用「${u.name}」${u.targetName ? ` → ${u.targetName}` : ''}`"
+                    >
+                      <span class="rec-r">R{{ u.round }}</span>
+                      <HudIcon
+                        v-if="u.icon && hasHudIcon('item', u.icon)"
+                        kind="item"
+                        :name="u.icon"
+                        :size="14"
+                        class="rec-pick-face"
+                      />
+                      <span v-else class="rec-pick-glyph">装</span>
+                      <span class="rec-leak-name">{{ u.name }}</span>
+                      <span v-if="u.coinGain !== undefined" class="rec-item-gain">
+                        {{ u.coinGain === null ? "金币未确认" : `+${u.coinGain} 资金` }}
+                      </span>
+                      <span v-if="u.targetName" class="rec-item-target">→ {{ u.targetName }}</span>
                     </span>
-                    <span v-if="u.targetName" class="rec-item-target">→ {{ u.targetName }}</span>
-                  </span>
+                  </template>
+                </div>
+                <!-- **商店流水**（ADR-0232）：每行是一版的整版货物（R#·#refreshSeq；装备在前）。
+                     不再另列「买入」（货位上的「买」标已够）；「卖出」见下面的独立子段。
+                     只有本机那张卡有；旧存档没这格 → 明说。 -->
+                <div v-if="p.self" class="rec-leaks rec-shop">
+                  <button
+                    type="button"
+                    class="rec-leaks-head"
+                    :aria-expanded="recSectionOpen(p.index, 'shop')"
+                    @click="recSectionToggle(p.index, 'shop')"
+                  >
+                    <span class="rec-caret">{{ recSectionOpen(p.index, 'shop') ? '▾' : '▸' }}</span>
+                    <span class="rec-leaks-h">商店</span>
+                    <span v-if="p.shop" class="rec-leaks-sum">快照 {{ p.shop.refreshes.length }}</span>
+                  </button>
+                  <template v-if="recSectionOpen(p.index, 'shop')">
+                    <span v-if="p.shop === undefined" class="ia-dim">旧存档没有记录</span>
+                    <span v-else-if="!p.shop.refreshes.length" class="ia-dim">本局没有记录</span>
+                    <template v-else>
+                      <span
+                        v-for="s in p.shop.refreshes"
+                        :key="`shop-r-${s.round}-${s.seq}`"
+                        class="rec-shop-refresh"
+                        :title="`第 ${s.round} 回合 · 商店序号 ${s.seq} · 商店等级 ${s.level} · 金币 ${s.coin}`"
+                      >
+                        <span class="rec-r rec-shop-seq">R{{ s.round }}·#{{ s.seq }}</span>
+                        <span class="rec-shop-goods">
+                          <span
+                            v-for="g in s.goods"
+                            :key="`shop-g-${s.round}-${s.seq}-${g.slot}`"
+                            class="rec-shop-good"
+                            :class="{ bought: g.bought }"
+                            :title="`${g.name} · ${g.tier} 阶 · ${g.price} 金${g.frozen ? ' · 冻结' : ''}${g.bought ? ' · 买' : ''}`"
+                          >
+                            <HudIcon
+                              v-if="g.item && g.charId && hasHudIcon('item', g.charId)"
+                              kind="item"
+                              :name="g.charId"
+                              :size="14"
+                            />
+                            <img
+                              v-else-if="!g.item && g.charId && !badAvatars.has(g.charId)"
+                              :src="`/avatar/${g.charId}.png`"
+                              alt=""
+                              loading="lazy"
+                              class="rec-leak-face"
+                              @error="markAvatarMissing(g.charId)"
+                            />
+                            <span v-else class="rec-pick-glyph">{{ g.name.slice(0, 1) }}</span>
+                            <span class="rec-shop-name">{{ g.name }}</span>
+                            <b class="rec-shop-price">{{ g.price }}</b>
+                            <span v-if="g.frozen" class="rec-shop-tag">冻</span>
+                            <span v-if="g.bought" class="rec-shop-tag bought">买</span>
+                          </span>
+                          <span v-if="!s.goods.length" class="ia-dim">空</span>
+                        </span>
+                      </span>
+                    </template>
+                  </template>
+                </div>
+                <!-- **卖出**（ADR-0233）：原在商店块的「买入 / 卖出」小段里；买入列表删掉（货位已标「买」），
+                     卖出提为独立的一节，和漏怪 / 一次性道具 / 商店一样可折叠。 -->
+                <div v-if="p.self && p.shop && p.shop.sells.length" class="rec-leaks rec-sells">
+                  <button
+                    type="button"
+                    class="rec-leaks-head"
+                    :aria-expanded="recSectionOpen(p.index, 'sells')"
+                    @click="recSectionToggle(p.index, 'sells')"
+                  >
+                    <span class="rec-caret">{{ recSectionOpen(p.index, 'sells') ? '▾' : '▸' }}</span>
+                    <span class="rec-leaks-h">卖出</span>
+                  </button>
+                  <template v-if="recSectionOpen(p.index, 'sells')">
+                    <span
+                      v-for="(t, i) in p.shop.sells"
+                      :key="`shop-s-${t.round}-${t.seq}-${i}`"
+                      class="rec-leak-row"
+                      :title="`第 ${t.round} 回合 · 卖出「${t.name}」 · 实例 ${t.inst}`"
+                    >
+                      <span class="rec-r rec-shop-seq">R{{ t.round }}·#{{ t.seq }}</span>
+                      <img
+                        v-if="!t.item && t.charId && !badAvatars.has(t.charId)"
+                        :src="`/avatar/${t.charId}.png`"
+                        alt=""
+                        loading="lazy"
+                        class="rec-leak-face"
+                        @error="markAvatarMissing(t.charId)"
+                      />
+                      <span v-else class="rec-pick-glyph">{{ t.name.slice(0, 1) }}</span>
+                      <span class="rec-leak-name">{{ t.name }}</span>
+                      <span class="rec-shop-price rec-shop-plus">+{{ t.price }}</span>
+                    </span>
+                  </template>
                 </div>
                 <!-- **谁选了第几张**（用户 2026-11-27）：`playersQueue[].choice` 直接读出来的。
                      纯增益类的悬赏也只有这一段有；「谁选了哪张」这一个问题它已经答全，所以
@@ -9696,8 +9857,20 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
 /* 漏怪段的摘要（漏怪回合数 / 漏 N）：贴着标签右对齐 */
 .rec-leaks-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 6px;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.rec-leaks-head:hover .rec-leaks-h {
+  filter: brightness(1.18);
 }
 .rec-leaks-sum {
   margin-left: auto;
@@ -9743,6 +9916,65 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
   font-size: 9px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+/* 商店流水（ADR-0232）：一行一次刷新（整版货物可折行）。卖出提为独立小节（ADR-0233）。 */
+.rec-shop-refresh {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+  font-size: 9.5px;
+  color: var(--ak-text);
+}
+/* 商店序号最长 `R15·#74`，比漏怪行里的 `R15` 宽：不能沿用 `.rec-r` 的 24px 定宽（会压到货物上）。 */
+.rec-shop-seq {
+  width: auto;
+  white-space: nowrap;
+}
+.rec-shop-goods {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+  min-width: 0;
+}
+.rec-shop-good {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  white-space: nowrap;
+}
+.rec-shop-good.bought .rec-shop-name,
+.rec-shop-good.bought .rec-shop-price {
+  opacity: 0.5;
+}
+.rec-shop-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rec-shop-price {
+  flex: none;
+  color: #d8b071;
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.rec-shop-plus {
+  color: #a8cf9f;
+}
+.rec-shop-tag {
+  flex: none;
+  padding: 0 2px;
+  border: 1px solid var(--ak-line);
+  border-radius: 3px;
+  color: #8d94a3;
+  font-size: 8px;
+  line-height: 1.25;
+}
+.rec-shop-tag.bought {
+  border-color: rgba(207, 154, 90, 0.45);
+  color: #cf9a5a;
 }
 .rec-token {
   padding: 0 2px;
@@ -11002,10 +11234,3 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
   padding: 12px 12px 24px;
 }
 </style>
-
-
-
-
-
-
-

@@ -920,6 +920,18 @@ export interface Records {
    */
   itemUses?: RecItemUse[];
   /**
+   * **商店出现过的每一版整版货物**（Rust `Records.shopRefreshes`，ADR-0232）。
+   *
+   * 只有新 `(round, refreshSeq)` 记一条：首次看到那一版 `store.goods` 的完整快照；
+   * 同一版本的后续状态（买完少一格、冻结、升级）不覆盖。`refreshSeq` 是版本号
+   *（特殊商店切换也会变），不是刷新按钮次数。老存档没有这一格 → `undefined`。
+   */
+  shopRefreshes?: RecShopRefresh[];
+  /** **本机玩家的成功买入**（317 + 354 确认，ADR-0232；老存档 `undefined`）。 */
+  shopBuys?: RecShopBuy[];
+  /** **本机玩家的干员卖出**（325 且 `chessType == CHAR`，ADR-0232；老存档 `undefined`）。 */
+  shopSells?: RecShopSell[];
+  /**
    * **每回合每人的盟约层数**（Rust `Records.bondLayers`；服务端那份
    * `AutoChessBattlePreparationStatus.bonds`，不是客户端 `GarrisonBond`）。
    *
@@ -1124,6 +1136,57 @@ export interface RecItemUse {
   coinBefore?: number | null;
   /** 使用后客户端金币（第一次观察到变化时的值；没确认 → `null` / 缺省） */
   coinAfter?: number | null;
+}
+
+/** 商店一个货位的原值（`Records.shopRefreshes[].goods[]`，ADR-0232）。 */
+export interface RecShopGood {
+  /** 货位（`slotId`，0 起） */
+  slot: number;
+  /** 数字 `chessIdentifier`（干员 0..311 / 道具 312..427；前端按 `identifier` 查名字） */
+  chess: number;
+  price: number;
+  frozen: boolean;
+}
+
+/** 商店的一版（`round + refreshSeq`；`Records.shopRefreshes` 的元素，ADR-0232）。 */
+export interface RecShopRefresh {
+  round: number;
+  /** `StoreInfo.refreshSeq` */
+  seq: number;
+  level: number;
+  coin: number;
+  upgradePrice: number;
+  refreshPrice: number;
+  /** 协议 `isSpecialGoods` 的枚举原值（`AutoChessBattleShopGoodsType`） */
+  goodsType: number;
+  freeRefreshCnt: number;
+  specialRefresh: boolean;
+  goods: RecShopGood[];
+}
+
+/** 一次**成功**的本机买入（`Records.shopBuys` 的元素，ADR-0232）。 */
+export interface RecShopBuy {
+  round: number;
+  /** 下单时那一版商店的 `refreshSeq` */
+  seq: number;
+  slot: number;
+  isSpecial: boolean;
+  /** 被买走的棋子（数字 `chessIdentifier`） */
+  chess: number;
+  /** 标价（下单那一版 `goods[].price`） */
+  price: number;
+}
+
+/** 一次本机**卖出干员**（`Records.shopSells` 的元素，ADR-0232）。 */
+export interface RecShopSell {
+  round: number;
+  seq: number;
+  /** 棋子实例 id */
+  inst: number;
+  /** 干员的数字 `chessIdentifier` */
+  chess: number;
+  /** 服务端 `charChess[].soldPrice` */
+  price: number;
 }
 
 /**
@@ -1649,4 +1712,3 @@ export function liveStatusOf(live: LiveRounds | null, elevated: boolean): LiveCh
     hint: live.note ?? "已开扫：正在等本局的数据（进对局 / 进作战后自动读）",
   };
 }
-

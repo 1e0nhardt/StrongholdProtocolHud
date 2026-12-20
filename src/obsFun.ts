@@ -96,7 +96,13 @@ const STUB_RESOLVER: ChessResolver = {
     consume: false,
     golden: false,
   }),
-  chessByIdent: (ident) => ({ charId: null, name: `#${ident}`, golden: false, tier: 0 }),
+  chessByIdent: (ident) => ({
+    charId: null,
+    name: `#${ident}`,
+    golden: false,
+    tier: 0,
+    item: false,
+  }),
   charName: () => null,
 };
 

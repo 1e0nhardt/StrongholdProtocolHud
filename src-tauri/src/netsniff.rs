@@ -31,7 +31,7 @@
 //! **只读**：不伪造上行、不改包、不阻断。与内存读（ADR-0042）同一条线。
 //! 伪造 `315`（刷新商店）/ `317`（买棋）是改游戏，性质完全不同，这里不做。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 #[cfg(target_os = "windows")]
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -84,6 +84,16 @@ const ID_COOP_KILL: u32 = 367;
 
 /// `323 UseEquipUp`（本机玩家把道具装到干员身上）：对局记录 `itemUses` 的唯一来源。
 const ID_USE_EQUIP: u32 = 323;
+/// `306 PreparationStatusDn`（下行）：自己的备战状态（含商店）；商店流水的日常来源。
+const ID_PREP_STATUS_DN: u32 = 306;
+/// `354 AutoChessScenePreparationStatusResp`（下行）：买棋的回包，带成功 / 失败与新状态。
+const ID_PREP_STATUS_RESP: u32 = 354;
+/// `317 ShopBuyChessUp`（本机上行）：买棋请求（槽位 + 是否特殊商品）。
+const ID_SHOP_BUY: u32 = 317;
+/// `315 ShopRefreshUp`（本机上行，空体）：发过刷新、还没等到新 store 时，旧状态不能用来配槽位。
+const ID_SHOP_REFRESH: u32 = 315;
+/// `325 DestroyChessUp`（本机上行）：卖干员 / 销毁装备（实例 + 棋子类型）。
+const ID_DESTROY_CHESS: u32 = 325;
 
 /// 这几种上行帧都追加进 `leaks.jsonl`：`337` 自战漏怪 / `369` 联防漏怪 / `367` 联防击杀。
 fn is_leak_frame(id: u32) -> bool {
@@ -156,6 +166,802 @@ pub fn clear_item_uses() {
     let mut g = ITEM_USE_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
     g.clear();
 }
+
+// ---------------------------------------------------------------------------
+// 商店流水（ADR-0232）
+//
+// 商店货物是服务端下发的：`306 PreparationStatusDn` 的 `store`（`354` 的回包也带同一份）
+// 给当前这一版的全部货位 + `refreshSeq`；`317 ShopBuyChessUp` 只有被点的槽位，
+// 要靠**买之前**那一版货物才能把槽位翻成棋子 / 价格；`325 DestroyChessUp` 带实例 id，
+// 靠 `PreparationStatus.charChess[].soldPrice` 给卖出价。
+//
+// 对局记录只认「新的一次刷新」= 新的 `(round, refreshSeq)`。同一刷新的后续状态
+// （买完少一格、冻结、升级……）不重复记，也不覆盖第一次记下的那一版。
+// 这一组纯值 + `ShopTracker` 可以在单测里直接喂帧；全局队列是 `RecBook` 的输入。
+// ---------------------------------------------------------------------------
+
+/// 商店一个货位的原值（`AutoChessBattleStoreGoodInfo`）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShopGoodEvent {
+    /// 货位（`slotId`，0 起）
+    pub slot: i32,
+    /// `chessIdentifier`：数字棋子 id（前端查 `autochess_chesses` 的 `identifier`）
+    pub chess: i32,
+    /// 标价
+    pub price: i32,
+    /// 是否冻结（该刷新快照时的原值）
+    pub frozen: bool,
+}
+
+/// 商店的一版（`StoreInfo`；`round + refreshSeq`）。只在首次看到 `(round, seq)` 时进 `Records.shopRefreshes`。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShopRefreshEvent {
+    pub round: i32,
+    /// `StoreInfo.refreshSeq`
+    pub seq: i32,
+    pub level: i32,
+    pub coin: i32,
+    pub upgrade_price: i32,
+    pub refresh_price: i32,
+    /// 协议 `isSpecialGoods` 的枚举原值（`AutoChessBattleShopGoodsType`）
+    pub goods_type: i32,
+    pub free_refresh_cnt: i32,
+    pub special_refresh: bool,
+    pub goods: Vec<ShopGoodEvent>,
+}
+
+/// 一次**成功**的本机买入（`317 ShopBuyChessUp` + `354` 回包确认）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShopBuyEvent {
+    pub round: i32,
+    /// 下单时那一版商店的 `refreshSeq`
+    pub seq: i32,
+    pub slot: i32,
+    pub is_special: bool,
+    /// 被买走的那枚棋子（数字 `chessIdentifier`）
+    pub chess: i32,
+    /// 标价（下单那一版 `goods[].price`）
+    pub price: i32,
+}
+
+/// 一次本机**卖出干员**（`325 DestroyChessUp` 且 `chessType == CHAR`）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShopSellEvent {
+    pub round: i32,
+    /// 卖出时那一版商店的 `refreshSeq`
+    pub seq: i32,
+    /// 卖掉的棋子实例（`chessInstId`）
+    pub inst: i32,
+    /// 这枚干员的数字 `chessIdentifier`
+    pub chess: i32,
+    /// 服务端 `charChess[].soldPrice`
+    pub price: i32,
+}
+
+/// 一次抓包阶段攒出来的商店事件（`RecBook` 每拍取走）。
+#[derive(Clone, Debug, Default)]
+pub struct ShopEvents {
+    pub refreshes: Vec<ShopRefreshEvent>,
+    pub buys: Vec<ShopBuyEvent>,
+    pub sells: Vec<ShopSellEvent>,
+}
+
+/// `AutoChessBattleStoreInfo.goods[]` 的线序：`slotId:u8 · price:u8 · chessIdentifier:i16 · isFrozen:u8`。
+///
+/// 注意 `StoreGoodInfo` 的声明顺序是 `chessIdentifier / slotId / price / isFrozen`，但手写的
+/// `Read()` 实际按上面这条读（11-27 实机样本核过）。`StoreInfo` 的字段序：
+/// `level:u8 · coin:u8 · upgradePrice:u8 · refreshPrice:u8 · isSpecialGoods:u8 ·
+/// freeRefreshCnt:i8 · specialRefresh:u8 · goods:List · refreshSeq:u8`。
+fn read_shop_good(r: &mut R) -> Result<ShopGoodEvent, String> {
+    let slot = r.u8()? as i32;
+    let price = r.u8()? as i32;
+    let chess = r.u16()? as i16 as i32;
+    let frozen = r.u8()? != 0;
+    Ok(ShopGoodEvent { slot, chess, price, frozen })
+}
+
+/// `PreparationStatus` 的 `store` + `charChess`（只解到这两段，后面的尾巴不碰）。
+///
+/// 线序（反汇编 `AutoChessBattlePreparationStatus.Read` / `StoreInfo.Read` / `CharChess.Read`）：
+///
+/// ```text
+/// u8 uidIndex · i16 hp · u8 round
+/// store: level:u8 coin:u8 upgradePrice:u8 refreshPrice:u8 isSpecialGoods:u8
+///        freeRefreshCnt:i8 specialRefresh:u8
+///        u16 n + n × { slotId:u8 price:u8 chessIdentifier:i16 isFrozen:u8 }
+///        refreshSeq:u8
+/// u16 m + m × { instId:i32, equipInstIds: List<int>(u16 计数 + i32 元素),
+///              chessIdentifier:i16, bondMaxAdd:i16, soldPrice:u8 }
+/// ```
+///
+/// **store 前面没有可空标志 / 计数**。11-27 记的那段 306 样本
+/// （`02 00 1b 03 | 01 00 03 01 00 00 00 00 01 … 03 01 01 7e 00 02 00 07`）按这条：
+/// uid2 / hp27 / round3；lv1 / coin0 / up3 / ref1 / special0 / free0 / frozen0；
+/// goods 计数 1 · `(slot 3, price 1, chess 382, frozen 0)` · refreshSeq 2；随后 charChess 计数 7 ——
+/// 与当时那帧「charChess ×7」的字节对得上。之前的「store 起还差一格」是拿它当满店 5 格去反推了。
+fn read_shop_state(r: &mut R) -> Result<ShopState, String> {
+    let uid_index = r.u8()? as i32;
+    let hp = r.u16()? as i16 as i32;
+    let round = r.u8()? as i32;
+    let level = r.u8()? as i32;
+    let coin = r.u8()? as i32;
+    let upgrade_price = r.u8()? as i32;
+    let refresh_price = r.u8()? as i32;
+    let goods_type = r.u8()? as i32;
+    let free_refresh_cnt = r.u8()? as i8 as i32;
+    let special_refresh = r.u8()? != 0;
+    let goods_n = r.u16()? as usize;
+    if goods_n > 16 {
+        return Err(format!("goods 计数不合理：{goods_n}"));
+    }
+    let mut goods = Vec::with_capacity(goods_n);
+    for _ in 0..goods_n {
+        goods.push(read_shop_good(r)?);
+    }
+    let seq = r.u8()? as i32;
+    let chars_n = r.u16()? as usize;
+    if chars_n > 128 {
+        return Err(format!("charChess 计数不合理：{chars_n}"));
+    }
+    let mut chars = Vec::with_capacity(chars_n);
+    for _ in 0..chars_n {
+        let inst = r.i32()?;
+        let slots = r.u16()? as usize;
+        if slots > 16 {
+            return Err(format!("equipInstIds 计数不合理：{slots}"));
+        }
+        for _ in 0..slots {
+            r.i32()?; // equipInstIds：自己卖出时用不到，但要吃对宽度才能接着读 soldPrice
+        }
+        let chess = r.u16()? as i16 as i32;
+        let _bond_max_add = r.u16()? as i16;
+        let sold_price = r.u8()? as i32;
+        chars.push(ShopCharState { inst, chess, sold_price });
+    }
+    let state = ShopState {
+        uid_index,
+        hp,
+        round,
+        seq,
+        level,
+        coin,
+        upgrade_price,
+        refresh_price,
+        goods_type,
+        free_refresh_cnt,
+        special_refresh,
+        goods,
+        chars,
+    };
+    validate_shop_state(&state)?;
+    Ok(state)
+}
+
+/// 306/354 这份状态里的商店前缀。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ShopState {
+    uid_index: i32,
+    hp: i32,
+    round: i32,
+    seq: i32,
+    level: i32,
+    coin: i32,
+    upgrade_price: i32,
+    refresh_price: i32,
+    goods_type: i32,
+    free_refresh_cnt: i32,
+    special_refresh: bool,
+    goods: Vec<ShopGoodEvent>,
+    chars: Vec<ShopCharState>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShopCharState {
+    pub inst: i32,
+    pub chess: i32,
+    pub sold_price: i32,
+}
+
+/// 值域自检：解码器碰到错位（字段序变了 / 截断后读到垃圾）时宁可拒收，不把垃圾写进存档。
+fn validate_shop_state(s: &ShopState) -> Result<(), String> {
+    if !(1..=4).contains(&s.uid_index) {
+        return Err(format!("uidIndex 不在 1..=4：{}", s.uid_index));
+    }
+    if !(0..=99).contains(&s.hp) {
+        return Err(format!("hp 不合理：{}", s.hp));
+    }
+    if !(1..=15).contains(&s.round) {
+        return Err(format!("round 不在 1..=15：{}", s.round));
+    }
+    if !(0..=9).contains(&s.level) || !(0..=3).contains(&s.goods_type) {
+        return Err(format!("商店等级 / 商品类型不合理：{} / {}", s.level, s.goods_type));
+    }
+    if s.goods.iter().any(|g| !(0..=15).contains(&g.slot) || g.price > 99 || g.chess < 0) {
+        return Err("goods 字段越界".into());
+    }
+    if s.chars.iter().any(|c| c.chess < 0 || c.sold_price < 0) {
+        return Err("charChess 字段越界".into());
+    }
+    Ok(())
+}
+
+/// `306 PreparationStatusDn` 的正文：从 `uidIndex` 直接开始。
+fn decode_shop_status(body: &[u8]) -> Result<ShopState, String> {
+    let mut r = R::new(body);
+    read_shop_state(&mut r)
+}
+
+/// `354 AutoChessScenePreparationStatusResp`：
+/// `请求序号:i32 · code:u8 · preparationStatus 计数:u16 · n 个 PreparationStatus`。
+///
+/// 10-23 的实机抓包（`.data/capture/match-0425-6101.pcap`）里 317 与 354 都**以同一个
+/// `i32` 请求序号开头**（317: `00000006 02 00`，紧接着的 354: `00000006 00 0001 02…`）。
+/// 反汇编的 `OnRead` 只读 `code` 之后的字段，这个序号是协议层统一写在前面的 ——
+/// 按 `code` 在 offset 0 解会把序号首字节当 code、把序号后面的位置当计数错位。
+/// 这个序号还能把「317 请求 → 354 回包」精确配上，不靠 FIFO 猜顺序。
+///
+/// `RetCode`：0 = SUC，1 = FAIL。`code` 后按 `u16 计数 + n 个 PreparationStatus` 解
+///（n = 1 是常态；计数 0 = 这一包不带状态）。保留「code 后直接跟一个状态」的兜底。
+fn decode_shop_response(body: &[u8]) -> Result<(i32, i32, Option<ShopState>), String> {
+    let mut r = R::new(body);
+    let req_seq = r.i32()?;
+    let code = r.u8()? as i32;
+    let rest = r.rest();
+    if rest == 0 {
+        return Ok((req_seq, code, None));
+    }
+    let at = r.p;
+    // ① 线上形状：u16 计数 + n 个状态（n = 1 是常态）
+    let mut r1 = R::new(&body[at..]);
+    if let Ok(n) = r1.u16() {
+        let n = n as usize;
+        if n == 0 {
+            return Ok((req_seq, code, None));
+        }
+        if (1..=4).contains(&n) {
+            let mut last: Option<ShopState> = None;
+            let mut ok = true;
+            for _ in 0..n {
+                match read_shop_state(&mut r1) {
+                    Ok(st) => last = Some(st),
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                if let Some(st) = last {
+                    return Ok((req_seq, code, Some(st)));
+                }
+            }
+        }
+    }
+    // ② 兜底：直接跟一个 PreparationStatus
+    let mut r2 = R::new(&body[at..]);
+    match read_shop_state(&mut r2) {
+        Ok(st) => Ok((req_seq, code, Some(st))),
+        Err(e) => Err(format!("354 preparationStatus 解不开（code={code}）：{e}")),
+    }
+}
+
+/// `317 ShopBuyChessUp`：`请求序号:i32 · slotId:u8 · isSpecial:u8`。
+///
+/// 10-23 实机 6 字节：`00000006 02 00` 是第 6 号请求、买 2 号槽（0 起）、不是特殊商品。
+/// **前 4 字节的序号不能当 slotId**：之前只解前 2 个 u8 时，所有买入都读成
+/// `(slot 0, isSpecial false)`，与「商店里确实移走的是别的槽位」对不上。
+fn decode_shop_buy(body: &[u8]) -> Result<(i32, i32, bool), String> {
+    let mut r = R::new(body);
+    let req_seq = r.i32()?;
+    let slot = r.u8()? as i32;
+    let is_special = r.u8()? != 0;
+    Ok((req_seq, slot, is_special))
+}
+
+/// `325 DestroyChessUp`：`chessInstId:i32 · chessType:u8`（`AutoChessItemType`）。
+fn decode_shop_destroy(body: &[u8]) -> Result<(i32, i32), String> {
+    let mut r = R::new(body);
+    let inst = r.i32()?;
+    let chess_type = r.u8()? as i32;
+    Ok((inst, chess_type))
+}
+
+/// 302 扫描专用：把 `PreparationStatus` 在 `charChess` 之后还能核的几段列表也吃一遍，
+/// 用来把「恰好长得像 store」的随机字节挡掉。字段宽度来自 306 已验证的结构。
+fn read_shop_scan_tail(r: &mut R) -> Result<(), String> {
+    // equipChess / trapChess：各 `u16 n + n × { instId:i32, chessIdentifier:u16 }`
+    for _ in 0..2 {
+        let n = r.u16()? as usize;
+        if n > 64 {
+            return Err(format!("equip/trap 计数不合理：{n}"));
+        }
+        for _ in 0..n {
+            let inst = r.i32()?;
+            let chess = r.u16()? as i32;
+            if inst < 0 || chess < 0 || chess > 2047 {
+                return Err("equip/trap 字段越界".into());
+            }
+        }
+    }
+    // positions：`u16 n + n × { instId, position, chessType, direction }`（4 × i32）
+    let npos = r.u16()? as usize;
+    if npos > 64 {
+        return Err(format!("positions 计数不合理：{npos}"));
+    }
+    for _ in 0..npos {
+        r.i32()?;
+        r.i32()?;
+        r.i32()?;
+        r.i32()?;
+    }
+    // bonds：`u16 n + n × 7 字节`（bondIdentifier / 两个层数 / charCnt / isActive）
+    let nb = r.u16()? as usize;
+    if nb > 64 {
+        return Err(format!("bonds 计数不合理：{nb}"));
+    }
+    for _ in 0..nb {
+        let bid = r.u8()?;
+        let _persist = r.u16()?;
+        let _tmp = r.u16()?;
+        let chars = r.u8()?;
+        let _active = r.u8()?;
+        if bid > 26 || chars > 20 {
+            return Err("bond 字段越界".into());
+        }
+    }
+    Ok(())
+}
+
+/// 在 `302 ChangeStatusDn` 的整帧里找**本机**的 `PreparationStatus` 商店前缀。
+///
+/// 为什么用扫描而不是顺序读：`302` 在 `specialPreparation` 之后还有 `preparationStatus`
+/// （`List<AutoChessBattlePreparationStatus>`，每人一条），但按现在已钉的前段宽度走不到那。
+/// `preparationStatus` 的每条头就是我们 306 已验证的同一结构（`uidIndex / hp / round /
+/// store / charChess / …`）；用值域 + 尾段列表计数做自检，在 2–3 KB 的正文里逐字节试，
+/// 只收 `uid == self` 且 `round == 302 头里的 round` 且**唯一**的候选。
+///
+/// 2026-12-20 用旧 10-23 抓包逐帧验过：每个可用的 302 对每个 uid 恰好命中 1 条；本机不在
+/// 该帧时 0 条。它补的是「回合刚翻页、商店已换但还没人操作 → 没有 306」的初始整店快照。
+fn scan_shop_state_in_302(body: &[u8], self_index: i32) -> Option<ShopState> {
+    if self_index <= 0 || body.len() < 24 {
+        return None;
+    }
+    let round = *body.get(2)? as i32;
+    if !(1..=15).contains(&round) {
+        return None;
+    }
+    let mut found: Option<ShopState> = None;
+    for off in 3..body.len() {
+        let mut r = R::new(body);
+        r.p = off;
+        let Ok(st) = read_shop_state(&mut r) else { continue };
+        if st.uid_index != self_index || st.round != round {
+            continue;
+        }
+        if read_shop_scan_tail(&mut r).is_err() {
+            continue;
+        }
+        match &found {
+            None => found = Some(st),
+            Some(prev) if *prev == st => {}
+            Some(_) => return None, // 出现两个不同候选 = 不可信，宁可不收
+        }
+    }
+    found
+}
+
+/// 本机玩家序号：`300` 的 `selfIndex` 优先；对局中途启动时从落盘的 `scene.json` 补。
+fn shop_self_index() -> Option<i32> {
+    if let Some(s) = SCENE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if s.self_index > 0 {
+            return Some(s.self_index);
+        }
+    }
+    snapshot().map(|s| s.self_index).filter(|i| *i > 0)
+}
+
+/// 抓包线程里的商店跟踪器（不落盘，只把变化交给 `RecBook`）。
+#[derive(Clone, Debug, Default)]
+struct ShopTracker {
+    /// 最新一份 `PreparationStatus` 的商店前缀（`306` 与成功的 `354` 都会更新）
+    current: Option<ShopState>,
+    /// 已经报给 `RecBook` 的最新刷新键 `(round, refreshSeq)`，同键不重复报
+    last_refresh: Option<(i32, i32)>,
+    /// 最近从 302 头 / 商店状态里看到的本局回合；`current.round` 比它旧 = 还没拿到新回合的商店
+    last_seen_round: i32,
+    /// 收到过 `315 ShopRefreshUp`、还没等到新商店状态：这期间 `current` 不可当作新一版来配槽位
+    refresh_pending: bool,
+    /// 已发出 317、还没等到 354 的买入请求（FIFO；一局里最多几条，保留上限防脏数据）
+    pending_buys: VecDeque<PendingShopBuy>,
+}
+
+const SHOP_PENDING_BUYS_MAX: usize = 64;
+const SHOP_EVENT_QUEUE_MAX: usize = 4096;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PendingShopBuy {
+    /// `317` 的 `i32` 请求序号；`354` 开头原样带回，按它对上（不靠 FIFO）
+    req_seq: i32,
+    slot: i32,
+    is_special: bool,
+    round: i32,
+    seq: i32,
+    chess: Option<i32>,
+    price: Option<i32>,
+}
+
+impl ShopTracker {
+    /// 新的一局从头开始（换局时由 `300` 触发）。
+    fn reset(&mut self) {
+        *self = ShopTracker::default();
+    }
+
+    /// 收到一份 306 / 354 里的商店状态。
+    fn on_status(&mut self, st: ShopState, self_index: Option<i32>) -> ShopEvents {
+        let mut out = ShopEvents::default();
+        if let Some(si) = self_index {
+            if si > 0 && st.uid_index != si {
+                return out;
+            }
+        }
+        if !(1..=15).contains(&st.round) {
+            return out;
+        }
+        self.last_seen_round = st.round;
+        self.refresh_pending = false;
+        let key = (st.round, st.seq);
+        if self.last_refresh != Some(key) {
+            self.last_refresh = Some(key);
+            out.refreshes.push(ShopRefreshEvent {
+                round: st.round,
+                seq: st.seq,
+                level: st.level,
+                coin: st.coin,
+                upgrade_price: st.upgrade_price,
+                refresh_price: st.refresh_price,
+                goods_type: st.goods_type,
+                free_refresh_cnt: st.free_refresh_cnt,
+                special_refresh: st.special_refresh,
+                goods: st.goods.clone(),
+            });
+        }
+        self.current = Some(st);
+        out
+    }
+
+    /// 收到上行 317：记下这次点击的槽位与当时能查到的棋子 / 价格，等 354 确认。
+    fn on_buy(&mut self, req_seq: i32, slot: i32, is_special: bool) {
+        let Some(cur) = self.current.as_ref() else { return };
+        // 回合已翻页 / 刚发过刷新还没拿到新 store 时，`current` 是旧店：
+        // 绝不拿它的同号槽位冒充这一次买的牌（等回包 / 下一条状态来）。
+        let fresh = !self.refresh_pending
+            && (self.last_seen_round <= 0 || cur.round == self.last_seen_round);
+        let good = if fresh { cur.goods.iter().find(|g| g.slot == slot) } else { None };
+        self.pending_buys.push_back(PendingShopBuy {
+            req_seq,
+            slot,
+            is_special,
+            round: cur.round,
+            seq: cur.seq,
+            chess: good.map(|g| g.chess),
+            price: good.map(|g| g.price),
+        });
+        while self.pending_buys.len() > SHOP_PENDING_BUYS_MAX {
+            self.pending_buys.pop_front();
+        }
+    }
+
+    /// 302 头给了新回合，但商店状态还没解到：只把回合记下，让 317 不再信旧 `current`。
+    fn note_round(&mut self, round: i32) {
+        if (1..=15).contains(&round) && round != self.last_seen_round {
+            self.last_seen_round = round;
+        }
+    }
+
+    /// 收到 `315 ShopRefreshUp`（空体）：下一次状态到来前，旧 `current` 不能用来配买入槽位。
+    fn note_refresh_request(&mut self) {
+        self.refresh_pending = true;
+    }
+
+    /// 收到 354：按开头那个 `req_seq` 找到对应的 317；只有 `code == 0`（SUC）才记买入。
+    fn on_buy_response(
+        &mut self,
+        req_seq: i32,
+        code: i32,
+        state: Option<ShopState>,
+        self_index: Option<i32>,
+    ) -> ShopEvents {
+        let mut out = ShopEvents::default();
+        let old = self.current.clone();
+        // 实机 317↔354 的 req_seq 一一对应。只认对得上的那一条：
+        // 没对上（回包丢了 / 中途重启）不凭 FIFO 乱配，免得把 A 的棋子记到 B 头上。
+        let hit = self.pending_buys.iter().position(|p| p.req_seq == req_seq);
+        if let Some(mut pb) = hit.and_then(|i| self.pending_buys.remove(i)) {
+            if code == 0 {
+                // 317 那一刻槽位查不到（快照还没跟上 / 特殊商品）：回包后看「同一 seq 下少掉的那一格」补。
+                if pb.chess.is_none() || pb.price.is_none() {
+                    if let (Some(old), Some(st)) = (old.as_ref(), state.as_ref()) {
+                        if old.round == st.round && old.seq == st.seq {
+                            let gone: Vec<&ShopGoodEvent> = old
+                                .goods
+                                .iter()
+                                .filter(|g| !st.goods.iter().any(|n| n.slot == g.slot))
+                                .collect();
+                            if gone.len() == 1 {
+                                pb.slot = gone[0].slot;
+                                pb.chess = pb.chess.or(Some(gone[0].chess));
+                                pb.price = pb.price.or(Some(gone[0].price));
+                            }
+                        }
+                    }
+                }
+                // 仍查不到就**不记**：不拿槽位号 / 0 冒充棋子 id 与价格。
+                if let (Some(chess), Some(price)) = (pb.chess, pb.price) {
+                    out.buys.push(ShopBuyEvent {
+                        round: pb.round,
+                        seq: pb.seq,
+                        slot: pb.slot,
+                        is_special: pb.is_special,
+                        chess,
+                        price,
+                    });
+                }
+            }
+        }
+        if let Some(st) = state {
+            let more = self.on_status(st, self_index);
+            out.refreshes.extend(more.refreshes);
+        }
+        out
+    }
+
+    /// 收到上行 325：只有 `chessType == CHAR(0)` 才是卖出干员；其他类型是销毁，不算卖。
+    fn on_destroy(&mut self, inst: i32, chess_type: i32) -> ShopEvents {
+        let mut out = ShopEvents::default();
+        if chess_type != 0 {
+            return out;
+        }
+        let Some(cur) = self.current.as_ref() else { return out };
+        let Some(c) = cur.chars.iter().find(|c| c.inst == inst) else { return out };
+        out.sells.push(ShopSellEvent {
+            round: cur.round,
+            seq: cur.seq,
+            inst,
+            chess: c.chess,
+            price: c.sold_price,
+        });
+        out
+    }
+}
+
+/// 内存兜底读到的一份 `PreparationStatus` 商店（`memrounds` 的轮询线程每拍构造）。
+///
+/// 用于补 `306` / `354` / `302` 还没到的空窗：开局首屏、回合刚翻页、刷新请求刚发还没回包。
+/// 字段与 `read_shop_state` 解出来的同构；`chars` 是 `charChess` 的 `(inst, chessIdentifier,
+/// soldPrice)`，让卖出价在只有内存状态时也对得上。
+#[derive(Clone, Debug, Default)]
+pub struct ShopMemoryState {
+    pub uid_index: i32,
+    pub round: i32,
+    pub seq: i32,
+    pub level: i32,
+    pub coin: i32,
+    pub upgrade_price: i32,
+    pub refresh_price: i32,
+    pub goods_type: i32,
+    pub free_refresh_cnt: i32,
+    pub special_refresh: bool,
+    pub goods: Vec<ShopGoodEvent>,
+    pub chars: Vec<ShopCharState>,
+}
+
+/// `memrounds` 的内存轮询把当前这一拍的商店交给抓包线程的跟踪器。
+///
+/// **只在当前没有同键状态时收**：内存副本偶尔比 `306` / `354` 慢一拍（买走少格后的旧
+/// goods 还挂着），同 `(round, seq)` 的网络状态**不许被内存旧值盖回去**。
+/// 新键则正常走 `on_status`（去重 / 发快照），因此补的是开屏与回合初那一版。
+pub fn offer_shop_state_from_memory(m: ShopMemoryState) {
+    let state = ShopState {
+        uid_index: m.uid_index,
+        hp: 0,
+        round: m.round,
+        seq: m.seq,
+        level: m.level,
+        coin: m.coin,
+        upgrade_price: m.upgrade_price,
+        refresh_price: m.refresh_price,
+        goods_type: m.goods_type,
+        free_refresh_cnt: m.free_refresh_cnt,
+        special_refresh: m.special_refresh,
+        goods: m.goods,
+        chars: m.chars,
+    };
+    if validate_shop_state(&state).is_err() {
+        return;
+    }
+    let (round, seq, n_goods) = (state.round, state.seq, state.goods.len());
+    let out = {
+        let mut g = SHOP_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cur) = g.as_ref().and_then(|t| t.current.as_ref()) {
+            if (state.round, state.seq) <= (cur.round, cur.seq) {
+                // 同键：网络那份（可能已经买完少格）优先，内存不覆盖。
+                // 更旧的键：内存副本偶尔比网络慢一拍，绝不能倒着再发一版快照。
+                return;
+            }
+        }
+        g.get_or_insert_with(ShopTracker::default)
+            .on_status(state, Some(m.uid_index))
+    };
+    if !out.refreshes.is_empty() {
+        crate::log_boot(&format!(
+            "[shop] 内存兜底补到 R{round} seq{seq}（{n_goods} 格）"
+        ));
+    }
+    emit_shop_events(out);
+}
+
+static SHOP_TRACKER: Mutex<Option<ShopTracker>> = Mutex::new(None);
+static SHOP_REFRESH_EVENTS: Mutex<Vec<ShopRefreshEvent>> = Mutex::new(Vec::new());
+static SHOP_BUY_EVENTS: Mutex<Vec<ShopBuyEvent>> = Mutex::new(Vec::new());
+static SHOP_SELL_EVENTS: Mutex<Vec<ShopSellEvent>> = Mutex::new(Vec::new());
+static SHOP_BAD_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn shop_decode_failed(id: u32, error: &str) {
+    if !SHOP_BAD_LOGGED.swap(true, Ordering::Relaxed) {
+        crate::log_boot(&format!("[shop] {id} 商店流解码失败：{error}"));
+    }
+}
+
+fn push_shop_capped<T>(q: &mut Vec<T>, item: T) {
+    if q.len() >= SHOP_EVENT_QUEUE_MAX {
+        let drop = q.len() - SHOP_EVENT_QUEUE_MAX + 1;
+        q.drain(..drop);
+    }
+    q.push(item);
+}
+
+fn emit_shop_events(out: ShopEvents) {
+    if !out.refreshes.is_empty() {
+        let mut g = SHOP_REFRESH_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+        for ev in out.refreshes {
+            push_shop_capped(&mut g, ev);
+        }
+    }
+    if !out.buys.is_empty() {
+        let mut g = SHOP_BUY_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+        for ev in out.buys {
+            push_shop_capped(&mut g, ev);
+        }
+    }
+    if !out.sells.is_empty() {
+        let mut g = SHOP_SELL_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+        for ev in out.sells {
+            push_shop_capped(&mut g, ev);
+        }
+    }
+}
+
+/// `306 PreparationStatusDn`（下行）：一份完整的 `PreparationStatus`，只要前两段。
+fn on_shop_status(body: &[u8]) {
+    let st = match decode_shop_status(body) {
+        Ok(st) => st,
+        Err(e) => {
+            shop_decode_failed(306, &e);
+            return;
+        }
+    };
+    let self_index = shop_self_index();
+    let out = {
+        let mut g = SHOP_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+        g.get_or_insert_with(ShopTracker::default)
+            .on_status(st, self_index)
+    };
+    emit_shop_events(out);
+}
+
+/// `302 ChangeStatusDn`（下行）：整份场景状态，`preparationStatus` 里也有本机的商店。
+///
+/// 回合刚翻页 / 没有任何操作时，可能只有这条能给出新回合的整版货物（没有 306 / 354）。
+/// 只是**补充来源**：已有（round, refreshSeq）仍由 `on_status` 去重，不会多记。
+fn on_302_shop(body: &[u8]) {
+    // 即使这一帧没扫到商店状态，302 头里的 round 也要记下：
+    // 回合一翻页，上一回合的 current 就不能再给 317 配槽位（否则会把上一版同号槽错配成购买）。
+    let round = body.get(2).copied().unwrap_or(0) as i32;
+    if (1..=15).contains(&round) {
+        if let Some(t) = SHOP_TRACKER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            t.note_round(round);
+        }
+    }
+    let Some(self_index) = shop_self_index() else { return };
+    let Some(st) = scan_shop_state_in_302(body, self_index) else { return };
+    let out = {
+        let mut g = SHOP_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+        g.get_or_insert_with(ShopTracker::default)
+            .on_status(st, Some(self_index))
+    };
+    emit_shop_events(out);
+}
+
+/// `315 ShopRefreshUp`（本机上行，空体）：只置一个「等新 store」的标记。
+fn on_shop_refresh_up() {
+    let mut g = SHOP_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(t) = g.as_mut() {
+        t.note_refresh_request();
+    }
+}
+
+/// `354 AutoChessScenePreparationStatusResp`（下行）：买棋的回包（成功 / 失败 + 新状态）。
+fn on_shop_buy_response(body: &[u8]) {
+    let (req_seq, code, state) = match decode_shop_response(body) {
+        Ok(v) => v,
+        Err(e) => {
+            shop_decode_failed(354, &e);
+            return;
+        }
+    };
+    let self_index = shop_self_index();
+    let out = {
+        let mut g = SHOP_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+        g.get_or_insert_with(ShopTracker::default)
+            .on_buy_response(req_seq, code, state, self_index)
+    };
+    emit_shop_events(out);
+}
+
+/// `317 ShopBuyChessUp`（本机上行）：请求序号 + 槽位 + 是否特殊商品。
+fn on_shop_buy(body: &[u8]) {
+    let Ok((req_seq, slot, is_special)) = decode_shop_buy(body) else {
+        shop_decode_failed(317, "317 正文长度不足");
+        return;
+    };
+    let mut g = SHOP_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(ShopTracker::default)
+        .on_buy(req_seq, slot, is_special);
+}
+
+/// `325 DestroyChessUp`（本机上行）：实例 + 棋子类型；`CHAR` 才是卖干员。
+fn on_shop_destroy(body: &[u8]) {
+    let Ok((inst, chess_type)) = decode_shop_destroy(body) else {
+        shop_decode_failed(325, "325 正文长度不足");
+        return;
+    };
+    let out = {
+        let mut g = SHOP_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+        match g.as_mut() {
+            Some(t) => t.on_destroy(inst, chess_type),
+            None => ShopEvents::default(),
+        }
+    };
+    emit_shop_events(out);
+}
+
+/// `RecBook` 每拍取走这一拍之前的商店事件（对局记录 `Records.shop*` 的唯一出口）。
+pub fn take_shop_events() -> ShopEvents {
+    let refreshes = std::mem::take(
+        &mut *SHOP_REFRESH_EVENTS.lock().unwrap_or_else(|e| e.into_inner()),
+    );
+    let buys =
+        std::mem::take(&mut *SHOP_BUY_EVENTS.lock().unwrap_or_else(|e| e.into_inner()));
+    let sells = std::mem::take(
+        &mut *SHOP_SELL_EVENTS.lock().unwrap_or_else(|e| e.into_inner()),
+    );
+    ShopEvents { refreshes, buys, sells }
+}
+
+/// 换局 / 回合倒退清掉上一局还没取完的事件。
+pub fn clear_shop_events() {
+    SHOP_REFRESH_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    SHOP_BUY_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    SHOP_SELL_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// 换局（新的 `300`）重置当前快照 / 已报刷新键 / 未配对买入。
+fn reset_shop_tracker() {
+    if let Some(t) = SHOP_TRACKER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        t.reset();
+    }
+}
+
 /// `802` 本局全量同步（选策略屏就发，比 `300` 早几分钟；在**匹配服**上）
 const ID_MATCH_SYNC: u32 = 802;
 
@@ -1010,6 +1816,11 @@ fn thread_main(ip: Ipv4Addr) -> Result<(), String> {
                                     let _ = std::fs::remove_file(d.join("bounty.json"));
                                 }
                                 *SCENE.lock().unwrap() = Some(scene);
+                                // 新的一局：商店跟踪器的「上一版 refreshSeq」与没配完的买入不能带过去。
+                                // 事件队列也清掉 —— 记录本稍后按新 seed 换书时，不再动它
+                                //（那会把 300 之后、第一次 poll 之前的新局事件一起抹掉）。
+                                reset_shop_tracker();
+                                clear_shop_events();
                                 let mut sts = STATS.lock().unwrap();
                                 sts.syncs += 1;
                                 sts.last_error.clear();
@@ -1022,12 +1833,23 @@ fn thread_main(ip: Ipv4Addr) -> Result<(), String> {
                         }
                     } else if frame.0 == ID_CHANGE_STATUS {
                         on_302(&frame.1);
+                        on_302_shop(&frame.1);
                     } else if frame.0 == ID_SP_PICK {
                         on_332(&frame.1);
                     } else if is_leak_frame(frame.0) {
                         append_leak(frame.0, &frame.1);
                     } else if frame.0 == ID_MATCH_SYNC {
                         on_802(&frame.1);
+                    } else if frame.0 == ID_PREP_STATUS_DN {
+                        on_shop_status(&frame.1);
+                    } else if frame.0 == ID_PREP_STATUS_RESP {
+                        on_shop_buy_response(&frame.1);
+                    } else if is_game && !GAME_PORTS.contains(&sp) && frame.0 == ID_SHOP_REFRESH {
+                        on_shop_refresh_up();
+                    } else if is_game && !GAME_PORTS.contains(&sp) && frame.0 == ID_SHOP_BUY {
+                        on_shop_buy(&frame.1);
+                    } else if is_game && !GAME_PORTS.contains(&sp) && frame.0 == ID_DESTROY_CHESS {
+                        on_shop_destroy(&frame.1);
                     }
                 }
             }
@@ -3123,6 +3945,391 @@ mod tests {
         );
         // 少一字节不许瞎解
         assert!(decode_use_equip(&b[..12]).is_err());
+    }
+
+    /// 按 11-27 实机 `306` 开头那段（到 charChess 计数 7）补 7 条 charChess 当夹具。
+    #[test]
+    fn 商店306_实机样本前缀与_char_chess_宽度() {
+        let mut b: Vec<u8> = vec![
+            0x02, 0x00, 0x1b, 0x03, // uid 2 / hp 27 / round 3
+            0x01, 0x00, 0x03, 0x01, // level 1 / coin 0 / up 3 / ref 1
+            0x00, 0x00, 0x00, // goodsType 0 / free 0 / special 0
+            0x00, 0x01, // goods 计数 1
+            0x03, 0x01, 0x01, 0x7e, 0x00, // slot 3 / price 1 / chess 382 / 未冻结
+            0x02, // refreshSeq 2
+            0x00, 0x07, // charChess 计数 7
+        ];
+        for i in 0..7i32 {
+            b.extend_from_slice(&(1000 + i).to_be_bytes()); // instId
+            b.extend_from_slice(&0u16.to_be_bytes()); // equipInstIds 空
+            b.extend_from_slice(&((200 + i) as i16).to_be_bytes()); // chessIdentifier
+            b.extend_from_slice(&3i16.to_be_bytes()); // bondMaxAdd
+            b.push(1); // soldPrice
+        }
+        // 后面的尾巴（equipChess 等）不在本解码器范围：多给的字节必须被忽略
+        b.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let st = decode_shop_status(&b).expect("实机前缀该解得出来");
+        assert_eq!(
+            (
+                st.uid_index,
+                st.hp,
+                st.round,
+                st.level,
+                st.coin,
+                st.upgrade_price,
+                st.refresh_price,
+                st.goods_type,
+                st.free_refresh_cnt,
+                st.special_refresh,
+                st.seq
+            ),
+            (2, 27, 3, 1, 0, 3, 1, 0, 0, false, 2)
+        );
+        assert_eq!(
+            st.goods,
+            vec![ShopGoodEvent { slot: 3, chess: 382, price: 1, frozen: false }]
+        );
+        assert_eq!(st.chars.len(), 7);
+        assert_eq!(
+            (st.chars[0].inst, st.chars[0].chess, st.chars[0].sold_price),
+            (1000, 200, 1)
+        );
+        assert_eq!(st.chars[6].inst, 1006);
+    }
+
+    /// 按线上线序拼一份「商店前缀 + charChess」的 306 正文（给解码 / 跟踪器测试用）。
+    fn shop_state_body_with(
+        uid: u8,
+        round: u8,
+        seq: u8,
+        goods: &[(u8, u8, i16, bool)],
+        chars: &[(i32, &[i32], i16, u8)],
+    ) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.push(uid);
+        b.extend_from_slice(&20i16.to_be_bytes()); // hp
+        b.push(round);
+        b.push(3); // level
+        b.push(7); // coin
+        b.push(9); // upgradePrice
+        b.push(1); // refreshPrice
+        b.push(0); // isSpecialGoods
+        b.push(1); // freeRefreshCnt
+        b.push(0); // specialRefresh
+        b.extend_from_slice(&(goods.len() as u16).to_be_bytes());
+        for (slot, price, chess, frozen) in goods {
+            b.push(*slot);
+            b.push(*price);
+            b.extend_from_slice(&chess.to_be_bytes());
+            b.push(*frozen as u8);
+        }
+        b.push(seq);
+        b.extend_from_slice(&(chars.len() as u16).to_be_bytes());
+        for (inst, equips, chess, sold) in chars {
+            b.extend_from_slice(&inst.to_be_bytes());
+            b.extend_from_slice(&(equips.len() as u16).to_be_bytes());
+            for e in *equips {
+                b.extend_from_slice(&e.to_be_bytes());
+            }
+            b.extend_from_slice(&chess.to_be_bytes());
+            b.extend_from_slice(&0i16.to_be_bytes()); // bondMaxAdd
+            b.push(*sold);
+        }
+        b
+    }
+
+    fn shop_state_fixture(
+        round: u8,
+        seq: u8,
+        goods: &[(u8, u8, i16, bool)],
+        chars: &[(i32, i16, u8)],
+    ) -> ShopState {
+        let c: Vec<(i32, &[i32], i16, u8)> =
+            chars.iter().map(|(inst, chess, sold)| (*inst, &[][..], *chess, *sold)).collect();
+        let body = shop_state_body_with(2, round, seq, goods, &c);
+        decode_shop_status(&body).expect("夹具该解得出来")
+    }
+
+    #[test]
+    fn 商店306_装备槽吃对宽度且截断报错() {
+        let body = shop_state_body_with(
+            2,
+            5,
+            4,
+            &[(0, 2, 116, false), (1, 3, 92, true), (3, 1, 382, true)],
+            &[(50, &[61, 62], 116, 1), (51, &[], 92, 2)],
+        );
+        let st = decode_shop_status(&body).expect("该解得出来");
+        assert_eq!(st.round, 5);
+        assert_eq!(st.seq, 4);
+        assert_eq!(st.goods.len(), 3);
+        assert_eq!(st.goods[1], ShopGoodEvent { slot: 1, chess: 92, price: 3, frozen: true });
+        assert_eq!(st.chars.len(), 2);
+        assert_eq!((st.chars[0].inst, st.chars[0].chess, st.chars[0].sold_price), (50, 116, 1));
+        assert_eq!((st.chars[1].inst, st.chars[1].chess, st.chars[1].sold_price), (51, 92, 2));
+        assert!(decode_shop_status(&body[..body.len() - 1]).is_err(), "少一个 soldPrice 字节不能瞎解");
+    }
+
+    #[test]
+    fn 商店354_回包_code_与可选状态() {
+        let st_body = shop_state_body_with(2, 5, 4, &[(0, 2, 116, true)], &[(50, &[], 116, 1)]);
+        // 线上形状（10-23 实机）：请求序号:i32 + code:u8 + u16 计数 1 + PreparationStatus
+        let mut counted = Vec::new();
+        counted.extend_from_slice(&77i32.to_be_bytes());
+        counted.push(0u8);
+        counted.extend_from_slice(&1u16.to_be_bytes());
+        counted.extend_from_slice(&st_body);
+        let (req_seq, code, st) = decode_shop_response(&counted).expect("354 该解得出来");
+        assert_eq!(req_seq, 77, "请求序号必须解出来（配对 317 用）");
+        assert_eq!(code, 0);
+        assert_eq!(st.expect("该有状态").goods[0].chess, 116);
+        // 兜底：code 后直接跟状态（仍以前 4 字节请求序号开头）
+        let mut direct = Vec::new();
+        direct.extend_from_slice(&78i32.to_be_bytes());
+        direct.push(0u8);
+        direct.extend_from_slice(&st_body);
+        let (req_seq, code, st) = decode_shop_response(&direct).expect("直读兜底该解得出来");
+        assert_eq!(req_seq, 78);
+        assert_eq!(code, 0);
+        assert_eq!(st.expect("该有状态").seq, 4);
+        // 失败回包可能只有 code；计数 0 也是「没有状态」，不是错误
+        let mut fail = Vec::new();
+        fail.extend_from_slice(&79i32.to_be_bytes());
+        fail.push(1);
+        assert_eq!(decode_shop_response(&fail).unwrap(), (79, 1, None));
+        fail.extend_from_slice(&0u16.to_be_bytes());
+        assert_eq!(decode_shop_response(&fail).unwrap(), (79, 1, None));
+        assert!(decode_shop_response(&[]).is_err());
+    }
+
+    #[test]
+    fn 商店317_325_上行解得对() {
+        // 10-23 实机样本：`00000006 02 00` = 请求 6 / slot 2 / 不是特殊商品
+        assert_eq!(decode_shop_buy(&[0, 0, 0, 6, 2, 0]).unwrap(), (6, 2, false));
+        // `0000000d 01 01` = 请求 13 / slot 1 / 特殊商品
+        assert_eq!(decode_shop_buy(&[0, 0, 0, 13, 1, 1]).unwrap(), (13, 1, true));
+        assert!(decode_shop_buy(&[0, 0, 0, 6, 2]).is_err(), "少 isSpecial 字节不行");
+        let mut d = Vec::new();
+        d.extend_from_slice(&900i32.to_be_bytes());
+        d.push(0);
+        assert_eq!(decode_shop_destroy(&d).unwrap(), (900, 0));
+        assert!(decode_shop_destroy(&d[..4]).is_err());
+    }
+
+    #[test]
+    fn 商店302_扫描能从整帧里找回本机状态() {
+        let mut st_body = shop_state_body_with(
+            2,
+            5,
+            4,
+            &[(0, 2, 116, false), (1, 3, 92, true)],
+            &[(50, &[61, 62], 116, 1)],
+        );
+        // 302 的 PreparationStatus 在 charChess 之后还有 equip / trap / positions / bonds 四段
+        // 列表；扫描用它们把「刚好长得像 store」的假候选挡掉。这里各给 1 条（positions 4×i32）。
+        st_body.extend_from_slice(&1u16.to_be_bytes());
+        st_body.extend_from_slice(&7i32.to_be_bytes());
+        st_body.extend_from_slice(&42u16.to_be_bytes());
+        st_body.extend_from_slice(&0u16.to_be_bytes()); // trap 空
+        st_body.extend_from_slice(&1u16.to_be_bytes());
+        for v in [9i32, 3, 0, 1] {
+            st_body.extend_from_slice(&v.to_be_bytes());
+        }
+        st_body.extend_from_slice(&1u16.to_be_bytes());
+        st_body.push(1); // bondIdentifier
+        st_body.extend_from_slice(&2u16.to_be_bytes()); // persist
+        st_body.extend_from_slice(&1u16.to_be_bytes()); // tmp
+        st_body.push(2); // charCnt
+        st_body.push(1); // isActive
+
+        let mut body = vec![0u8, 3, 5]; // obUidIndex / state / round（扫描只看 round）
+        body.extend_from_slice(&[0xAA; 37]);
+        let at = body.len();
+        body.extend_from_slice(&st_body);
+        body.extend_from_slice(&[0xBB; 17]);
+        let st = scan_shop_state_in_302(&body, 2).expect("该从 302 整帧里扫出本机状态");
+        assert_eq!((st.uid_index, st.round, st.seq), (2, 5, 4));
+        assert_eq!(st.goods[1], ShopGoodEvent { slot: 1, chess: 92, price: 3, frozen: true });
+        assert_eq!((st.chars[0].inst, st.chars[0].chess), (50, 116));
+        assert!(at > 3);
+        // 只收本机；header 的 round 与状态对不上也不收
+        assert!(scan_shop_state_in_302(&body, 3).is_none());
+        let mut bad_round = body.clone();
+        bad_round[2] = 6;
+        assert!(scan_shop_state_in_302(&bad_round, 2).is_none());
+    }
+
+    #[test]
+    fn 商店跟踪_刷新只认新的回合序号() {
+        let st = shop_state_fixture(
+            2,
+            5,
+            &[(0, 2, 116, false), (1, 3, 92, true)],
+            &[(50, 116, 1)],
+        );
+        let mut t = ShopTracker::default();
+        let ev = t.on_status(st.clone(), Some(2));
+        assert_eq!(ev.refreshes.len(), 1);
+        assert_eq!(ev.refreshes[0].round, 2);
+        assert_eq!(ev.refreshes[0].seq, 5);
+        assert_eq!(ev.refreshes[0].level, 3);
+        assert_eq!(ev.refreshes[0].coin, 7);
+        assert_eq!(ev.refreshes[0].upgrade_price, 9);
+        assert_eq!(ev.refreshes[0].refresh_price, 1);
+        assert_eq!(ev.refreshes[0].free_refresh_cnt, 1);
+        assert_eq!(ev.refreshes[0].goods.len(), 2);
+        assert_eq!(ev.refreshes[0].goods[1].frozen, true);
+        // 同一 (round, seq) 再来：不重复记
+        assert!(t.on_status(st.clone(), Some(2)).refreshes.is_empty());
+        // 同一刷新买完少了一格：仍不算新刷新，只更新 current
+        let mut after = st.clone();
+        after.goods.truncate(1);
+        assert!(t.on_status(after.clone(), Some(2)).refreshes.is_empty());
+        assert_eq!(t.current.as_ref().unwrap().goods.len(), 1);
+        // 新 refreshSeq
+        let mut n = after.clone();
+        n.seq = 6;
+        assert_eq!(t.on_status(n, Some(2)).refreshes[0].seq, 6);
+        // 换回合（序号相同也算新的一版）
+        let mut r = st.clone();
+        r.round = 3;
+        r.seq = 6;
+        assert_eq!(t.on_status(r, Some(2)).refreshes[0].round, 3);
+        // 别人的 uid 不收，也不改 current
+        let mut other = st.clone();
+        other.uid_index = 3;
+        other.seq = 99;
+        assert!(t.on_status(other, Some(2)).refreshes.is_empty());
+        assert_eq!(t.current.as_ref().unwrap().seq, 6);
+    }
+
+    #[test]
+    fn 商店跟踪_买入按下单前槽位解析且成功才记() {
+        let st = shop_state_fixture(
+            2,
+            5,
+            &[(0, 2, 116, false), (1, 3, 92, false)],
+            &[(50, 116, 1)],
+        );
+        let mut t = ShopTracker::default();
+        t.on_status(st.clone(), Some(2));
+        t.on_buy(11, 1, false);
+        let mut after = st.clone();
+        after.goods.remove(1);
+        let ev = t.on_buy_response(11, 0, Some(after), Some(2));
+        assert_eq!(
+            ev.buys,
+            vec![ShopBuyEvent { round: 2, seq: 5, slot: 1, is_special: false, chess: 92, price: 3 }]
+        );
+        assert!(ev.refreshes.is_empty(), "同一刷新不因买入再记一条");
+        assert!(t.pending_buys.is_empty());
+        // 没有 317 的 354（或重复回包）不记购买
+        assert!(t.on_buy_response(11, 0, None, Some(2)).buys.is_empty());
+
+        // 失败回包（code = 1）：按 req_seq 配对消耗，不记购买
+        let mut tf = ShopTracker::default();
+        tf.on_status(st.clone(), Some(2));
+        tf.on_buy(12, 0, true);
+        let mut after_f = st.clone();
+        after_f.goods.remove(0);
+        let ev = tf.on_buy_response(12, 1, Some(after_f), Some(2));
+        assert!(ev.buys.is_empty());
+        assert!(tf.pending_buys.is_empty());
+
+        // 317 时槽位查不到 → 同 seq 前后货物差补（且用补到的槽位）
+        let mut tg = ShopTracker::default();
+        tg.on_status(st.clone(), Some(2));
+        tg.on_buy(13, 7, false);
+        let mut after_g = st.clone();
+        after_g.goods.remove(0);
+        let ev = tg.on_buy_response(13, 0, Some(after_g), Some(2));
+        assert_eq!(ev.buys.len(), 1);
+        assert_eq!((ev.buys[0].slot, ev.buys[0].chess, ev.buys[0].price), (0, 116, 2));
+
+        // 槽位查不到、回包也没少任何一格：不编棋子 / 价格，不记
+        let mut tu = ShopTracker::default();
+        tu.on_status(st.clone(), Some(2));
+        tu.on_buy(14, 7, false);
+        assert!(tu.on_buy_response(14, 0, Some(st.clone()), Some(2)).buys.is_empty());
+
+        // req_seq 对不上：不凭 FIFO 乱配，已挂的 317 仍在等自己的 354
+        let mut tw = ShopTracker::default();
+        tw.on_status(st.clone(), Some(2));
+        tw.on_buy(15, 1, false);
+        let mut after_w = st.clone();
+        after_w.goods.remove(1);
+        assert!(tw.on_buy_response(999, 0, Some(after_w.clone()), Some(2)).buys.is_empty());
+        assert_eq!(tw.pending_buys.len(), 1);
+        let ev = tw.on_buy_response(15, 0, Some(after_w), Some(2));
+        assert_eq!(ev.buys.len(), 1);
+        assert_eq!(ev.buys[0].slot, 1);
+        assert_eq!(ev.buys[0].chess, 92);
+    }
+
+    #[test]
+    fn 商店跟踪_回合翻页与刷新等待期间不拿旧店配买入() {
+        let st = shop_state_fixture(
+            2,
+            5,
+            &[(0, 2, 116, false), (1, 3, 92, false)],
+            &[(50, 116, 1)],
+        );
+        // 302 头已经翻到 R3，但新回合的商店状态还没来：current 仍是 R2 的店。
+        let mut t = ShopTracker::default();
+        t.on_status(st.clone(), Some(2));
+        t.note_round(3);
+        t.on_buy(21, 1, false);
+        let mut next = st.clone();
+        next.round = 3;
+        next.seq = 6;
+        next.goods = vec![ShopGoodEvent { slot: 0, chess: 999, price: 1, frozen: false }];
+        let ev = t.on_buy_response(21, 0, Some(next), Some(2));
+        assert!(ev.buys.is_empty(), "旧回合的槽位不许当成 R3 的购买");
+        assert_eq!(ev.refreshes.len(), 1, "回包带来的 R3 新店照常记快照");
+        assert_eq!(t.current.as_ref().unwrap().round, 3);
+
+        // 315 刷新请求发出、新状态还没到时：同回合的旧 seq 也不能配。
+        let mut t2 = ShopTracker::default();
+        t2.on_status(st.clone(), Some(2));
+        t2.note_refresh_request();
+        t2.on_buy(22, 1, false);
+        let mut newseq = st.clone();
+        newseq.seq = 6;
+        newseq.goods[1] = ShopGoodEvent { slot: 1, chess: 999, price: 3, frozen: false };
+        let ev = t2.on_buy_response(22, 0, Some(newseq), Some(2));
+        assert!(ev.buys.is_empty());
+        assert_eq!(ev.refreshes.len(), 1);
+        // 新店状态已到：之后的买入才按新槽位解析。
+        t2.on_buy(23, 1, false);
+        let mut after = t2.current.clone().unwrap();
+        after.goods.remove(1);
+        let ev = t2.on_buy_response(23, 0, Some(after), Some(2));
+        assert_eq!(ev.buys.len(), 1);
+        assert_eq!(ev.buys[0].chess, 999);
+    }
+
+    #[test]
+    fn 商店跟踪_325_只把干员当卖出() {
+        let st = shop_state_fixture(
+            4,
+            9,
+            &[],
+            &[(300, 777, 1), (301, 778, 2)],
+        );
+        let mut t = ShopTracker::default();
+        t.on_status(st, Some(2));
+        let ev = t.on_destroy(300, 0);
+        assert_eq!(
+            ev.sells,
+            vec![ShopSellEvent { round: 4, seq: 9, inst: 300, chess: 777, price: 1 }]
+        );
+        assert!(ev.refreshes.is_empty());
+        // 装备 / 法术 / 装置是销毁，不是卖出
+        assert!(t.on_destroy(301, 1).sells.is_empty());
+        assert!(t.on_destroy(301, 2).sells.is_empty());
+        assert!(t.on_destroy(301, 3).sells.is_empty());
+        // 实例对不上不记
+        assert!(t.on_destroy(999, 0).sells.is_empty());
     }
 
     fn u16_str(b: &mut Vec<u8>, s: &str) {

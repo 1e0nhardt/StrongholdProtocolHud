@@ -38,6 +38,13 @@ export interface ChessIdentEntry {
   name: string;
   golden: boolean;
   tier: number;
+  /**
+   * 是不是道具 / 法术棋子（`trapChesses`）。
+   *
+   * 商店货物（ADR-0232）里的数字 `chessIdentifier` 同时可能是干员和装备：
+   * 干员 `identifier` 0..311、道具 312..427，两段不重叠，所以 ident 表要收两张表。
+   */
+  item: boolean;
 }
 
 export interface ChessResolver {
@@ -74,8 +81,9 @@ function diyBaseKey(chessId: string): string {
  * 用静态数据 + 本局/历史 `players[].diy` 创建一个棋子身份 resolver。
  *
  * 静态索引：`charChesses` + `trapChesses` 进按字符串 id 的表（`item` 标出道具）；
- * 数字 `identifier` 索引沿用现状**只从 `charChesses` 建**（榜单的 `chessIdentifier` 来自干员表）。
- * 花名册先填 `charName`，棋子表里的名字再覆盖（与之前的 `charNameById` 同优先级）。
+   * 数字 `identifier` 索引同时收 `charChesses` 与 `trapChesses`（两表 ident 不重叠）：
+   * 榜单的 `chessIdentifier` 只来自干员表，但商店货物的 `chessIdentifier` 也可能是道具。
+   * 花名册先填 `charName`，棋子表里的名字再覆盖（与之前的 `charNameById` 同优先级）。
  */
 export function createChessResolver(input: ChessIdentityInput): ChessResolver {
   const { charChesses, trapChesses, operators, players } = input;
@@ -114,7 +122,7 @@ export function createChessResolver(input: ChessIdentityInput): ChessResolver {
   /** 数字棋子 id → 静态条目（只收 `identifier` 是数字的；老产物没有这一格） */
   const identMap = new Map<
     number,
-    { charId: string | null; name: string; tier: number; golden: boolean; chessId: string }
+    { charId: string | null; name: string; tier: number; golden: boolean; chessId: string; item: boolean }
   >();
   for (const c of charChesses) {
     if (typeof c.identifier !== "number") continue;
@@ -124,6 +132,18 @@ export function createChessResolver(input: ChessIdentityInput): ChessResolver {
       tier: c.tier ?? 0,
       golden: c.isGolden === true,
       chessId: c.chessId,
+      item: false,
+    });
+  }
+  for (const c of trapChesses) {
+    if (typeof c.identifier !== "number") continue;
+    identMap.set(c.identifier, {
+      charId: c.charId ?? null,
+      name: c.charName ?? c.chessId,
+      tier: c.tier ?? 0,
+      golden: c.isGolden === true,
+      chessId: c.chessId,
+      item: true,
     });
   }
 
@@ -167,7 +187,7 @@ export function createChessResolver(input: ChessIdentityInput): ChessResolver {
     },
     chessByIdent(ident, owner) {
       const c = identMap.get(ident);
-      if (!c) return { charId: null, name: `#${ident}`, golden: false, tier: 0 };
+      if (!c) return { charId: null, name: `#${ident}`, golden: false, tier: 0, item: false };
       let charId = c.charId;
       if (!charId) charId = diyOf(c.chessId, owner);
       return {
@@ -175,6 +195,7 @@ export function createChessResolver(input: ChessIdentityInput): ChessResolver {
         name: displayName(charId, c.name || `#${ident}`),
         golden: c.golden,
         tier: c.tier,
+        item: c.item,
       };
     },
     charName(charId) {
