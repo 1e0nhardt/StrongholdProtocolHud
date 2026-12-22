@@ -3,7 +3,7 @@
  *
  * 产物（两行，格式与 `sha256sum -c` 兼容，不带注释）：
  * ```
- * <hash>  StrongholdProtocolHud_0.2.2_x64-setup.exe
+ * <hash>  StrongholdProtocolHud_0.2.3_x64-setup.exe
  * <hash>  stronghold-hud.exe
  * ```
  * 发版时把它和这两个文件一起挂到发布页：用户下完算一遍哈希就能确认「拿到的是不是发出去的那份」。
