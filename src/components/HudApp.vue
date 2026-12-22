@@ -36,6 +36,21 @@ import { createChessResolver, type ChessResolver } from "../chessIdentity";
 import { dataApi } from "@kit/data";
 import { config, initConfig, saveConfig } from "../configStore";
 import {
+  LIVE_APPEARANCE_DEFAULT,
+  LIVE_BOND_GAP_MAX,
+  LIVE_BOND_GAP_MIN,
+  LIVE_CARD_STYLES,
+  LIVE_FONT_COLOR_FALLBACK,
+  LIVE_FONT_SCALE_MAX,
+  LIVE_FONT_SCALE_MIN,
+  LIVE_FONT_TIERS,
+  liveAppearanceCssVars,
+  normalizeLiveAppearance,
+  type LiveAppearance,
+  type LiveCardStyle,
+  type LiveFontTier,
+} from "../liveAppearance";
+import {
   DEFAULT_POWER_FACTORS,
   DEFAULT_REPLACED_COUNT_RANGE,
   modeLabelOf,
@@ -1504,9 +1519,38 @@ function errText(e: unknown): string {
 }
 
 
-/** 退出 HUD（信息窗标题栏的 ✕，见 `lib.rs::close_hud`）：`app.exit(0)`，不是隐藏 */
-function closeHud() {
+/**
+ * 信息窗退出按钮的默认行为（ADR-0235）：缺省 / 缺失 = 二次确认，只有显式 false 才直接退出。
+ */
+const infoExitConfirm = computed(() => config.infoExitConfirm !== false);
+/** 二次确认卡现在开着没有（浮在整窗之上，不是原生 confirm） */
+const exitConfirmOpen = ref(false);
+
+/** 退出 HUD（信息窗应用栏的 ✕）：默认先开确认卡；确认卡里的「退出」才真的 `close_hud` */
+function closeHud(): void {
+  if (infoExitConfirm.value) {
+    exitConfirmOpen.value = true;
+    return;
+  }
+  confirmExitHud();
+}
+
+/** 确认卡里的「退出」：调 `close_hud`（`app.exit(0)`），不是隐藏 */
+function confirmExitHud(): void {
+  exitConfirmOpen.value = false;
   void api.closeHud();
+}
+
+/** 确认卡里的「取消」/ 点卡外 / Esc：只收确认卡 */
+function cancelExitHud(): void {
+  exitConfirmOpen.value = false;
+}
+
+/** 设置页「退出按钮」两档（ADR-0235）：写配置并整份存盘 */
+function setInfoExitConfirm(confirm: boolean): void {
+  config.infoExitConfirm = confirm;
+  exitConfirmOpen.value = false;
+  void saveConfig();
 }
 
 // ---- 伤害统计的图表悬停（ADR-0220 / ADR-0221）：记录页与实况输出卡共用 ----
@@ -1637,6 +1681,11 @@ onMounted(async () => {
         config.liveCards = e.payload?.cards ?? null;
       },
     ),
+    // 实况窗外观（ADR-0236）：信息窗设置页写完由 Rust 广播过来，实况窗只更新自己 config 副本。
+    // 信息窗是写入方（已经先改了本地那一份）：回声不能倒灌，覆盖它更晚的本地修改。
+    await listen<LiveAppearance | null>("live-appearance", (e) => {
+      if (IS_LIVE && !IS_OBS) config.liveAppearance = e.payload ?? null;
+    }),
     // 全局热键（ADR-0144）：两条热键改完由 Rust 重登记；这里是「登记上了没有」与配置副本
     await listen<{ toggle: boolean; shot: boolean }>("hotkey-state", (e) => {
       if (e.payload) hotkeyStatus.value = e.payload;
@@ -1676,6 +1725,14 @@ onMounted(async () => {
   if (GROUP === "info") {
     document.addEventListener("keydown", onHotkeyKeydown, true);
     unlisteners.push(() => document.removeEventListener("keydown", onHotkeyKeydown, true));
+    // 退出确认卡开着时 Esc = 取消（只在信息窗上有这张卡，ADR-0235）
+    const onExitConfirmKey = (e: KeyboardEvent): void => {
+      if (!exitConfirmOpen.value || e.key !== "Escape") return;
+      e.preventDefault();
+      cancelExitHud();
+    };
+    document.addEventListener("keydown", onExitConfirmKey);
+    unlisteners.push(() => document.removeEventListener("keydown", onExitConfirmKey));
     window.addEventListener("resize", hideDmgTip);
     window.addEventListener("scroll", hideDmgTip, true);
     unlisteners.push(() => {
@@ -2801,7 +2858,17 @@ const liveWidthSetting = computed(() => {
   return typeof w === "number" && Number.isFinite(w) ? w : LIVE_WIDTH_DEFAULT;
 });
 
-async function patchLiveLayout(patch: {
+/**
+ * 写实况窗卡片布局。宽度滑杆拖动时也会连续发：与外观同样合并——
+ * 同时最多一个 save_live_layout 在飞，期间只保留最新一份 pending。
+ */
+let liveLayoutPending: {
+  width: number | null;
+  cards: Record<string, { on?: boolean; folded?: boolean }> | null;
+} | null = null;
+let liveLayoutSaving = false;
+let liveLayoutIdle: Promise<void> = Promise.resolve();
+function patchLiveLayout(patch: {
   width?: number;
   cards?: Record<string, { on?: boolean; folded?: boolean }>;
 }): Promise<void> {
@@ -2809,18 +2876,38 @@ async function patchLiveLayout(patch: {
   const cards = patch.cards ?? config.liveCards ?? null;
   config.liveWidth = width;
   config.liveCards = cards;
-  try {
-    await api.saveLiveLayout({ width, cards });
-  } catch (e) {
-    api.logMark(`[live-layout] 存盘失败：${errText(e)}`);
+  liveLayoutPending = { width, cards };
+  if (!liveLayoutSaving) {
+    liveLayoutSaving = true;
+    liveLayoutIdle = (async () => {
+      try {
+        while (liveLayoutPending) {
+          const sending = liveLayoutPending;
+          liveLayoutPending = null;
+          try {
+            await api.saveLiveLayout(sending);
+          } catch (e) {
+            api.logMark(`[live-layout] 存盘失败：${errText(e)}`);
+          }
+          if (liveLayoutPending) {
+            await new Promise<void>((resolve) => window.setTimeout(resolve, 16));
+          }
+        }
+      } finally {
+        liveLayoutSaving = false;
+      }
+    })();
   }
+  return liveLayoutIdle;
 }
 
-/** 宽度滑杆（`change` = 松手才写，拖动过程中不反复重摆窗口） */
+/** 宽度滑杆：拖动过程中就写 — 输入事件走合并队列，最多一帧一个重摆。 */
 function setLiveWidth(e: Event): void {
   const v = Number((e.target as HTMLInputElement).value);
   if (!Number.isFinite(v)) return;
-  void patchLiveLayout({ width: Math.round(v) });
+  const width = Math.round(v);
+  if ((config.liveWidth ?? LIVE_WIDTH_DEFAULT) === width) return;
+  void patchLiveLayout({ width });
 }
 
 /** 「显示」开关：**至少留一张**（全关掉实况窗会剩一块空底，挡住游戏画面上的点击） */
@@ -2838,6 +2925,139 @@ function toggleLiveCardFolded(id: LiveCardId): void {
   const cards = { ...(config.liveCards ?? {}) };
   cards[id] = { ...(cards[id] ?? {}), folded: !folded };
   void patchLiveLayout({ cards });
+}
+
+/**
+ * **实况窗外观**（ADR-0236）：四级字体的字号 / 文字透明度 + 卡片底色 / 不透明度 /
+ * 显示方式 / 密度。归一化后的默认值就是当前观感；写入口是补丁命令
+ * `save_live_appearance`（落盘 + 广播 `live-appearance`）。
+ *
+ * 只有桌面实况窗（`hud`，非 OBS）拿到这些 CSS 变量与 data 属性 —— OBS 有自己单独的
+ * 340×1200 直播版式（ADR-0227 / 0229 / 0231），不跟这份设置走。
+ */
+const liveLook = computed(() => normalizeLiveAppearance(config.liveAppearance));
+const liveLookUsesCardFill = computed(() => liveLook.value.cardStyle === "filled");
+const liveLookActive = IS_LIVE && !IS_OBS;
+const liveLookStyle = computed(() =>
+  liveLookActive ? liveAppearanceCssVars(liveLook.value) : undefined,
+);
+const liveLookAttrs = computed(() =>
+  liveLookActive
+    ? { "data-lv-style": liveLook.value.cardStyle }
+    : {},
+);
+/** 设置页四行的展示值：把归一化后的倍率 / 透明度 / 颜色 / 取色器初值一起算好 */
+const liveFontRows = computed(() =>
+  LIVE_FONT_TIERS.map((t) => {
+    const color = liveLook.value.textColor[t.id] ?? null;
+    const pickColor = color ?? LIVE_FONT_COLOR_FALLBACK[t.id];
+    return {
+      ...t,
+      scale: Math.round(liveLook.value.fontScale[t.id] * 100),
+      opacity: Math.round(liveLook.value.textOpacity[t.id] * 100),
+      color,
+      colorPick: pickColor,
+      colorTitle: color ? `文字颜色 ${color.toUpperCase()}` : "原配色（点击改色）",
+      colorStyle: { background: pickColor },
+    };
+  }),
+);
+
+/**
+ * 写一份完整外观：先改本窗口这份 config，再落盘 + 广播给另一个窗口。
+ *
+ * 拖动时 input 很密：同一时刻只放一个写请求在飞，期间来的更新只覆盖 pending
+ * （只保留最新一份）；这次飞完若还有 pending，隔约一帧把最新那份发出去。
+ * 不是每个 input 都写盘，但实况窗收到的是连续的最新值、最终落盘的是最后状态。
+ */
+let liveAppearancePending: LiveAppearance | null = null;
+let liveAppearanceSaving = false;
+let liveAppearanceIdle: Promise<void> = Promise.resolve();
+function patchLiveAppearance(next: LiveAppearance): Promise<void> {
+  const normalized = normalizeLiveAppearance(next);
+  config.liveAppearance = normalized;
+  liveAppearancePending = normalized;
+  if (!liveAppearanceSaving) {
+    liveAppearanceSaving = true;
+    liveAppearanceIdle = (async () => {
+      try {
+        while (liveAppearancePending) {
+          const sending = liveAppearancePending;
+          liveAppearancePending = null;
+          try {
+            await api.saveLiveAppearance(sending);
+          } catch (e) {
+            api.logMark(`[live-appearance] 存盘失败：${errText(e)}`);
+          }
+          if (liveAppearancePending) {
+            await new Promise<void>((resolve) => window.setTimeout(resolve, 16));
+          }
+        }
+      } finally {
+        liveAppearanceSaving = false;
+      }
+    })();
+  }
+  return liveAppearanceIdle;
+}
+
+/** 四级字号：滑杆值是整数百分比（80–200），存成倍率（0.8–2）。 */
+function setLiveFontScale(tier: LiveFontTier, e: Event): void {
+  const v = Number((e.target as HTMLInputElement).value) / 100;
+  if (!Number.isFinite(v)) return;
+  const cur = liveLook.value;
+  if (cur.fontScale[tier] === v) return;
+  void patchLiveAppearance({ ...cur, fontScale: { ...cur.fontScale, [tier]: v } });
+}
+
+/** 四级文字透明度：滑杆值是整数百分比（0–100），存成 0–1。 */
+function setLiveTextOpacity(tier: LiveFontTier, e: Event): void {
+  const v = Number((e.target as HTMLInputElement).value) / 100;
+  if (!Number.isFinite(v)) return;
+  const cur = liveLook.value;
+  if (cur.textOpacity[tier] === v) return;
+  void patchLiveAppearance({ ...cur, textOpacity: { ...cur.textOpacity, [tier]: v } });
+}
+
+/** 四级文字颜色：事件取色盒的 `#rrggbb`；传 null = 还原这一级的原配色。 */
+function setLiveTextColor(tier: LiveFontTier, e: Event | null): void {
+  const cur = liveLook.value;
+  const value = e ? (e.target as HTMLInputElement).value : null;
+  if (cur.textColor[tier] === value) return;
+  void patchLiveAppearance({ ...cur, textColor: { ...cur.textColor, [tier]: value } });
+}
+
+function setLiveCardColor(e: Event): void {
+  const cur = liveLook.value;
+  const value = (e.target as HTMLInputElement).value;
+  if (cur.cardColor === value) return;
+  void patchLiveAppearance({ ...cur, cardColor: value });
+}
+
+function setLiveCardOpacity(e: Event): void {
+  const v = Number((e.target as HTMLInputElement).value) / 100;
+  if (!Number.isFinite(v)) return;
+  const cur = liveLook.value;
+  if (cur.cardOpacity === v) return;
+  void patchLiveAppearance({ ...cur, cardOpacity: v });
+}
+
+/** 盟约间隔：滑杆整数 px（0–20），行距与列距共用；输入事件即生效。 */
+function setLiveBondGap(e: Event): void {
+  const v = Number((e.target as HTMLInputElement).value);
+  if (!Number.isFinite(v)) return;
+  const cur = liveLook.value;
+  if (cur.bondGap === v) return;
+  void patchLiveAppearance({ ...cur, bondGap: v });
+}
+
+function setLiveCardStyle(style: LiveCardStyle): void {
+  if (liveLook.value.cardStyle === style) return;
+  void patchLiveAppearance({ ...liveLook.value, cardStyle: style });
+}
+
+function resetLiveAppearance(): void {
+  void patchLiveAppearance(LIVE_APPEARANCE_DEFAULT);
 }
 
 /**
@@ -2864,6 +3084,10 @@ const hotkeys = computed(() => ({
 
 /** 正在录哪一条（`null` = 没在录）。录制时全局 `keydown` 被接管，Esc 取消 */
 const hotkeyCapturing = ref<"toggle" | "shot" | null>(null);
+/** 退出确认卡一开就停掉热键录制：Esc 归确认卡（ADR-0235） */
+watch(exitConfirmOpen, (open) => {
+  if (open) hotkeyCapturing.value = null;
+});
 /** 两条热键此刻登记上了没有（`false` = 被别的程序占着） */
 const hotkeyStatus = ref<{ toggle: boolean; shot: boolean } | null>(null);
 
@@ -5116,7 +5340,13 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
 <template>
   <!-- 两个记录板家族窗口共用这一个根（ADR-0091）：`live` = 实况窗（固定 360 宽、高度跟内容、
        背景透明），`info` = 信息窗（普通可缩放、内容滚动）。 -->
-  <div ref="rootEl" class="hud" :class="{ live: IS_LIVE, info: !IS_LIVE }">
+  <div
+    ref="rootEl"
+    class="hud"
+    :class="{ live: IS_LIVE, info: !IS_LIVE }"
+    :style="liveLookStyle"
+    v-bind="liveLookAttrs"
+  >
     <!-- 实况窗**没有标题栏**（用户 2026-12-06 两轮：先「标题栏不要了」，再「直接用第一张卡的
          标题栏代替」）。无边框窗口总得有个东西能拖，于是**首卡块头兼任拖动柄**（见下面
          `.st-bh.is-drag`），顶上那条 8px 透明带已删。 -->
@@ -7195,6 +7425,143 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
           <button class="set-x" title="收起" @click="settingsOpen = false">✕</button>
         </header>
         <div class="set-group">
+          <div class="set-group-head">
+            <p class="set-group-h">实况窗外观</p>
+            <button class="set-reset" title="恢复实况窗外观默认值" @click="resetLiveAppearance">
+              恢复默认
+            </button>
+          </div>
+          <div class="set-font-head">
+            <span>字体分级</span>
+            <span>字号</span>
+            <span>文字透明度</span>
+            <span>颜色</span>
+          </div>
+          <div v-for="t in liveFontRows" :key="t.id" class="set-font-row">
+            <span class="set-font-tier">
+              <b>{{ t.label }}</b>
+              <small>{{ t.range }}</small>
+            </span>
+            <div class="set-font-ctl">
+              <input
+                class="set-range"
+                type="range"
+                :min="LIVE_FONT_SCALE_MIN * 100"
+                :max="LIVE_FONT_SCALE_MAX * 100"
+                step="1"
+                :value="t.scale"
+                :title="`${t.label}字号倍率`"
+                @input="setLiveFontScale(t.id, $event)"
+              />
+              <span class="set-font-val">{{ t.scale }}%</span>
+            </div>
+            <div class="set-font-ctl">
+              <input
+                class="set-range"
+                type="range"
+                min="0"
+                max="100"
+                step="1"
+                :value="t.opacity"
+                :title="`${t.label}文字透明度`"
+                @input="setLiveTextOpacity(t.id, $event)"
+              />
+              <span class="set-font-val">{{ t.opacity }}%</span>
+            </div>
+            <span class="set-font-color">
+              <label
+                class="set-font-pick"
+                :title="t.colorTitle"
+              >
+                <input
+                  class="set-color-input"
+                  type="color"
+                  :value="t.colorPick"
+                  @input="setLiveTextColor(t.id, $event)"
+                  @change="setLiveTextColor(t.id, $event)"
+                />
+                <span
+                  class="set-font-swatch"
+                  :style="t.colorStyle"
+                />
+              </label>
+              <button
+                v-if="t.color"
+                class="set-font-orig"
+                title="恢复原配色"
+                @click="setLiveTextColor(t.id, null)"
+              >
+                ↺
+              </button>
+            </span>
+          </div>
+          <div class="set-hr" />
+          <p class="set-sub-h">卡片</p>
+          <div class="set-row">
+            <span class="set-k">卡片底色</span>
+            <span class="grow" />
+            <label class="set-color" :class="{ off: !liveLookUsesCardFill }">
+              <input
+                class="set-color-input"
+                type="color"
+                :value="liveLook.cardColor"
+                :disabled="!liveLookUsesCardFill"
+                title="卡片底色"
+                @input="setLiveCardColor"
+                @change="setLiveCardColor"
+              />
+              <span class="set-color-chip" :style="{ background: liveLook.cardColor }" />
+              <span class="set-color-hex">{{ liveLook.cardColor.toUpperCase() }}</span>
+            </label>
+          </div>
+          <div class="set-row">
+            <span class="set-k">底色不透明度</span>
+            <input
+              class="set-range"
+              type="range"
+              min="0"
+              max="100"
+              step="1"
+              :value="Math.round(liveLook.cardOpacity * 100)"
+              :disabled="!liveLookUsesCardFill"
+              title="卡片底色不透明度"
+              @input="setLiveCardOpacity"
+            />
+            <b class="set-v">{{ Math.round(liveLook.cardOpacity * 100) }}%</b>
+          </div>
+          <div class="set-row">
+            <span class="set-k">卡片显示方式</span>
+            <span class="grow" />
+            <span class="set-seg">
+              <button
+                v-for="s in LIVE_CARD_STYLES"
+                :key="s.id"
+                class="set-seg-btn"
+                :class="{ on: liveLook.cardStyle === s.id }"
+                :aria-pressed="liveLook.cardStyle === s.id"
+                @click="setLiveCardStyle(s.id)"
+              >
+                {{ s.label }}
+              </button>
+            </span>
+          </div>
+          <p class="set-sub-h">盟约</p>
+          <div class="set-row">
+            <span class="set-k">盟约间隔</span>
+            <input
+              class="set-range"
+              type="range"
+              :min="LIVE_BOND_GAP_MIN"
+              :max="LIVE_BOND_GAP_MAX"
+              step="1"
+              :value="liveLook.bondGap"
+              title="盟约图标的横向 / 纵向间隔"
+              @input="setLiveBondGap"
+            />
+            <b class="set-v">{{ Math.round(liveLook.bondGap) }}px</b>
+          </div>
+        </div>
+        <div class="set-group">
           <p class="set-group-h">实况窗卡片</p>
           <div class="set-row">
             <span class="set-k">卡片宽度</span>
@@ -7206,6 +7573,7 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
               step="10"
               :value="liveWidthSetting"
               title="实况窗的窗口宽度，卡片随窗口铺满"
+              @input="setLiveWidth"
               @change="setLiveWidth"
             />
             <b class="set-v">{{ liveWidthSetting }}px</b>
@@ -7231,6 +7599,34 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
               />
               默认折叠
             </label>
+          </div>
+        </div>
+
+        <div class="set-group">
+          <p class="set-group-h">信息窗</p>
+          <div class="set-row">
+            <span class="set-k">退出按钮</span>
+            <span class="grow" />
+            <span class="set-seg">
+              <button
+                class="set-seg-btn"
+                :class="{ on: infoExitConfirm }"
+                :aria-pressed="infoExitConfirm"
+                title="点退出按钮后再确认一次才退出 HUD"
+                @click="setInfoExitConfirm(true)"
+              >
+                二次确认
+              </button>
+              <button
+                class="set-seg-btn"
+                :class="{ on: !infoExitConfirm }"
+                :aria-pressed="!infoExitConfirm"
+                title="点退出按钮直接退出 HUD"
+                @click="setInfoExitConfirm(false)"
+              >
+                直接退出
+              </button>
+            </span>
           </div>
         </div>
 
@@ -7350,6 +7746,18 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
             数据包 {{ dataVersion }}<template v-if="seasonMismatch"> · 这一局 {{ seasonSeen || "?" }}</template>
           </span>
         </p>
+      </div>
+    </div>
+
+    <!-- 信息窗退出按钮的二次确认（ADR-0235）：默认点 ✕ 只开这张卡，卡里的「退出」才真的 close_hud。
+         盖住整窗（含应用栏），z-index 50 高过设置浮窗 46；取消 / 点卡外 / Esc 都只收卡。 -->
+    <div v-if="exitConfirmOpen" class="exit-mask" @click.self="cancelExitHud">
+      <div class="exit-card" role="alertdialog" aria-modal="true" aria-label="退出确认">
+        <p class="exit-title">退出 HUD？</p>
+        <div class="exit-actions">
+          <button class="exit-btn" autofocus @click="cancelExitHud">取消</button>
+          <button class="exit-btn danger" @click="confirmExitHud">确认退出</button>
+        </div>
       </div>
     </div>
   </div>
@@ -10719,6 +11127,16 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
   font-size: 11px;
   letter-spacing: 0.06em;
 }
+.set-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 8px 0 2px;
+}
+.set-group-head .set-group-h {
+  margin: 0;
+}
 .set-row {
   display: flex;
   align-items: center;
@@ -10780,6 +11198,32 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
 .set-tgl input:disabled {
   cursor: default;
   opacity: 0.45;
+}
+/* 设置里的两档分段（信息窗退出按钮，ADR-0235）：选中的一档冷蓝描边 */
+.set-seg {
+  flex: none;
+  display: inline-flex;
+  gap: 2px;
+}
+.set-seg-btn {
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--ia-line-2);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ia-text-3);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.set-seg-btn:hover {
+  border-color: var(--ia-line-3);
+  color: var(--ia-text-2);
+}
+.set-seg-btn.on {
+  border-color: var(--ia-accent-dim);
+  background: rgba(159, 180, 204, 0.14);
+  color: var(--ia-text);
 }
 /* 「被占用」：那条热键没登记上（别的程序占着同一个组合）—— 只写状态，不写怎么办 */
 .set-warn {
@@ -10873,6 +11317,58 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
   color: var(--ia-text-4);
   font-size: 10.5px;
   line-height: 1.4;
+}
+/* 信息窗退出按钮的二次确认卡（ADR-0235）：盖住整窗，取消在左、红色退出在右 */
+.exit-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(6, 8, 10, 0.62);
+}
+.exit-card {
+  width: min(260px, 100%);
+  padding: 14px;
+  border: 1px solid var(--ia-line-3);
+  border-radius: 10px;
+  background: var(--ia-bg-1);
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.55);
+  color: var(--ia-text);
+}
+.exit-title {
+  margin: 0 0 12px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.exit-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.exit-btn {
+  height: 26px;
+  padding: 0 14px;
+  border: 1px solid var(--ia-line-2);
+  border-radius: 6px;
+  background: var(--ia-raise);
+  color: var(--ia-text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.exit-btn:hover {
+  border-color: var(--ia-line-3);
+}
+.exit-btn.danger {
+  border-color: #7a3630;
+  background: #b23a2b;
+  color: #fff;
+}
+.exit-btn.danger:hover {
+  background: #c42b1c;
 }
 .ia-dim {
   color: var(--ia-text-4);
@@ -11232,5 +11728,411 @@ defineExpose({ lcGetLiveFolds, lcSetLiveFold });
 }
 .hud.info .chess-dex :deep(.cd-mask.sheet .cd-card) {
   padding: 12px 12px 24px;
+}
+
+/* ══════════════════════════════════════════════════════════════════════════
+   实况窗外观设置（ADR-0236）—— 设置浮窗里的「实况窗外观」组
+   ══════════════════════════════════════════════════════════════════════════ */
+.set-font-head,
+.set-font-row {
+  display: grid;
+  grid-template-columns: 94px minmax(0, 1fr) minmax(0, 1fr) 36px;
+  gap: 6px;
+  align-items: center;
+}
+.set-font-head {
+  padding: 4px 0 2px;
+  color: var(--ia-text-4);
+  font-size: 10px;
+  letter-spacing: 0.02em;
+}
+.set-font-head span:nth-child(n + 2) {
+  text-align: right;
+  padding-right: 2px;
+}
+.set-font-row {
+  min-height: 31px;
+  border-top: 1px solid var(--ia-line);
+}
+.set-font-tier {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  line-height: 1.2;
+}
+.set-font-tier b {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ia-text);
+  letter-spacing: 0.02em;
+}
+.set-font-tier small {
+  font-size: 9.5px;
+  color: var(--ia-text-4);
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+.set-font-ctl {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.set-font-ctl .set-range {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: auto;
+}
+.set-font-val {
+  flex: none;
+  width: 30px;
+  text-align: right;
+  color: var(--ia-text-2);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.set-font-color {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  min-width: 0;
+  height: 22px;
+}
+.set-font-pick {
+  position: relative;
+  flex: none;
+  display: block;
+  width: 20px;
+  height: 20px;
+  overflow: hidden;
+  border: 1px solid var(--ia-line-2);
+  border-radius: 5px;
+  background: var(--ia-raise);
+  cursor: pointer;
+}
+.set-font-pick:hover {
+  border-color: var(--ia-accent-dim);
+}
+.set-font-swatch {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.set-font-orig {
+  flex: none;
+  width: 14px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ia-text-3);
+  font: inherit;
+  font-size: 11px;
+  line-height: 20px;
+  cursor: pointer;
+}
+.set-font-orig:hover {
+  color: var(--ia-text);
+}
+.set-hr {
+  height: 1px;
+  margin: 8px 0 3px;
+  background: var(--ia-line);
+}
+.set-sub-h {
+  margin: 6px 0 2px;
+  color: var(--ia-text-3);
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+}
+.set-color {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 6px 0 4px;
+  border: 1px solid var(--ia-line-2);
+  border-radius: 6px;
+  background: var(--ia-raise);
+  color: var(--ia-text-2);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.set-color-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.set-color.off {
+  opacity: 0.45;
+  cursor: default;
+}
+.set-color.off .set-color-input {
+  cursor: default;
+}
+.set-color-chip {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.35);
+}
+.set-color-hex {
+  letter-spacing: 0.03em;
+}
+.set-range:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.set-reset {
+  margin-left: auto;
+  padding: 2px 0 0;
+  border: 0;
+  background: transparent;
+  color: var(--ia-text-4);
+  font: inherit;
+  font-size: 10px;
+  cursor: pointer;
+}
+.set-reset:hover {
+  color: var(--ia-text-2);
+}
+
+/* ══════════════════════════════════════════════════════════════════════════
+   实况窗外观（ADR-0236）—— 只在桌面实况窗根节点带 [data-lv-style] 时命中。
+
+   字体：四级各自 `--lv-fs-*`（倍率）与 `--lv-op-*`（百分比）。文字透明度用
+   -webkit-text-fill-color + color-mix 改字形填充的 alpha，不改 color（状态色）。
+   卡片：底色由 JS 算好的 `--lv-card-bg` 给外层信息块；显示方式 / 密度是根节点
+   的 data 属性。OBS（无 data-lv-style）完全不走这些规则。
+   ══════════════════════════════════════════════════════════════════════════ */
+
+/* 标题：块头 b / 右端统计 i、分段按钮、盟约分组名、输出小标题、悬赏分段名 */
+.hud.live[data-lv-style] .st-bh b,
+.hud.live[data-lv-style] .st-bh i {
+  font-size: calc(9px * var(--lv-fs-title));
+}
+.hud.live[data-lv-style] .st-bh b,
+.hud.live[data-lv-style] .st-bh i,
+.hud.live[data-lv-style] .st-seg-btn,
+.hud.live[data-lv-style] .bond-title,
+.hud.live[data-lv-style] .bd-sub,
+.hud.live[data-lv-style] .bounty-group {
+  -webkit-text-fill-color: color-mix(in srgb, var(--lv-fg-title, currentColor) var(--lv-op-title), transparent);
+}
+.hud.live[data-lv-style] .st-seg-btn {
+  font-size: calc(8.5px * var(--lv-fs-title));
+}
+.hud.live[data-lv-style] .bond-title {
+  font-size: calc(10px * var(--lv-fs-title));
+}
+.hud.live[data-lv-style] .bd-sub {
+  font-size: calc(9px * var(--lv-fs-title));
+}
+.hud.live[data-lv-style] .bounty-group {
+  font-size: calc(9.5px * var(--lv-fs-title));
+}
+
+/* 主数值：出现回合计数、×N、四维值、输出伤害、悬赏字形、空首领问号 */
+.hud.live[data-lv-style] .count-num {
+  font-size: calc(12.5px * var(--lv-fs-main));
+}
+.hud.live[data-lv-style] .st-count {
+  font-size: calc(12px * var(--lv-fs-main));
+}
+.hud.live[data-lv-style] .st-stat .v {
+  font-size: calc(10px * var(--lv-fs-main));
+}
+.hud.live[data-lv-style] .bd-dmg {
+  font-size: calc(10.5px * var(--lv-fs-main));
+}
+.hud.live[data-lv-style] .bounty-glyph {
+  font-size: calc(13px * var(--lv-fs-main));
+}
+.hud.live[data-lv-style] .st-boss-none {
+  font-size: calc(14px * var(--lv-fs-main));
+}
+.hud.live[data-lv-style] .count-num,
+.hud.live[data-lv-style] .st-count,
+.hud.live[data-lv-style] .st-stat .v,
+.hud.live[data-lv-style] .bd-dmg,
+.hud.live[data-lv-style] .bounty-glyph,
+.hud.live[data-lv-style] .st-boss-none {
+  -webkit-text-fill-color: color-mix(in srgb, var(--lv-fg-main, currentColor) var(--lv-op-main), transparent);
+}
+
+/* 正文：名称、列表行、空态 */
+.hud.live[data-lv-style] .st-name {
+  font-size: calc(10px * var(--lv-fs-body));
+}
+.hud.live[data-lv-style] .st-boss-name {
+  font-size: calc(11px * var(--lv-fs-body));
+}
+.hud.live[data-lv-style] .count-name {
+  font-size: calc(9.5px * var(--lv-fs-body));
+}
+.hud.live[data-lv-style] .bd-row {
+  font-size: calc(10.5px * var(--lv-fs-body));
+}
+.hud.live[data-lv-style] .bounty-pick {
+  font-size: calc(9.5px * var(--lv-fs-body));
+}
+.hud.live[data-lv-style] .hud-empty,
+.hud.live[data-lv-style] .hud-loading,
+.hud.live[data-lv-style] .hud-error {
+  font-size: calc(11px * var(--lv-fs-body));
+}
+.hud.live[data-lv-style] .st-name,
+.hud.live[data-lv-style] .st-boss-name,
+.hud.live[data-lv-style] .count-name,
+.hud.live[data-lv-style] .bd-name,
+.hud.live[data-lv-style] .bounty-pick,
+.hud.live[data-lv-style] .hud-empty,
+.hud.live[data-lv-style] .hud-loading,
+.hud.live[data-lv-style] .hud-error {
+  -webkit-text-fill-color: color-mix(in srgb, var(--lv-fg-body, currentColor) var(--lv-op-body), transparent);
+}
+
+/* 辅助小字：属性标签、攻击性、百分比、分母、覆盖 / 路线、盟约名、头像首字 */
+.hud.live[data-lv-style] .count-num s {
+  font-size: calc(9px * var(--lv-fs-aux));
+}
+.hud.live[data-lv-style] .st-boss-meta {
+  font-size: calc(9px * var(--lv-fs-aux));
+}
+.hud.live[data-lv-style] .st-meta {
+  font-size: calc(8px * var(--lv-fs-aux));
+}
+.hud.live[data-lv-style] .st-ov {
+  font-size: calc(8px * var(--lv-fs-aux));
+}
+.hud.live[data-lv-style] .st-count-diff {
+  font-size: calc(9px * var(--lv-fs-aux));
+}
+.hud.live[data-lv-style] .st-stat .k {
+  font-size: calc(8.5px * var(--lv-fs-aux));
+}
+.hud.live[data-lv-style] .st-route {
+  font-size: calc(8.5px * var(--lv-fs-aux));
+}
+.hud.live[data-lv-style] .bd-rank {
+  font-size: calc(9px * var(--lv-fs-aux));
+}
+.hud.live[data-lv-style] .bd-pct {
+  font-size: calc(9.5px * var(--lv-fs-aux));
+}
+.hud.live[data-lv-style] .bd-name em {
+  font-size: calc(8.5px * var(--lv-fs-aux));
+}
+.hud.live[data-lv-style] .bd-face {
+  font-size: calc(9px * var(--lv-fs-aux));
+}
+.hud.live[data-lv-style] .bond {
+  font-size: calc(8px * var(--lv-fs-aux));
+}
+.hud.live[data-lv-style] .bounty-picks-h {
+  font-size: calc(9.5px * var(--lv-fs-aux));
+}
+.hud.live[data-lv-style] .count-num s,
+.hud.live[data-lv-style] .st-boss-meta,
+.hud.live[data-lv-style] .st-meta,
+.hud.live[data-lv-style] .st-ov,
+.hud.live[data-lv-style] .st-count-diff,
+.hud.live[data-lv-style] .st-stat .k,
+.hud.live[data-lv-style] .st-route,
+.hud.live[data-lv-style] .bd-rank,
+.hud.live[data-lv-style] .bd-pct,
+.hud.live[data-lv-style] .bd-name em,
+.hud.live[data-lv-style] .bd-face,
+.hud.live[data-lv-style] .bond,
+.hud.live[data-lv-style] .bounty-picks-h {
+  -webkit-text-fill-color: color-mix(in srgb, var(--lv-fg-aux, currentColor) var(--lv-op-aux), transparent);
+}
+
+/* 大字号时自动让路：默认 100% 时列数与现行版式一致（最多两列 / 四列），
+   倍率变大后列宽下限超过一半（或四分之一）时自动退成一列，不把文字挤在一起。 */
+.hud.live[data-lv-style] .st-bh {
+  flex-wrap: wrap;
+}
+.hud.live[data-lv-style] .st-cards,
+.hud.live[data-lv-style] .bounty-grid {
+  grid-template-columns: repeat(
+    auto-fit,
+    minmax(max(calc(50% - 2.5px), calc(110px * var(--lv-fs-body))), 1fr)
+  );
+}
+.hud.live[data-lv-style] .bond-items {
+  /* 固定格宽 + 固定可调间隔：一行放得下几个放几个，放不下就换行；末行左对齐留空 */
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  justify-content: flex-start;
+  gap: var(--lv-bond-gap, 3px);
+}
+.hud.live[data-lv-style] .bond {
+  flex: 0 0 calc(32px * var(--lv-fs-aux, 1));
+  width: calc(32px * var(--lv-fs-aux, 1));
+  min-width: 0;
+}
+.hud.live[data-lv-style] .st-stats {
+  grid-template-columns: repeat(
+    auto-fit,
+    minmax(max(calc(50% - 3px), calc(46px * var(--lv-fs-main))), 1fr)
+  );
+}
+.hud.live[data-lv-style] .st-boss-stats {
+  grid-template-columns: repeat(
+    auto-fit,
+    minmax(max(calc(25% - 4.5px), calc(48px * var(--lv-fs-main))), 1fr)
+  );
+}
+.hud.live[data-lv-style] .st-bosses.two .st-boss-stats {
+  grid-template-columns: repeat(
+    auto-fit,
+    minmax(max(calc(50% - 3px), calc(46px * var(--lv-fs-main))), 1fr)
+  );
+}
+
+/* 卡片显示方式：薄底 = 自选底色（--lv-card-bg），外层信息块统一用它；
+   线框 = 各层卡片去底色、留描边（外层提亮一档）；无底 = 底色与卡片描边都透明。
+   内嵌小卡 / 状态色 / 分隔线不动。 */
+.hud.live[data-lv-style="filled"] .st-block,
+.hud.live[data-lv-style="filled"] .hud-bonds,
+.hud.live[data-lv-style="filled"] .hud-bounty {
+  background: var(--lv-card-bg);
+}
+.hud.live[data-lv-style="outline"] .st-block,
+.hud.live[data-lv-style="outline"] .hud-bonds,
+.hud.live[data-lv-style="outline"] .hud-bounty,
+.hud.live[data-lv-style="outline"] .st-card,
+.hud.live[data-lv-style="outline"] .st-boss,
+.hud.live[data-lv-style="outline"] .bounty-card {
+  background: transparent;
+}
+.hud.live[data-lv-style="outline"] .st-block,
+.hud.live[data-lv-style="outline"] .hud-bonds,
+.hud.live[data-lv-style="outline"] .hud-bounty {
+  border-color: rgba(234, 230, 218, 0.42);
+}
+.hud.live[data-lv-style="bare"] .st-block,
+.hud.live[data-lv-style="bare"] .hud-bonds,
+.hud.live[data-lv-style="bare"] .hud-bounty,
+.hud.live[data-lv-style="bare"] .st-card,
+.hud.live[data-lv-style="bare"] .st-boss,
+.hud.live[data-lv-style="bare"] .bounty-card {
+  background: transparent;
+  border-color: transparent;
 }
 </style>

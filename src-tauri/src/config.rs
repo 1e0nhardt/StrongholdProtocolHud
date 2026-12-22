@@ -57,9 +57,16 @@ pub struct Config {
     // 形状由前端 `src/types.ts` 的 `hotkeys` 拥有；写入口是 `hud_set_hotkeys`
     // （落盘 + 叫醒热键线程重新登记 + 广播 `hotkey-state`），见 docs/adr/0144。
     pub hotkeys: Value,
+    // 卫戍协议 HUD · 实况窗外观（ADR-0236）：四级字号 / 文字透明度 + 卡片底色 / 不透明度 /
+    // 显示方式 / 密度。形状由前端 `src/liveAppearance.ts` 拥有；写入口是补丁命令
+    // `save_live_appearance`（落盘 + 广播 `live-appearance`）。缺省 Null = 默认观感。
+    pub live_appearance: Value,
     // 卫戍协议 HUD · 记录页「我方输出」用哪一档（ADR-0204 §17）：
     // `false`（默认）= 对领袖（上行 `341` 逐击）；`true` = 客户端统计的总输出（含小怪）。
     pub record_output_total: bool,
+    // 卫戍协议 HUD · 信息窗退出按钮的默认行为（ADR-0235）：
+    // `true`（默认）= 点 ✕ 先弹二次确认卡；`false` = 直接退出进程。
+    pub info_exit_confirm: bool,
     // 卫戍协议 HUD · OBS 浏览器源（ADR-0226）：只监听 127.0.0.1 的只读直播源。
     // 默认关闭；端口 17310。写入口是补丁命令 `obs_set`（落盘 + 立即启停）。
     pub obs_enabled: bool,
@@ -108,7 +115,9 @@ impl Default for Config {
             live_width: Value::Null,
             live_cards: Value::Null,
             hotkeys: Value::Null,
+            live_appearance: Value::Null,
             record_output_total: false,
+            info_exit_confirm: true,
             obs_enabled: false,
             obs_port: OBS_PORT_DEFAULT,
         }
@@ -130,5 +139,32 @@ impl Config {
         }
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         std::fs::write(path, text).map_err(|e| format!("cannot write config: {}", e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    /// 退出确认缺省为真；旧配置 / 空对象不因缺这一格落成「直接退出」（ADR-0235）。
+    #[test]
+    fn info_exit_confirm_defaults_to_true() {
+        assert!(Config::default().info_exit_confirm);
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert!(old.info_exit_confirm);
+        let off: Config = serde_json::from_str(r#"{"infoExitConfirm":false}"#).unwrap();
+        assert!(!off.info_exit_confirm);
+    }
+
+    /// 实况窗外观缺省为 Null（前端归一化为默认 = 现状）；写进去的形状原样往返（ADR-0236）。
+    #[test]
+    fn live_appearance_defaults_to_null_and_roundtrips() {
+        assert!(Config::default().live_appearance.is_null());
+        let c: Config =
+            serde_json::from_str(r#"{"liveAppearance":{"cardStyle":"outline"}}"#).unwrap();
+        assert_eq!(
+            c.live_appearance.get("cardStyle").and_then(|v| v.as_str()),
+            Some("outline")
+        );
     }
 }

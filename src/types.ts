@@ -1,4 +1,5 @@
 import type { HudRun } from "./hudModel";
+import type { LiveAppearance } from "./liveAppearance";
 
 /**
  * 卫戍 HUD 自己的配置形状（独立 app 之后它只关心这一局与自己的窗口）。
@@ -64,6 +65,12 @@ export interface Config {
    */
   liveCards?: Record<string, LiveCardPref> | null;
   /**
+   * 实况窗外观（ADR-0236 / 0237）：四级字号 / 文字透明度 / 文字颜色 + 卡片底色 /
+   * 不透明度 / 显示方式 / 密度。缺省 / null = 全部用默认（即现状）；写入口是补丁命令
+   * `save_live_appearance`。
+   */
+  liveAppearance?: LiveAppearance | null;
+  /**
    * 全局热键（ADR-0144）：`toggle` = 显示 / 隐藏信息窗，`shot` = 截图。
    * 缺省 `Ctrl+Alt+H` / `Ctrl+Alt+S`；写入口是 `hud_set_hotkeys`（落盘 + 重登记 + 广播）。
    */
@@ -80,6 +87,11 @@ export interface Config {
    * `false` / 缺省 = **对领袖**（上行 `341` 逐击，默认）；`true` = 客户端统计的总输出（含小怪）。
    */
   recordOutputTotal?: boolean;
+  /**
+   * 信息窗退出按钮的默认行为（ADR-0235）：
+   * `true` / 缺省 / 缺失 = **二次确认**（点 ✕ 先弹确认卡）；只有显式 `false` = 直接退出。
+   */
+  infoExitConfirm?: boolean;
   /**
    * OBS 浏览器源（ADR-0226）：默认关闭；端口缺省 17310。
    * 写入口是补丁命令 `obs_set`（Rust 落盘 + 立即启停），整份 `save_config` 不会改它。

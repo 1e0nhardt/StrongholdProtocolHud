@@ -48,6 +48,8 @@ const liveRoundsKernel = await import(new URL("../src/liveRounds.ts", import.met
 const hudStatusKernel = await import(new URL("../src/hudStatus.ts", import.meta.url).href);
 // OBS 浏览器源的趣味数据纯内核（ADR-0226）
 const obsFunKernel = await import(new URL("../src/obsFun.ts", import.meta.url).href);
+// 实况窗外观的默认值 / 归一化 / CSS 变量（ADR-0236）
+const liveAppearanceKernel = await import(new URL("../src/liveAppearance.ts", import.meta.url).href);
 
 // ── 1. 窗口：实况窗 + 信息窗 + 覆盖层（ADR-0091）──
 const conf = JSON.parse(read("src-tauri", "tauri.conf.json"));
@@ -417,6 +419,269 @@ check(
       /player_chess_tiers,/.test(lib) &&
       /invoke<Record<string, number>>\("player_chess_tiers"\)/.test(read("src", "api.ts")) &&
       /ADR-0172/.test(read("docs/adr", "0172-chess-bonus-from-player-box.md")),
+  );
+}
+
+// ── 设置页：信息窗退出按钮默认要二次确认（ADR-0235）──
+{
+  const cfgRs = read("src-tauri", "src", "config.rs");
+  const types = read("src", "types.ts");
+  const store = read("src", "configStore.ts");
+  const adr = read("docs/adr", "0235-info-window-exit-confirm.md");
+  check(
+    "配置：infoExitConfirm 前后端同形、缺省为 true = 二次确认（ADR-0235）",
+    /pub info_exit_confirm: bool,/.test(cfgRs) &&
+      /info_exit_confirm: true,/.test(cfgRs) &&
+      /fn info_exit_confirm_defaults_to_true\(\)/.test(cfgRs) &&
+      /infoExitConfirm\?: boolean;/.test(types) &&
+      /infoExitConfirm: true,/.test(store) &&
+      /ADR-0235/.test(adr),
+  );
+  check(
+    "设置页「信息窗 · 退出按钮」两档（二次确认 / 直接退出），默认选二次确认（ADR-0235）",
+    /<p class="set-group-h">信息窗<\/p>[\s\S]{0,1200}?class="set-seg"[\s\S]{0,1000}?二次确认[\s\S]{0,700}?直接退出/.test(
+      hudSrc,
+    ) &&
+      /:class="\{ on: infoExitConfirm \}"/.test(hudSrc) &&
+      /:class="\{ on: !infoExitConfirm \}"/.test(hudSrc) &&
+      /@click="setInfoExitConfirm\(true\)"/.test(hudSrc) &&
+      /@click="setInfoExitConfirm\(false\)"/.test(hudSrc) &&
+      /const infoExitConfirm = computed\(\(\) => config\.infoExitConfirm !== false\);/.test(hudSrc) &&
+      /function setInfoExitConfirm\(confirm: boolean\): void \{/.test(hudSrc) &&
+      /void saveConfig\(\);/.test(hudSrc),
+  );
+  check(
+    "信息窗 ✕：默认先弹确认卡（取消 / 退出；点卡外 / Esc 取消），确认后才调 close_hud（ADR-0235）",
+    /function closeHud\(\): void \{\s*\n\s*if \(infoExitConfirm\.value\) \{\s*\n\s*exitConfirmOpen\.value = true;/.test(
+      hudSrc,
+    ) &&
+      /function confirmExitHud\(\): void \{\s*\n\s*exitConfirmOpen\.value = false;\s*\n\s*void api\.closeHud\(\);/.test(
+        hudSrc,
+      ) &&
+      /function cancelExitHud\(\): void \{\s*\n\s*exitConfirmOpen\.value = false;/.test(hudSrc) &&
+      /v-if="exitConfirmOpen" class="exit-mask" @click\.self="cancelExitHud"/.test(hudSrc) &&
+      /role="alertdialog" aria-modal="true" aria-label="退出确认"/.test(hudSrc) &&
+      /<button class="exit-btn" autofocus @click="cancelExitHud">取消<\/button>/.test(hudSrc) &&
+      /<button class="exit-btn danger" @click="confirmExitHud">确认退出<\/button>/.test(hudSrc) &&
+      /if \(!exitConfirmOpen\.value \|\| e\.key !== "Escape"\) return;/.test(hudSrc) &&
+      /watch\(exitConfirmOpen, \(open\) => \{\s*\n\s*if \(open\) hotkeyCapturing\.value = null;/.test(hudSrc) &&
+      /\.exit-mask \{[\s\S]{0,200}?z-index: 50;/.test(hudSrc),
+  );
+}
+
+// ── 实况窗外观：四级字体字号 / 文字透明度 + 卡片外观（ADR-0236）──
+{
+  const la = liveAppearanceKernel;
+  const tiers = ["title", "main", "body", "aux"];
+  const d = la.normalizeLiveAppearance(null);
+  check(
+    "实况窗外观默认值 = 现状：四级字号 / 文字 100%、文字颜色原配色，#0a0b0d 62%，薄底，盟约间隔 3px；没有信息密度（ADR-0236 / 0237 / 0238 / 0239）",
+    JSON.stringify(la.LIVE_FONT_TIERS.map((t) => t.id)) === JSON.stringify(tiers) &&
+      tiers.every(
+        (t) => d.fontScale[t] === 1 && d.textOpacity[t] === 1 && d.textColor[t] === null,
+      ) &&
+      d.cardColor === "#0a0b0d" &&
+      d.cardOpacity === 0.62 &&
+      d.cardStyle === "filled" &&
+      d.bondGap === 3 &&
+      la.LIVE_BOND_GAP_MIN === 0 &&
+      la.LIVE_BOND_GAP_MAX === 20 &&
+      !("density" in d) &&
+      !("LIVE_DENSITIES" in la) &&
+      la.LIVE_FONT_SCALE_MIN === 0.8 &&
+      la.LIVE_FONT_SCALE_MAX === 2,
+  );
+  const dirty = la.normalizeLiveAppearance({
+    fontScale: { title: 5, main: 0.1, body: "x" },
+    textOpacity: { aux: -1, body: 2 },
+    textColor: { title: "#ABC", main: "not-a-color", aux: "#123456" },
+    cardColor: "#ABC",
+    cardOpacity: 99,
+    cardStyle: "weird",
+    bondGap: 99,
+    density: "weird",
+  });
+  check(
+    "实况窗外观归一化：缺省回落默认、字号夹到 0.8–2、透明度夹到 0–1、文字颜色合法 hex 保留 / 坏值回原配色",
+    dirty.fontScale.title === 2 &&
+      dirty.fontScale.main === 0.8 &&
+      dirty.fontScale.body === 1 &&
+      dirty.fontScale.aux === 1 &&
+      dirty.textOpacity.aux === 0 &&
+      dirty.textOpacity.body === 1 &&
+      dirty.textOpacity.title === 1 &&
+      dirty.textColor.title === "#aabbcc" &&
+      dirty.textColor.main === null &&
+      dirty.textColor.body === null &&
+      dirty.textColor.aux === "#123456" &&
+      dirty.cardColor === "#aabbcc" &&
+      dirty.cardOpacity === 1 &&
+      dirty.cardStyle === "filled" &&
+      dirty.bondGap === 20 &&
+      la.normalizeLiveAppearance({ bondGap: -5 }).bondGap === 0 &&
+      !("density" in dirty),
+  );
+  const vars = la.liveAppearanceCssVars(
+    la.normalizeLiveAppearance({
+      fontScale: { title: 2, main: 0.8 },
+      textOpacity: { title: 0.5 },
+      textColor: { title: "#123456" },
+      cardColor: "#123456",
+      cardOpacity: 0.5,
+      bondGap: 7,
+    }),
+  );
+  check(
+    "实况窗外观 CSS 变量：四级字号倍率 / 透明度百分比 / 文字颜色(null→currentColor) / rgba 底色 / 盟约间隔",
+    vars["--lv-fs-title"] === "2" &&
+      vars["--lv-fs-main"] === "0.8" &&
+      vars["--lv-fs-body"] === "1" &&
+      vars["--lv-fs-aux"] === "1" &&
+      vars["--lv-op-title"] === "50%" &&
+      vars["--lv-op-main"] === "100%" &&
+      vars["--lv-fg-title"] === "#123456" &&
+      vars["--lv-fg-main"] === "currentColor" &&
+      vars["--lv-fg-body"] === "currentColor" &&
+      vars["--lv-fg-aux"] === "currentColor" &&
+      vars["--lv-card-bg"] === "rgba(18, 52, 86, 0.5)" &&
+      vars["--lv-bond-gap"] === "7px",
+  );
+}
+
+{
+  const cfgRs = read("src-tauri", "src", "config.rs");
+  const lib = read("src-tauri", "src", "lib.rs");
+  const types = read("src", "types.ts");
+  const store = read("src", "configStore.ts");
+  const apiSrc = read("src", "api.ts");
+  const hudSrc2 = read("src", "components", "HudApp.vue");
+  const adr = read("docs/adr", "0236-live-appearance-settings.md");
+  const adr2 = read("docs/adr", "0237-live-text-color-and-live-preview.md");
+  const adr3 = read("docs/adr", "0238-live-bonds-six-columns-drop-density.md");
+  const adr4 = read("docs/adr", "0239-live-bonds-flex-gap.md");
+  const adr5 = read("docs/adr", "0240-settings-appearance-reset-to-heading.md");
+  check(
+    "实况窗外观配置与广播：liveAppearance / live_appearance、save_live_appearance、save_config keep（ADR-0236）",
+    /pub live_appearance: Value,/.test(cfgRs) &&
+      /live_appearance: Value::Null,/.test(cfgRs) &&
+      /let keep_live_appearance = cur\.live_appearance\.clone\(\);/.test(lib) &&
+      /cur\.live_appearance = keep_live_appearance;/.test(lib) &&
+      /fn save_live_appearance\(/.test(lib) &&
+      /cfg\.live_appearance = appearance\.clone\(\);/.test(lib) &&
+      /app\.emit\("live-appearance", appearance\)/.test(lib) &&
+      /save_live_appearance,/.test(lib) &&
+      /liveAppearance\?: LiveAppearance \| null;/.test(types) &&
+      /liveAppearance: null,/.test(store) &&
+      /saveLiveAppearance: \(appearance: LiveAppearance\) =>\s*\n\s*invoke<void>\("save_live_appearance", \{ appearance \}\)/.test(
+        apiSrc,
+      ) &&
+      /listen<LiveAppearance \| null>\("live-appearance"/.test(hudSrc2) &&
+      /if \(IS_LIVE && !IS_OBS\) config\.liveAppearance = e\.payload \?\? null;/.test(
+        hudSrc2,
+      ) &&
+      /ADR-0236/.test(adr),
+  );
+  check(
+    "实况窗外观设置页：四级字体 × 字号 / 文字透明度（80–200 / 0–100）/ 文字颜色 + 卡片底色 / 不透明度 / 样式 / 恢复默认；没有信息密度",
+    hudSrc2.indexOf('<p class="set-group-h">实况窗外观</p>') > 0 &&
+      hudSrc2.indexOf('<p class="set-group-h">实况窗外观</p>') <
+        hudSrc2.indexOf('<p class="set-group-h">实况窗卡片</p>') &&
+      /v-for="t in liveFontRows"/.test(hudSrc2) &&
+      /:min="LIVE_FONT_SCALE_MIN \* 100"/.test(hudSrc2) &&
+      /:max="LIVE_FONT_SCALE_MAX \* 100"/.test(hudSrc2) &&
+      /@input="setLiveFontScale\(t\.id, \$event\)"/.test(hudSrc2) &&
+      /@input="setLiveTextOpacity\(t\.id, \$event\)"/.test(hudSrc2) &&
+      /function setLiveFontScale\(tier: LiveFontTier, e: Event\): void/.test(hudSrc2) &&
+      /function setLiveTextOpacity\(tier: LiveFontTier, e: Event\): void/.test(hudSrc2) &&
+      /<span>颜色<\/span>/.test(hudSrc2) &&
+      /const liveFontRows = computed\(\(\) =>/.test(hudSrc2) &&
+      /v-if="t\.color"/.test(hudSrc2) &&
+      /@input="setLiveTextColor\(t\.id, \$event\)"/.test(hudSrc2) &&
+      /@click="setLiveTextColor\(t\.id, null\)"/.test(hudSrc2) &&
+      /function setLiveTextColor\(tier: LiveFontTier, e: Event \| null\): void/.test(hudSrc2) &&
+      /LIVE_FONT_COLOR_FALLBACK\[t\.id\]/.test(hudSrc2) &&
+      /type="color"/.test(hudSrc2) &&
+      /@input="setLiveCardColor"/.test(hudSrc2) &&
+      /@change="setLiveCardColor"/.test(hudSrc2) &&
+      /@input="setLiveCardOpacity"/.test(hudSrc2) &&
+      /<span class="set-k">盟约间隔<\/span>/.test(hudSrc2) &&
+      /:min="LIVE_BOND_GAP_MIN"/.test(hudSrc2) &&
+      /:max="LIVE_BOND_GAP_MAX"/.test(hudSrc2) &&
+      /@input="setLiveBondGap"/.test(hudSrc2) &&
+      /function setLiveBondGap\(e: Event\): void/.test(hudSrc2) &&
+      /@input="setLiveWidth"/.test(hudSrc2) &&
+      /v-for="s in LIVE_CARD_STYLES"/.test(hudSrc2) &&
+      /@click="setLiveCardStyle\(s\.id\)"/.test(hudSrc2) &&
+      !/信息密度/.test(hudSrc2) &&
+      !/LIVE_DENSITIES/.test(hudSrc2) &&
+      !/setLiveDensity/.test(hudSrc2) &&
+      /:disabled="!liveLookUsesCardFill"/.test(hudSrc2) &&
+      /@click="resetLiveAppearance"/.test(hudSrc2) &&
+      /function resetLiveAppearance\(\): void/.test(hudSrc2) &&
+      /ADR-0237/.test(adr2) &&
+      /ADR-0238/.test(adr3) &&
+      /ADR-0239/.test(adr4),
+  );
+  check(
+    "设置页：「恢复默认」按钮移到「实况窗外观」组头右侧，说明文本和组尾那一行都删掉（ADR-0240）",
+    /class="set-group-head">\s*<p class="set-group-h">实况窗外观<\/p>\s*<button class="set-reset"[^>]*@click="resetLiveAppearance">\s*恢复默认\s*<\/button>\s*<\/div>/.test(
+      hudSrc2,
+    ) &&
+      (hudSrc2.match(/class="set-reset"/g) ?? []).length === 1 &&
+      !/默认值 = 当前实况窗外观/.test(hudSrc2) &&
+      !/set-appearance-foot/.test(hudSrc2) &&
+      !/set-hint/.test(hudSrc2) &&
+      /\.set-group-head \{[\s\S]{0,180}?display: flex;[\s\S]{0,180}?align-items: center;[\s\S]{0,180}?justify-content: space-between;/.test(
+        hudSrc2,
+      ) &&
+      /\.set-group-head \.set-group-h \{[\s\S]{0,80}?margin: 0;/.test(hudSrc2) &&
+      /ADR-0240/.test(adr5),
+  );
+  check(
+    "实况窗外观只挂桌面实况窗：liveLookActive = IS_LIVE && !IS_OBS，根节点 style + data-lv-style；颜色变量走 --lv-fg-*（ADR-0236 / 0237）",
+    /const liveLook = computed\(\(\) => normalizeLiveAppearance\(config\.liveAppearance\)\);/.test(hudSrc2) &&
+      /const liveLookActive = IS_LIVE && !IS_OBS;/.test(hudSrc2) &&
+      /:style="liveLookStyle"\s*\n\s*v-bind="liveLookAttrs"/.test(hudSrc2) &&
+      /function patchLiveAppearance\(next: LiveAppearance\): Promise<void>/.test(hudSrc2) &&
+      /let liveAppearancePending: LiveAppearance \| null = null;/.test(hudSrc2) &&
+      /let liveAppearanceSaving = false;/.test(hudSrc2) &&
+      /while \(liveAppearancePending\) \{/.test(hudSrc2) &&
+      /const sending = liveAppearancePending;/.test(hudSrc2) &&
+      /await api\.saveLiveAppearance\(sending\);/.test(hudSrc2) &&
+      /await new Promise<void>\(\(resolve\) => window\.setTimeout\(resolve, 16\)\);/.test(
+        hudSrc2,
+      ) &&
+      /let liveLayoutPending: \{/.test(hudSrc2) &&
+      /liveLayoutPending = \{ width, cards \};/.test(hudSrc2) &&
+      /await api\.saveLiveLayout\(sending\);/.test(hudSrc2) &&
+      /liveAppearanceCssVars\(liveLook\.value\)/.test(hudSrc2) &&
+      /-webkit-text-fill-color: color-mix\(in srgb, var\(--lv-fg-title, currentColor\) var\(--lv-op-title\), transparent\)/.test(
+        hudSrc2,
+      ) &&
+      /-webkit-text-fill-color: color-mix\(in srgb, var\(--lv-fg-aux, currentColor\) var\(--lv-op-aux\), transparent\)/.test(
+        hudSrc2,
+      ) &&
+      /colorStyle: \{ background: pickColor \}/.test(hudSrc2) &&
+      !/\.set-font-pick\.original/.test(hudSrc2) &&
+      /font-size: calc\(9px \* var\(--lv-fs-title\)\);/.test(hudSrc2) &&
+      /\.hud\.live\[data-lv-style="filled"\] \.st-block/.test(hudSrc2) &&
+      /\.hud\.live\[data-lv-style="outline"\] \.st-card/.test(hudSrc2) &&
+      /\.hud\.live\[data-lv-style="bare"\] \.st-card/.test(hudSrc2) &&
+      !/data-lv-density/.test(hudSrc2) &&
+      /background: var\(--lv-card-bg\);/.test(hudSrc2),
+  );
+  check(
+    "盟约网格：固定格宽 32px×aux 倍率、固定可调间隔（--lv-bond-gap）、flex-wrap 能放几个放几个；旧的六列公式已删（ADR-0239）",
+    /\.hud\.live\[data-lv-style\] \.bond-items \{[\s\S]{0,300}?display: flex;[\s\S]{0,120}?flex-wrap: wrap;[\s\S]{0,160}?gap: var\(--lv-bond-gap, 3px\);/.test(
+      hudSrc2,
+    ) &&
+      /\.hud\.live\[data-lv-style\] \.bond \{[\s\S]{0,160}?flex: 0 0 calc\(32px \* var\(--lv-fs-aux, 1\)\);/.test(
+        hudSrc2,
+      ) &&
+      !/16\.6667% - 2\.5px/.test(hudSrc2) &&
+      /\.obs-live \.bond-items \{[\s\S]{0,140}?grid-template-columns: repeat\(6, minmax\(0, 1fr\)\);/.test(
+        read("src", "obs", "obs.css"),
+      ),
   );
 }
 

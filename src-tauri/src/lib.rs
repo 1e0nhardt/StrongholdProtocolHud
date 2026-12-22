@@ -170,6 +170,8 @@ fn save_config(state: tauri::State<AppState>, config: Config) -> Result<(), Stri
         );
         // OBS 浏览器源（ADR-0226）也由服务端拥有：整份配置写入不能把开关 / 端口改回旧值
         let keep_obs = (cur.obs_enabled, cur.obs_port);
+        // 实况窗外观（ADR-0236）同样只由 save_live_appearance 维护
+        let keep_live_appearance = cur.live_appearance.clone();
         *cur = config;
         cur.pet_pos = keep.0;
         cur.hud_pos = keep.1;
@@ -183,6 +185,7 @@ fn save_config(state: tauri::State<AppState>, config: Config) -> Result<(), Stri
         cur.hotkeys = keep.9;
         cur.obs_enabled = keep_obs.0;
         cur.obs_port = keep_obs.1;
+        cur.live_appearance = keep_live_appearance;
         cur.save(&path)?;
     }
     Ok(())
@@ -269,6 +272,23 @@ fn save_live_layout(
     drop(cfg);
     let _ = app.emit("live-layout", layout);
     hud::apply_live_width(&app);
+    saved
+}
+
+/// 实况窗外观（ADR-0236）：四级字号 / 文字透明度 + 卡片底色 / 不透明度 / 显示方式 /
+/// 密度。落盘 + 广播 `live-appearance`，两个窗口各自的 config 副本一起跟上；不改窗口尺寸。
+#[tauri::command]
+fn save_live_appearance(
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+    appearance: serde_json::Value,
+) -> Result<(), String> {
+    let path = state.config_path.clone();
+    let mut cfg = state.config.lock().unwrap();
+    cfg.live_appearance = appearance.clone();
+    let saved = cfg.save(&path);
+    drop(cfg);
+    let _ = app.emit("live-appearance", appearance);
     saved
 }
 
@@ -959,6 +979,7 @@ pub fn run() {
             save_chess_bonus,
             player_chess_tiers,
             save_live_layout,
+            save_live_appearance,
             hud_set_hotkeys,
             hotkey_state,
             log_mark,

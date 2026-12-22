@@ -215,6 +215,12 @@
 | [`adr/0232-shop-flow-in-record.md`](./adr/0232-shop-flow-in-record.md) | ADR-0232：对局记录里的商店流水（每次刷新的全部货物 + 本机买入 / 卖出） | 对局记录新增 `records.shopRefreshes` / `shopBuys` / `shopSells` 三段，只记本机玩家：商店每变一版就记一整版 `store.goods`（槽位 / 棋子 / 价格 / 冻结）与 `refreshSeq`，每次成功买入（槽位 / 棋子 / 价格），… |
 | [`adr/0233-record-section-folding-and-shop-layout.md`](./adr/0233-record-section-folding-and-shop-layout.md) | ADR-0233：对局记录子段折叠，商店展示整理 | 对局记录玩家卡里的「漏怪」「一次性道具」「商店」「卖出」各自成为可折叠子段，默认展开，换局 / 换文件时清空折叠状态。「商店」删掉独立的「买入」列表（货位上的「买」标已经够），「卖出」从商店块拆成独立子段；货位标记「已买」改「买」；商店序号用自适应宽度避免被货物盖住；商店货物按装备 / 法术在前… |
 | [`adr/0234-compressed-match-files.md`](./adr/0234-compressed-match-files.md) | ADR-0234：对局记录用紧凑 JSON + gzip 存档 | 新写的对局记录改成 `match-*.json.gz`：先 `serde_json::to_vec` 紧凑序列化，再 gzip（flate2）。 |
+| [`adr/0235-info-window-exit-confirm.md`](./adr/0235-info-window-exit-confirm.md) | ADR-0235：信息窗退出按钮的二次确认（设置项，默认开启） | 设置浮窗在「实况窗卡片」之后新增「信息窗」组：一行「退出按钮」，两档 |
+| [`adr/0236-live-appearance-settings.md`](./adr/0236-live-appearance-settings.md) | ADR-0236：实况窗外观设置 —— 四级字体、文字透明度与卡片底色 | 设置浮窗在「实况窗卡片」之前新增「实况窗外观」组。字体沿用现有四级 |
+| [`adr/0237-live-text-color-and-live-preview.md`](./adr/0237-live-text-color-and-live-preview.md) | ADR-0237：实况窗外观补充 —— 四级文字颜色与拖动实时预览 | ADR-0236 的四级字体各新增一个可选的文字颜色 `textColor[tier]` |
+| [`adr/0238-live-bonds-six-columns-drop-density.md`](./adr/0238-live-bonds-six-columns-drop-density.md) | ADR-0238：实况窗外观收口 —— 删除信息密度，盟约网格对齐 OBS 浏览器源 | 删除 ADR-0236 的「信息密度」（`density` / 标准 / 紧凑）设置：配置、类型、 |
+| [`adr/0239-live-bonds-flex-gap.md`](./adr/0239-live-bonds-flex-gap.md) | ADR-0239：实况窗盟约改为固定宽度流式换行 + 可调间隔 | 桌面实况窗的盟约区不再用六等分列，改成**固定宽度、可调固定间隔**的流式 |
+| [`adr/0240-settings-appearance-reset-to-heading.md`](./adr/0240-settings-appearance-reset-to-heading.md) | ADR-0240：设置页「实况窗外观」的恢复默认按钮移到组头右侧 | 把「恢复默认」按钮移到「实况窗外观」组标题的同一行右侧（同组头宽、靠右）， |
 
 
 ## guides —— 操作手册

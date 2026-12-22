@@ -4,6 +4,7 @@ import type { HudRun } from "./hudModel";
 import type { LiveRounds, NetState } from "./liveRounds";
 import type { HistoryIndex, MatchFile } from "./matchHistory";
 import type { Config, HotkeySpec } from "./types";
+import type { LiveAppearance } from "./liveAppearance";
 
 /**
  * 卫戍 HUD 的命令契约（前端 → Rust）。
@@ -278,6 +279,12 @@ export const api = {
    */
   saveLiveLayout: (layout: { width: number | null; cards: Record<string, { on?: boolean; folded?: boolean }> | null }) =>
     invoke<void>("save_live_layout", { layout }),
+  /**
+   * 实况窗外观（ADR-0236）：四级字号 / 文字透明度 + 卡片底色 / 不透明度 / 显示方式 / 密度。
+   * Rust 落盘后广播 `live-appearance`，两个窗口各自的 config 副本一起更新。
+   */
+  saveLiveAppearance: (appearance: LiveAppearance) =>
+    invoke<void>("save_live_appearance", { appearance }),
   /** 两条热键此刻各自登记上了没有（`false` = 被别的程序占着；ADR-0144） */
   hotkeyState: () => invoke<{ toggle: boolean; shot: boolean }>("hotkey_state"),
   /** OBS 浏览器源（ADR-0226）：当前状态 / 改开关与端口（立即启停，落盘） */
@@ -350,4 +357,3 @@ export const api = {
   exportDiagnostics: (meta: { stamp?: string; [k: string]: unknown }) =>
     invoke<string>("export_diagnostics", { meta }),
 };
-

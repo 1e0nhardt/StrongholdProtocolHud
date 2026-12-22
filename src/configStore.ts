@@ -38,6 +38,10 @@ const DEFAULTS: Config = {
   chessBonus: null,
   // 记录页我方输出：默认「对领袖」（ADR-0204 §17）
   recordOutputTotal: false,
+  // 信息窗退出按钮：默认要二次确认（ADR-0235）
+  infoExitConfirm: true,
+  // 实况窗外观（ADR-0236）：缺省 = 默认值 = 当前实况窗观感
+  liveAppearance: null,
   // OBS 浏览器源（ADR-0226）：默认关闭，端口 17310
   obsEnabled: false,
   obsPort: 17310,
