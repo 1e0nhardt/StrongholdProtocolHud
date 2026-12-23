@@ -1715,7 +1715,7 @@ onMounted(async () => {
   const camTick = window.setInterval(() => void refreshCameraState(), CAM_POLL_MS);
   unlisteners.push(() => window.clearInterval(camTick));
   void refreshCameraState();
-  // 四维采样线程由 Rust 在 setup 里自动起（发行版也起、写 enemy-stats，ADR-0058 §11）；
+  // 四维采样线程由 Rust 在 setup 里自动起（仅 debug 构建，写 enemy-stats；ADR-0058 §11 / ADR-0243）；
   // 前端不再 start/stop —— 两个窗口各调一次 stop 会把整锅停掉，且采样与上屏无关。
   // 读数上不上屏也跟它无关：现在只在「对不上」时写 app.log（ADR-0101）。
   //

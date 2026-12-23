@@ -38,7 +38,7 @@
 | [`adr/0055-prematch-info-datacenter.md`](./adr/0055-prematch-info-datacenter.md) | ADR-0055 确认本局信息 / 选策略阶段就能读本局信息 | 整局的身份与信息（模式 / 首领 / 隐藏首领 / 种子 / 10 条禁用盟约）在匹配成功那一刻就挂在数据中心单例上，不用等进作战。它是身份白名单里的第四类；新鲜度只认「阶段计时为 0」，否则只当「场景对象还没建出来」时的最后兜底。 |
 | [`adr/0056-round-table-mixing.md`](./adr/0056-round-table-mixing.md) | ADR-0056 出怪排期不许混表——一回合只有一类，当前回合以服务端权威行为准 | 一回合只有一类特训。排期用服务端权威行当锚点按地址分段，只保留锚点所在那一段；当前回合用权威行覆盖；最后再按 `type` 归一到唯一一类。三道闸逐级兜底，任一失效都不会画出「两类型同回合」。 |
 | [`adr/0057-bounty-pane-wiring.md`](./adr/0057-bounty-pane-wiring.md) | ADR-0057 悬赏块接内存——「本回合」那几只 + 「可选」那几张，分两段说 | 悬赏块两段来源不同、不能合并。①「本回合」读内存里备战状态的悬赏额外敌人，是这一回合**因悬赏额外加来的怪**，跟着服务端说的回合走；②「可选」是机变那一屏摆出来给人挑的 6 张，来自抓包 `302`（ADR-0061）。两段各有时效窗口：过了选择回合收选项，过了最后一场清状态（§2b）。三种「… |
-| [`adr/0058-enemy-stat-debug-memory.md`](./adr/0058-enemy-stat-debug-memory.md) | ADR-0058：卡片上的「预测值（内存读数）」——debug 专用的敌人四维内存对照 | 本回合出怪卡片只给「生命」「攻击」两格在预测值后面缀一个括号，括号内是本回合内存读到的真值；**上屏**只在 debug 构建启用，发行版不发这条渲染。但**采样本身**（写 `enemy-stats/*.jsonl` 供对表）在发行版也自动跑，不需要手动开脚本。**卡面上的读数已由 ADR-0… |
+| [`adr/0058-enemy-stat-debug-memory.md`](./adr/0058-enemy-stat-debug-memory.md) | ADR-0058：卡片上的「预测值（内存读数）」——debug 专用的敌人四维内存对照 | 本回合出怪卡片只给「生命」「攻击」两格在预测值后面缀一个括号，括号内是本回合内存读到的真值；**上屏**只在 debug 构建启用，发行版不发这条渲染。**采样本身**（写 `enemy-stats/*.jsonl` 供对表）当时在发行版也自动跑；**2026-12-23 起改为仅 debug … |
 | [`adr/0059-network-tap-scene-constants.md`](./adr/0059-network-tap-scene-constants.md) | ADR-0059：开局常量改由网络旁路取（协议 300） | HUD 的 6 项开局常量（`modeId` / `bossId` / `hiddenBossId` / `bannedBonds` / 3 类特训 / 战场编号）改从明文 TCP 6101 上收到的协议 300 解，内存与 OCR 降为后备。 |
 | [`adr/0060-auto-memory-scan-on-300.md`](./adr/0060-auto-memory-scan-on-300.md) | ADR-0060：内存扫描改由「抓到 `300`」自动开关（删掉那颗按钮） | 去掉「启动 / 扫描中」按钮，内存扫描由 Rust 侧编排线程 `netsniff::spawn_auto` 依据采集端写出的 `scene.json` / `ended.json` 自动开关；新一局按 `stageSeed` 去重并 `force = true` 全扫，结束信号后等 15 s … |
 | [`adr/0061-bounty-candidates-from-net.md`](./adr/0061-bounty-candidates-from-net.md) | ADR-0061：HUD 的悬赏候选改由抓包 `302` 取，HUD 里不再保留 OCR | 悬赏决策那 6 张候选只从 `302` 的候选段解，`332` 补「谁选了第几张」；HUD 内的 OCR 整条下线，不留兜底。报文布局与解析细节在私有取证仓。 |
@@ -81,7 +81,7 @@
 | [`adr/0098-live-drag-handle-on-first-card.md`](./adr/0098-live-drag-handle-on-first-card.md) | ADR-0098：实况窗的拖动柄就是首卡块头 | 删掉实况窗顶部那条 8px 透明拖动带（`.hud-drag`），改用**第一张卡的块头**当拖动柄（用户 2026-12-06：「直接用第一张卡的标题栏代替」）；首卡块头的折叠交给它右边那枚 `.st-fold` 按钮。 |
 | [`adr/0099-tray-and-per-window-visibility.md`](./adr/0099-tray-and-per-window-visibility.md) | ADR-0099：托盘 + 两窗各自的显示 / 隐藏（实况窗按「意图 && 游戏前台」） | 加**托盘图标**；信息窗应用栏加两枚按钮 —— `hud`（实况窗显示 / 隐藏）与「最小化」（藏进托盘）；`Ctrl+Alt+H` 从此**只控制信息窗**；实况窗的可见性 = **用户意图 && 游戏在前台**（游戏不在前台自动隐藏，意图永远优先）。 |
 | [`adr/0100-drag-without-activation.md`](./adr/0100-drag-without-activation.md) | ADR-0100：拖动不依赖窗口激活（自绘 `SetWindowPos`） | 两个窗口的拖动改成 **前端 `pointerdown` → Rust 跟手 `SetWindowPos`（`SWP_NOACTIVATE`）**，不再用 `data-tauri-drag-region` 那套 Win32 非客户区移动。 |
-| [`adr/0101-enemy-stat-readout-off-screen.md`](./adr/0101-enemy-stat-readout-off-screen.md) | ADR-0101：敌人四维的内存读数不上屏 —— 只在异常时写一行 `app.log` | 出怪卡 / 首领卡上不再出现「预测值（实测 X）」那种括号，内存转储里也不再摊开这份读数；采样线程照旧跑、照旧写 `enemy-stats/*.jsonl`，前端只在读数**不成立**或**和图鉴 × 加成对不上**时往 `app.log` 写一行，同一 `(回合, 敌人, 哪几格)` 只写一次。 |
+| [`adr/0101-enemy-stat-readout-off-screen.md`](./adr/0101-enemy-stat-readout-off-screen.md) | ADR-0101：敌人四维的内存读数不上屏 —— 只在异常时写一行 `app.log` | 出怪卡 / 首领卡上不再出现「预测值（实测 X）」那种括号，内存转储里也不再摊开这份读数；采样线程照旧跑、照旧写 `enemy-stats/*.jsonl`（2026-12-23 起仅在 debug 构建，ADR-0243），前端只在读数**不成立**或**和图鉴 × 加成对不上**时往 `ap… |
 | [`adr/0102-bounty-card-align-enemy-card.md`](./adr/0102-bounty-card-align-enemy-card.md) | ADR-0102：悬赏卡与出怪卡是同一张卡 —— 同一套 `.st-*` 结构、两列网格 | 悬赏块的四种卡（本回合额外 / 已选 / 可选 / 非悬赏档）改用**出怪卡那张卡**：同一套 `.st-top / .st-face / .st-title / .st-name / .st-meta / .st-stats / .st-stat` 结构、同一档字号与配色、同一套圆角薄卡外壳，… |
 | [`adr/0103-live-window-hp-abbreviation.md`](./adr/0103-live-window-hp-abbreviation.md) | ADR-0103：实况窗的生命值一律万位缩写（`2.32w`） | 实况窗（`hud`）里所有敌人卡上的生命值都用万位缩写：万位以上写 `2.32w`（位数按量级收：`2.32w` / `12.3w` / `650w`），万位以下写原值（`6532`）；**精确值一律缀在悬停末尾**（`… = 23328`）。攻击 / 防御 / 法抗走同一条规则，但它们的量级本… |
 | [`adr/0104-live-detail-sheet-style.md`](./adr/0104-live-detail-sheet-style.md) | ADR-0104：实况窗的详情页与图鉴页同一套样式，只换底板 | 实况窗（`hud`）里点开的敌人详情，**样式与信息窗「敌人图鉴」那一页完全一致** —— 两块都是同一个 `EnemySheet`，页面里的小标题 / 级别页签 / 四维表 / 天赋技能 / 相关敌人一律沿用它的样式，不做任何 `:deep()` 覆盖；实况窗只额外做两件事：给遮罩里那张卡一块… |
@@ -223,6 +223,7 @@
 | [`adr/0240-settings-appearance-reset-to-heading.md`](./adr/0240-settings-appearance-reset-to-heading.md) | ADR-0240：设置页「实况窗外观」的恢复默认按钮移到组头右侧 | 把「恢复默认」按钮移到「实况窗外观」组标题的同一行右侧（同组头宽、靠右）， |
 | [`adr/0241-enemy-speed-sampling.md`](./adr/0241-enemy-speed-sampling.md) | ADR-0241：敌人数值采样增加攻速与移速 | `enemy-stats` 自动采样在生命 / 攻击 / 防御 / 法抗之外，同时记录同一 `Attributes` |
 | [`adr/0242-enemy-scale-2026-12-23.md`](./adr/0242-enemy-scale-2026-12-23.md) | ADR-0242：12-23 更新后的终极模拟生命 / 攻击倍率与攻速、移速 | 2026-12-23 20:30 闪断更新后，用一局完整的多人·终极模拟（R1–R15，42 种敌人） |
+| [`adr/0243-debug-only-enemy-sampling.md`](./adr/0243-debug-only-enemy-sampling.md) | ADR-0243：敌人数值采样只在 debug 构建启用 | `enemy_stats_start` 只在启用 Cargo `debug_assertions` 的 debug 构建自动启动；release 构建不建采样线程、不读敌人属性、不写 `enemy-stats/*.jsonl`。debug 构建的采样口径、字段与对表脚本不变。 |
 
 
 ## guides —— 操作手册

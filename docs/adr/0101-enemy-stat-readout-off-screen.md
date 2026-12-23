@@ -1,6 +1,6 @@
 # ADR-0101：敌人四维的内存读数不上屏 —— 只在异常时写一行 `app.log`
 
-> **决定**：出怪卡 / 首领卡上不再出现「预测值（实测 X）」那种括号，内存转储里也不再摊开这份读数；采样线程照旧跑、照旧写 `enemy-stats/*.jsonl`，前端只在读数**不成立**或**和图鉴 × 加成对不上**时往 `app.log` 写一行，同一 `(回合, 敌人, 哪几格)` 只写一次。
+> **决定**：出怪卡 / 首领卡上不再出现「预测值（实测 X）」那种括号，内存转储里也不再摊开这份读数；采样线程照旧跑、照旧写 `enemy-stats/*.jsonl`（2026-12-23 起仅在 debug 构建，ADR-0243），前端只在读数**不成立**或**和图鉴 × 加成对不上**时往 `app.log` 写一行，同一 `(回合, 敌人, 哪几格)` 只写一次。
 
 ## 1. 口径
 
@@ -45,7 +45,7 @@
 
 ## 5. 采样与落盘不动
 
-`memrounds::enemy_stats_start` 仍由 `lib.rs` 的 setup 自动起，发行版也起；`enemy_stats_start / stop` 两个命令、`LiveEnemyStat`、`enemy_stats_round / at` 都保留 —— 前端只是不再把读数画到卡上，改用它算异常。
+当时 `memrounds::enemy_stats_start` 仍由 `lib.rs` 的 setup 自动起，发行版也起；**现按 ADR-0243 只在 debug 构建启用**。`enemy_stats_start / stop` 两个命令、`LiveEnemyStat`、`enemy_stats_round / at` 都保留 —— 前端只是不再把读数画到卡上，改用它算异常。
 
 ## 6. 验证
 

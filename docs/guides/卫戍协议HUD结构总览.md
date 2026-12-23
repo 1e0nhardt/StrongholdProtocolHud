@@ -151,7 +151,7 @@ memrounds::start(force)
 
 - **同一拍读全**：`rounds`（15 回合排期）/ `status`（阶段 / 回合 / 倒计时 / 4 人 / 漏怪 / 自战）/ `scene`（禁用盟约 / 首领 / 自位 / 种子）/ `bounty`（应出 / 悬赏额外 / 机变候选 / 选卡）/ `battlefield`（`LevelData.levelId` 的 `_mNN`）/ `records` / `session`。
 - **结算**：`state ∈ {7,8}` 第一拍 → `RecBook` 落 `matches/match-*.json.gz`（ADR-0234 紧凑 gzip；旧 `.json` 兼容读）；写成功 → `Poll::Done` → worker 返回 `Done(Settled)` → 线程外层 `snapshot::finished`（`phase = done` + `endedSeq += 1` + **清空运行时**，只留 `session`）；中途退出 / 扫到已落盘局走同一个 `finished`，只差 `note` 与 `scannedMs`；同一 `seed` 只收一次工（`DONE_SEED` + `saved-seeds.tsv`）。落盘决定 / 文件名 / JSON 模型在 `settlement.rs`（ADR-0214）：`RecBook` 锁内只做 `observe`，同步读称号和写文件在锁外，保存认领防重复写。
-- **退化路径**：抓包起不来（`stats().last_error` 非空）时 `show_hud` 退回「打开 HUD 就开扫」。**四维采样**：`lib.rs` setup 里自动起（发行版也起），每 ~2.5 s 采一次敌方四维、带 `enemyStatsRound`、写 `enemy-stats/*.jsonl`；读数**不上屏**，只在对不上「图鉴 / 覆盖值 × 加成」时写一行 `[enemy-stat]` 进 `app.log`（ADR-0101 / 0205）。
+- **退化路径**：抓包起不来（`stats().last_error` 非空）时 `show_hud` 退回「打开 HUD 就开扫」。**四维采样**：仅在 debug 构建里由 `lib.rs` setup 自动起（ADR-0243），每 ~2.5 s 采一次敌方四维、带 `enemyStatsRound`、写 `enemy-stats/*.jsonl`；读数**不上屏**，只在对不上「图鉴 / 覆盖值 × 加成」时写一行 `[enemy-stat]` 进 `app.log`（ADR-0101 / 0205）。
 
 ### 2.3 识别（OCR）——已下线
 
@@ -354,6 +354,5 @@ Rust 侧不用动：`hud.rs` 只认窗口，不认块。窗口数量也不动（
 - 验证分工（ADR-0215）：JS 纯内核（输出 / 身份 / 记录 / 快照状态）由 `verify_hud` 直接 import 跑 fixture；Rust Snapshot / settlement / memrounds 的行为由 `cargo test --lib` 守；`verify_hud` 的源码正则只留接线、窗口、配置 / 类型、模板 / CSS 与 Rust 取数偏移。enemyModel / bondModel 仍依赖数据包：有数据跑行为，无数据保留源码 / 接线兜底。
 - 内存快照的清场 / 收尾维护一份字段表，排期冻结与当前回合权威行覆盖只在 `snapshot.rs`（ADR-0213）；新增对局字段时先归到那张表，再改 `memrounds` 的读取点。
 - 结算要写什么、文件名和 `matches` JSON 的键只在 `settlement.rs`（ADR-0214）；`memrounds` 的 adapter 只提供记录 / 场景 / 状态、时钟、称号、文件和探针，`history` 的摘要 / 详情复用同一份结算与奖杯派生。
-
 
 

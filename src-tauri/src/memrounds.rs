@@ -18562,9 +18562,13 @@ fn census_pass(
 static ENEMY_STATS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static ENEMY_STATS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// 开（幂等）。**发行版也自动开**（`lib.rs` setup 里调）：采样结果写 `enemy-stats/*.jsonl` 供对表；
-/// 读数**不上屏**（ADR-0101：前端只在对不上图鉴 × 加成时写一行日志）。
+/// 开（幂等）。**只在 debug 构建启用**（ADR-0243；`lib.rs` setup 里带 cfg 调）：
+/// 采样结果写 `enemy-stats/*.jsonl` 供对表；读数**不上屏**（ADR-0101）。
 pub fn enemy_stats_start(app: tauri::AppHandle) {
+    if !cfg!(debug_assertions) {
+        let _ = app;
+        return;
+    }
     if ENEMY_STATS_ON.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
@@ -18577,6 +18581,9 @@ pub fn enemy_stats_start(app: tauri::AppHandle) {
 
 /// 关，并把已采到的值清掉（HUD 关掉 / 退出 debug 面板时调）。
 pub fn enemy_stats_stop() {
+    if !cfg!(debug_assertions) {
+        return;
+    }
     ENEMY_STATS_ON.store(false, std::sync::atomic::Ordering::SeqCst);
     ENEMY_STATS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     with_state(|s| {
@@ -19350,7 +19357,7 @@ fn enemy_stats_worker(app: tauri::AppHandle, epoch: u64) -> Result<(), String> {
             last_payload = list.clone();
             let at = now_ms();
             let (n, round_now) = (list.len(), round);
-            // 自动落盘（发行版也写）：按 seed 分文件，供 `verify_enemy_scale.mjs` 对表
+            // 自动落盘（仅 debug 构建）：按 seed 分文件，供 `verify_enemy_scale.mjs` 对表
             let (seed, mode_id) = snap
                 .scene
                 .as_ref()

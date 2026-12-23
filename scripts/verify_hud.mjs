@@ -3302,12 +3302,26 @@ check(
   "敌人数值采集 / 对表脚本在",
   exists("scripts", "collect_enemy_stats.mjs") && exists("scripts", "verify_enemy_scale.mjs"),
 );
-check(
-  "四维采样在 setup 自动起、发行版也写盘（enemy-stats）",
-  /memrounds::enemy_stats_start\(app\.handle\(\)\.clone\(\)\)/.test(read("src-tauri", "src", "lib.rs")) &&
-    /fn append_enemy_stats/.test(read("src-tauri", "src", "memrounds.rs")) &&
-    /enemy-stats/.test(read("src-tauri", "src", "memrounds.rs")),
-);
+{
+  const libSrc = read("src-tauri", "src", "lib.rs");
+  const cmdStart = libSrc.match(/fn enemy_stats_start\(app: tauri::AppHandle\) -> memrounds::Snapshot \{[\s\S]*?\n\}/)?.[0] ?? "";
+  const cmdStop = libSrc.match(/fn enemy_stats_stop\(app: tauri::AppHandle\) -> memrounds::Snapshot \{[\s\S]*?\n\}/)?.[0] ?? "";
+  const memStart = memSrc.match(/pub fn enemy_stats_start\(app: tauri::AppHandle\) \{[\s\S]*?\n\}/)?.[0] ?? "";
+  const memStop = memSrc.match(/pub fn enemy_stats_stop\(\) \{[\s\S]*?\n\}/)?.[0] ?? "";
+  const setupCalls = libSrc.match(/memrounds::enemy_stats_start\(app\.handle\(\)\.clone\(\)\);/g) ?? [];
+  check(
+    "四维采样仅 debug 构建启用（ADR-0243）：setup 带 cfg、命令 / 函数 release 早退、enemy-stats 仍在",
+    setupCalls.length === 1 &&
+      /#\[cfg\(debug_assertions\)\]\s*memrounds::enemy_stats_start\(app\.handle\(\)\.clone\(\)\);/.test(libSrc) &&
+      /#\[cfg\(debug_assertions\)\]\s*memrounds::enemy_stats_start\(app\);/.test(cmdStart) &&
+      /#\[cfg\(not\(debug_assertions\)\)\]\s*let _ = app;/.test(cmdStart) &&
+      /#\[cfg\(debug_assertions\)\][\s\S]*memrounds::enemy_stats_stop\(\);[\s\S]*#\[cfg\(not\(debug_assertions\)\)\][\s\S]*let _ = app;/.test(cmdStop) &&
+      /if !cfg!\(debug_assertions\) \{\s*let _ = app;\s*return;\s*\}/.test(memStart) &&
+      /if !cfg!\(debug_assertions\) \{\s*return;\s*\}/.test(memStop) &&
+      /fn append_enemy_stats/.test(memSrc) &&
+      /enemy-stats/.test(memSrc),
+  );
+}
 {
   const sampleTs = read("src", "liveRounds.ts");
   const collect = read("scripts", "collect_enemy_stats.mjs");

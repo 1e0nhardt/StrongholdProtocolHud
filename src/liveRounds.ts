@@ -317,7 +317,7 @@ export interface LiveBossHit {
 /**
  * 一只敌人在内存里的**实测四维**（`Enemy.Attributes.m_cachedData`，Rust 侧 Q32.32 解出来的最终值）。
  *
- * 采样由 Rust 的线程自动跑（ADR-0058 §11），发行版也跑、也写盘；**读数不上屏**，
+ * 采样由 Rust 的线程在 debug 构建自动跑（ADR-0058 §11 / ADR-0243）；**读数不上屏**，
  * 只在对不上图鉴 × 加成时留一行日志（ADR-0101）。
  *
  * 为什么一定要带 `enemy_stats_round`：敌**只在自己出生的那一回合被模拟**，倍率跟着出生回合走，

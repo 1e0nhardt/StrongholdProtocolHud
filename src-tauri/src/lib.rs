@@ -404,14 +404,22 @@ fn camera_projection_state() -> Option<serde_json::Value> {
 
 #[tauri::command]
 fn enemy_stats_start(app: tauri::AppHandle) -> memrounds::Snapshot {
+    #[cfg(debug_assertions)]
     memrounds::enemy_stats_start(app);
+    #[cfg(not(debug_assertions))]
+    let _ = app;
     memrounds::snapshot_now()
 }
 
 #[tauri::command]
 fn enemy_stats_stop(app: tauri::AppHandle) -> memrounds::Snapshot {
-    memrounds::enemy_stats_stop();
-    memrounds::publish_now(&app);
+    #[cfg(debug_assertions)]
+    {
+        memrounds::enemy_stats_stop();
+        memrounds::publish_now(&app);
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = app;
     memrounds::snapshot_now()
 }
 
@@ -942,8 +950,9 @@ pub fn run() {
             // 相机档位（覆盖层按相位挑机位单应用）：独立线程，**不依赖** `300` 触发的内存扫描
             // —— 单人局没有 `300`、HUD 中途启动时扫描也不会跑（ADR-0082）
             memrounds::spawn_camera_probe(app.handle().clone());
-            // 敌人四维：**发行版也自动采**（写 `%APPDATA%\...\enemy-stats\match-<seed>.jsonl` 供对表；
-            // 上屏的括号仍只在 DEV，见 ADR-0058 / ADR-0041 §10）。线程空闲时只 sleep，不扫堆。
+            // 敌人四维：只在 debug 构建自动采（写 `%APPDATA%\...\enemy-stats\match-<seed>.jsonl`
+            // 供对表）；release 不建线程、不读、不写（ADR-0243）。
+            #[cfg(debug_assertions)]
             memrounds::enemy_stats_start(app.handle().clone());
             // 两个记录板家族窗口的显示 / 隐藏 / 高度 / 位置尺寸落盘线程 / 全局热键（ADR-0091）
             hud::setup(app.handle());
