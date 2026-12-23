@@ -172,6 +172,8 @@ while (!SECONDS || (Date.now() - t0) / 1000 < SECONDS) {
       atk: s.atk,
       def: s.def,
       res: s.res,
+      moveSpeed: s.moveSpeed,
+      attackSpeed: s.attackSpeed,
       hp: s.hp,
       n: s.n,
     };
@@ -180,7 +182,7 @@ while (!SECONDS || (Date.now() - t0) / 1000 < SECONDS) {
     console.log(
       `R${String(round).padStart(2, "0")} ${s.enemyId.padEnd(22)} 生命 ${String(s.maxHp).padStart(7)}  攻击 ${String(
         s.atk,
-      ).padStart(5)}  ×${s.n}`,
+      ).padStart(5)}  移速 ${String(s.moveSpeed).padStart(5)}  攻速 ${String(s.attackSpeed).padStart(5)}  ×${s.n}`,
     );
   }
 

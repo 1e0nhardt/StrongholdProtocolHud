@@ -111,6 +111,10 @@ pub struct LiveEnemyStat {
     pub def: f64,
     /// 法抗（`Attributes[3]`，不随回合缩放）
     pub res: f64,
+    /// 移动速度（`Attributes.m_cachedData[6]`，最终计算值；移速加成只在这里）
+    pub move_speed: f64,
+    /// 攻击速度（`Attributes.m_rawData[7]`；100 为图鉴基准）
+    pub attack_speed: f64,
     /// 采样时的当前生命（同 id 多只取最高那只的，用来判断"确实活着"）
     pub hp: f64,
     /// 本回合见到几只这种敌人
@@ -18174,6 +18178,9 @@ struct AttrCal {
     tries: u8,
     enemy_off: Option<usize>,
     arr_off: Option<usize>,
+    /// `m_cachedData` 的字段偏移（第二个 `ObscuredFP[]`）。移速的全局加成只在最终值里，
+    /// 所以 `move_speed` 必须读这一组；`m_rawData` 里的移速仍是图鉴原值。
+    cached_off: Option<usize>,
     /// 本局已落盘的 `(首次出现回合, 敌人 id)`：同一对象的倍率由**它自己的生成回合**决定，
     /// 所以样本记的是「首次见到它的回合」，不是当前回合（2026-11-26 03:4x 的实测教训：
     /// 同一只「普通囚犯」在 r2 生成的那批是 1.44×，r4 生成的那批是 1.728×）。
@@ -18245,6 +18252,7 @@ fn calibrate_attrs(h: w::Handle, enemy: usize, cal: &mut AttrCal, out: &mut Stri
     cal.enemy_off = Some(off);
     let attrs = w::rd_u64(h, enemy + off).unwrap_or(0) as usize;
     let _ = writeln!(out, "   → `Attributes` 偏移 = +{off:#04x}（0x{attrs:X}）");
+    let mut fp_offsets: Vec<usize> = Vec::new();
     for aoff in (0x10..=0x100).step_by(8) {
         let v = w::rd_u64(h, attrs + aoff).unwrap_or(0);
         if v == 0 {
@@ -18253,24 +18261,35 @@ fn calibrate_attrs(h: w::Handle, enemy: usize, cal: &mut AttrCal, out: &mut Stri
         let k = w::rd_u64(h, v as usize).unwrap_or(0);
         let vn = w::class_name(h, k).unwrap_or_default();
         if vn.contains("ObscuredFP") {
-            cal.arr_off = Some(aoff);
-            let _ = writeln!(out, "   → `m_cachedData` 偏移 = +{aoff:#04x}（数组类 {vn:?}）");
-            let n = w::rd_i32(h, v as usize + 0x18).unwrap_or(0);
-            let _ = writeln!(out, "     长度 {n}（步长 0x28）");
-            for i in 0..n.clamp(0, 12) as usize {
-                let el_va = v as usize + 0x20 + i * 0x28;
-                let key = w::rd_i64(h, el_va).unwrap_or(0);
-                let hidden = w::rd_i64(h, el_va + 8).unwrap_or(0);
-                let val = fp_decode(h, el_va).unwrap_or(f64::NAN);
-                let _ = writeln!(
-                    out,
-                    "     [{i}] key=0x{key:016X} hidden=0x{hidden:016X} → {val:.1}"
-                );
+            fp_offsets.push(aoff);
+            if fp_offsets.len() == 2 {
+                break;
             }
-            break;
         }
     }
-    if cal.arr_off.is_none() {
+    if let Some(&aoff) = fp_offsets.first() {
+        cal.arr_off = Some(aoff);
+        cal.cached_off = fp_offsets.get(1).copied();
+        let v = w::rd_u64(h, attrs + aoff).unwrap_or(0);
+        let _ = writeln!(out, "   → 第一组 `ObscuredFP[]`（m_rawData）= +{aoff:#04x}");
+        let _ = writeln!(
+            out,
+            "   → 第二组（m_cachedData）= {}",
+            cal.cached_off.map(|o| format!("+{o:#04x}")).unwrap_or_else(|| "未找到".into())
+        );
+        let n = w::rd_i32(h, v as usize + 0x18).unwrap_or(0);
+        let _ = writeln!(out, "     长度 {n}（步长 0x28）");
+        for i in 0..n.clamp(0, 12) as usize {
+            let el_va = v as usize + 0x20 + i * 0x28;
+            let key = w::rd_i64(h, el_va).unwrap_or(0);
+            let hidden = w::rd_i64(h, el_va + 8).unwrap_or(0);
+            let val = fp_decode(h, el_va).unwrap_or(f64::NAN);
+            let _ = writeln!(
+                out,
+                "     [{i}] key=0x{key:016X} hidden=0x{hidden:016X} → {val:.1}"
+            );
+        }
+    } else {
         out.push_str("   → `Attributes` 里没找到 `ObscuredFP` 数组（可能不是 cachedData 那条路）\n");
     }
 }
@@ -18578,6 +18597,8 @@ struct EnemySample {
     atk: f64,
     def: f64,
     res: f64,
+    move_speed: f64,
+    attack_speed: f64,
 }
 
 /// 找 `Enemy` 那个 il2cpp 类的指针（`Torappu.Enemy`）。
@@ -18664,7 +18685,13 @@ fn enemy_stat_pass(
             continue;
         }
         let v = |i: usize| fp_decode(h, arr + 0x20 + i * 0x28).unwrap_or(f64::NAN);
-        let (max_hp, atk, def, res) = (v(0), v(1), v(2), v(3));
+        let cached_move_speed = cal
+            .cached_off
+            .and_then(|co| w::rd_u64(h, attrs + co))
+            .and_then(|a| fp_decode(h, a as usize + 0x20 + 6 * 0x28))
+            .unwrap_or(f64::NAN);
+        let (max_hp, atk, def, res, attack_speed) = (v(0), v(1), v(2), v(3), v(7));
+        let move_speed = if cached_move_speed > 0.0 { cached_move_speed } else { v(6) };
         if !(max_hp > 0.0) {
             continue;
         }
@@ -18681,6 +18708,8 @@ fn enemy_stat_pass(
             atk,
             def,
             res,
+            move_speed,
+            attack_speed,
         });
     }
     // 提示区段扫空了 = 对象换地方了：清掉提示，下一拍回全量
@@ -18709,7 +18738,7 @@ fn append_enemy_stats(
     round: i32,
     phase: i32,
     list: &[LiveEnemyStat],
-    written: &mut std::collections::HashMap<(i32, String), (f64, f64, u32)>,
+    written: &mut std::collections::HashMap<(i32, String), (f64, f64, f64, f64, u32)>,
 ) {
     let Some(paths) = crate::instance::paths() else {
         return;
@@ -18727,7 +18756,7 @@ fn append_enemy_stats(
     let mut buf = String::new();
     for s in list {
         let key = (round, s.enemy_id.clone());
-        let sig = (s.max_hp, s.atk, s.n);
+        let sig = (s.max_hp, s.atk, s.move_speed, s.attack_speed, s.n);
         if written.get(&key) == Some(&sig) {
             continue;
         }
@@ -18744,6 +18773,8 @@ fn append_enemy_stats(
             "atk": s.atk,
             "def": s.def,
             "res": s.res,
+            "moveSpeed": s.move_speed,
+            "attackSpeed": s.attack_speed,
             "hp": s.hp,
             "n": s.n,
         });
@@ -18995,7 +19026,13 @@ fn scheduler_enemies(
             continue;
         }
         let v = |i: usize| fp_decode(h, arr + 0x20 + i * 0x28).unwrap_or(f64::NAN);
-        let (max_hp, atk, def, res) = (v(0), v(1), v(2), v(3));
+        let cached_move_speed = cal
+            .cached_off
+            .and_then(|co| w::rd_u64(h, attrs + co))
+            .and_then(|a| fp_decode(h, a as usize + 0x20 + 6 * 0x28))
+            .unwrap_or(f64::NAN);
+        let (max_hp, atk, def, res, attack_speed) = (v(0), v(1), v(2), v(3), v(7));
+        let move_speed = if cached_move_speed > 0.0 { cached_move_speed } else { v(6) };
         if !(max_hp > 0.0) {
             continue;
         }
@@ -19007,6 +19044,8 @@ fn scheduler_enemies(
             atk,
             def,
             res,
+            move_speed,
+            attack_speed,
         });
     }
     out
@@ -19045,7 +19084,7 @@ fn enemy_stats_worker(app: tauri::AppHandle, epoch: u64) -> Result<(), String> {
     let mut last_round_seen: i32 = 0;
     let mut last_seed: i32 = 0;
     // 这一局已经写进 `enemy-stats/*.jsonl` 的 (回合, id) → (maxHp, atk, n)；换局清空
-    let mut written: HashMap<(i32, String), (f64, f64, u32)> = HashMap::new();
+    let mut written: HashMap<(i32, String), (f64, f64, f64, f64, u32)> = HashMap::new();
     // 心跳：每 [`BEAT_SECS`] 秒一行，回答「线程还活着吗 / 现在卡在哪一步」
     let mut last_beat = Instant::now();
     let mut beat_passes: u64 = 0;
@@ -19268,6 +19307,8 @@ fn enemy_stats_worker(app: tauri::AppHandle, epoch: u64) -> Result<(), String> {
                 atk: s.atk,
                 def: s.def,
                 res: s.res,
+                move_speed: s.move_speed,
+                attack_speed: s.attack_speed,
                 hp: s.hp,
                 n: 0,
                 ptr: s.ptr as u64,
@@ -19278,6 +19319,8 @@ fn enemy_stats_worker(app: tauri::AppHandle, epoch: u64) -> Result<(), String> {
                 e.atk = s.atk;
                 e.def = s.def;
                 e.res = s.res;
+                e.move_speed = s.move_speed;
+                e.attack_speed = s.attack_speed;
                 e.hp = s.hp;
                 e.ptr = s.ptr as u64;
             }
@@ -19295,7 +19338,14 @@ fn enemy_stats_worker(app: tauri::AppHandle, epoch: u64) -> Result<(), String> {
             || list
                 .iter()
                 .zip(last_payload.iter())
-                .any(|(a, b)| a.enemy_id != b.enemy_id || a.max_hp != b.max_hp || a.atk != b.atk || a.n != b.n);
+                .any(|(a, b)| {
+                    a.enemy_id != b.enemy_id
+                        || a.max_hp != b.max_hp
+                        || a.atk != b.atk
+                        || a.move_speed != b.move_speed
+                        || a.attack_speed != b.attack_speed
+                        || a.n != b.n
+                });
         if changed {
             last_payload = list.clone();
             let at = now_ms();

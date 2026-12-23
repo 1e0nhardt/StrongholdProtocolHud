@@ -1,0 +1,24 @@
+{
+  "kind": "enemy-scale-medians",
+  "modeId": "mode_multi_abyss",
+  "measuredAt": "2026-12-23",
+  "source": "%APPDATA%/com.arknights.strongholdhud/enemy-stats/match-*.jsonl（15 回合、42 个「回合 × 敌人」去重样本；按 (回合, 敌人 id) 首条取中位数）",
+  "note": "一局完整的多人·终极模拟，更新后实机读数。R2 只有一只攻击为 0 的飞行敌人，攻击无样本。n 是该回合取到的不同敌人 id 数。",
+  "rounds": [
+    { "round": 1, "n": 2, "hp": 1.2, "atk": 1.1, "tableHp": 1.2, "tableAtk": 1.1, "hpErrPct": 0, "atkErrPct": 0 },
+    { "round": 2, "n": 1, "hp": 1.44, "atk": null, "tableHp": 1.44, "tableAtk": 1.21, "hpErrPct": 0, "atkErrPct": null },
+    { "round": 3, "n": 3, "hp": 1.512, "atk": 1.2114, "tableHp": 1.512, "tableAtk": 1.21, "hpErrPct": 0, "atkErrPct": 0.1181 },
+    { "round": 4, "n": 3, "hp": 1.8144, "atk": 1.3314, "tableHp": 1.8144, "tableAtk": 1.331, "hpErrPct": 0, "atkErrPct": 0.0322 },
+    { "round": 5, "n": 3, "hp": 2.268, "atk": 1.3314, "tableHp": 2.268, "tableAtk": 1.331, "hpErrPct": 0, "atkErrPct": 0.0322 },
+    { "round": 6, "n": 3, "hp": 2.7216, "atk": 1.465, "tableHp": 2.7216, "tableAtk": 1.4641, "hpErrPct": 0, "atkErrPct": 0.0615 },
+    { "round": 7, "n": 3, "hp": 3.2659, "atk": 1.5375, "tableHp": 3.26592, "tableAtk": 1.537305, "hpErrPct": -0.0008, "atkErrPct": 0.0127 },
+    { "round": 8, "n": 3, "hp": 3.7555, "atk": 1.6136, "tableHp": 3.755808, "tableAtk": 1.61417, "hpErrPct": -0.0086, "atkErrPct": -0.0331 },
+    { "round": 9, "n": 4, "hp": 4.507, "atk": 1.6147, "tableHp": 4.50697, "tableAtk": 1.61417, "hpErrPct": 0.0007, "atkErrPct": 0.0308 },
+    { "round": 10, "n": 3, "hp": 5.8595, "atk": 1.6943, "tableHp": 5.85906, "tableAtk": 1.694879, "hpErrPct": 0.0067, "atkErrPct": -0.035 },
+    { "round": 11, "n": 4, "hp": 7.031, "atk": 1.8636, "tableHp": 7.030873, "tableAtk": 1.864367, "hpErrPct": 0.0021, "atkErrPct": -0.0427 },
+    { "round": 12, "n": 2, "hp": 8.7888, "atk": 1.865, "tableHp": 8.788591, "tableAtk": 1.864367, "hpErrPct": 0.0021, "atkErrPct": 0.034 },
+    { "round": 13, "n": 3, "hp": 9.6676, "atk": 1.9567, "tableHp": 9.66745, "tableAtk": 1.957585, "hpErrPct": 0.0014, "atkErrPct": -0.0469 },
+    { "round": 14, "n": 3, "hp": 11.1184, "atk": 2.152, "tableHp": 11.117567, "tableAtk": 2.153343, "hpErrPct": 0.0078, "atkErrPct": -0.0624 },
+    { "round": 15, "n": 2, "hp": 13.3421, "atk": 2.1569, "tableHp": 13.341081, "tableAtk": 2.153343, "hpErrPct": 0.0076, "atkErrPct": 0.165 }
+  ]
+}

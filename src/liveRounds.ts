@@ -334,6 +334,10 @@ export interface LiveEnemyStat {
   def: number;
   /** 法抗（不随回合缩放） */
   res: number;
+  /** 移动速度（`m_cachedData[6]` 最终计算值；移速加成只在这一份里） */
+  moveSpeed: number;
+  /** 攻击速度（`m_rawData[7]`；100 为图鉴基准） */
+  attackSpeed: number;
   /** 采样时的当前生命（判断"确实活着"用） */
   hp: number;
   /** 本回合见到几只这种敌人 */

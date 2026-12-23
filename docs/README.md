@@ -221,6 +221,8 @@
 | [`adr/0238-live-bonds-six-columns-drop-density.md`](./adr/0238-live-bonds-six-columns-drop-density.md) | ADR-0238：实况窗外观收口 —— 删除信息密度，盟约网格对齐 OBS 浏览器源 | 删除 ADR-0236 的「信息密度」（`density` / 标准 / 紧凑）设置：配置、类型、 |
 | [`adr/0239-live-bonds-flex-gap.md`](./adr/0239-live-bonds-flex-gap.md) | ADR-0239：实况窗盟约改为固定宽度流式换行 + 可调间隔 | 桌面实况窗的盟约区不再用六等分列，改成**固定宽度、可调固定间隔**的流式 |
 | [`adr/0240-settings-appearance-reset-to-heading.md`](./adr/0240-settings-appearance-reset-to-heading.md) | ADR-0240：设置页「实况窗外观」的恢复默认按钮移到组头右侧 | 把「恢复默认」按钮移到「实况窗外观」组标题的同一行右侧（同组头宽、靠右）， |
+| [`adr/0241-enemy-speed-sampling.md`](./adr/0241-enemy-speed-sampling.md) | ADR-0241：敌人数值采样增加攻速与移速 | `enemy-stats` 自动采样在生命 / 攻击 / 防御 / 法抗之外，同时记录同一 `Attributes` |
+| [`adr/0242-enemy-scale-2026-12-23.md`](./adr/0242-enemy-scale-2026-12-23.md) | ADR-0242：12-23 更新后的终极模拟生命 / 攻击倍率与攻速、移速 | 2026-12-23 20:30 闪断更新后，用一局完整的多人·终极模拟（R1–R15，42 种敌人） |
 
 
 ## guides —— 操作手册

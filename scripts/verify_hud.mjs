@@ -3289,6 +3289,16 @@ check(
     /atk: roundHalfEven\(atk\)/.test(scaleSrc),
 );
 check(
+  "12-23 重测表（ADR-0242）：终极生命 / 攻击因子与逐回合中位数 fixture 在",
+  /const MEASURED_HP_FACTORS = \[1\.2, 1\.2, 1\.05, 1\.2, 1\.25, 1\.2, 1\.2, 1\.15, 1\.2, 1\.3, 1\.2, 1\.25, 1\.1, 1\.15, 1\.2\];/.test(
+    scaleSrc,
+  ) &&
+    /const MEASURED_ATK_FACTORS = \[1\.1, 1\.1, 1\.0, 1\.1, 1\.0, 1\.1, 1\.05, 1\.05, 1\.0, 1\.05, 1\.1, 1\.0, 1\.05, 1\.1, 1\.0\];/.test(
+      scaleSrc,
+    ) &&
+    exists("scripts", "fixtures", "autochess_scale_samples_2026-12-23.json"),
+);
+check(
   "敌人数值采集 / 对表脚本在",
   exists("scripts", "collect_enemy_stats.mjs") && exists("scripts", "verify_enemy_scale.mjs"),
 );
@@ -3298,6 +3308,28 @@ check(
     /fn append_enemy_stats/.test(read("src-tauri", "src", "memrounds.rs")) &&
     /enemy-stats/.test(read("src-tauri", "src", "memrounds.rs")),
 );
+{
+  const sampleTs = read("src", "liveRounds.ts");
+  const collect = read("scripts", "collect_enemy_stats.mjs");
+  check(
+    "敌人采样增加攻速 / 移速（ADR-0241）：同一 Attributes 数组，写盘 / 类型 / 现场脚本接线",
+    /pub move_speed: f64/.test(memSrc) &&
+      /pub attack_speed: f64/.test(memSrc) &&
+      /cached_off: Option<usize>/.test(memSrc) &&
+      (memSrc.match(/let \(max_hp, atk, def, res, attack_speed\) = \(v\(0\), v\(1\), v\(2\), v\(3\), v\(7\)\)/g) ?? [])
+        .length === 2 &&
+      (memSrc.match(/\.and_then\(\|a\| fp_decode\(h, a as usize \+ 0x20 \+ 6 \* 0x28\)\)/g) ?? [])
+        .length === 2 &&
+      /e\.move_speed = s\.move_speed/.test(memSrc) &&
+      /e\.attack_speed = s\.attack_speed/.test(memSrc) &&
+      /"moveSpeed": s\.move_speed/.test(memSrc) &&
+      /"attackSpeed": s\.attack_speed/.test(memSrc) &&
+      /moveSpeed: number/.test(sampleTs) &&
+      /attackSpeed: number/.test(sampleTs) &&
+      /moveSpeed: s\.moveSpeed/.test(collect) &&
+      /attackSpeed: s\.attackSpeed/.test(collect),
+  );
+}
 
 // 敌人四维的内存读数不上屏，只报异常（ADR-0101）
 const statusSrc = read("src", "hudStatus.ts");
