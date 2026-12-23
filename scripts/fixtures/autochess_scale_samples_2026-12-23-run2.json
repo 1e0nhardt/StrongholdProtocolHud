@@ -1,0 +1,27 @@
+{
+  "kind": "enemy-scale-medians",
+  "run": 2,
+  "modeId": "mode_multi_abyss",
+  "measuredAt": "2026-12-23",
+  "source": "%APPDATA%/com.arknights.strongholdhud/enemy-stats/match-*.jsonl（同日第二局，272 条原始读数；R1–14 共 46 个普通「回合 × 敌人」去重样本；按首条取中位数）",
+  "note": "用于复验，不替换首局 fixture。ATK 中位数按 enemyOverrides 的有效白值计算：enemy_1362_dfat_2 的 atk 覆盖为 1100。攻击速度取该回合各 id 的共同读数；moveSpeedMaxRatio 取该回合所有行相对图鉴的最大比值（被减速的读数会低于全局倍率）。R14 仅取到 1 种普通敌人。R15 不计入：只采到莱塔尼亚盟约召唤物「一个小节」(enemy_9025_aclts)，四项均为白值，不是普通敌人样本。",
+  "rounds": [
+    { "round": 1, "n": 2, "hp": 1.2, "atk": 1.1, "tableHp": 1.2, "tableAtk": 1.1, "hpErrPct": 0, "atkErrPct": 0, "attackSpeed": 105, "moveSpeedMaxRatio": 1.0 },
+    { "round": 2, "n": 1, "hp": 1.44, "atk": 1.208, "tableHp": 1.44, "tableAtk": 1.21, "hpErrPct": 0, "atkErrPct": -0.1653, "attackSpeed": 105, "moveSpeedMaxRatio": 1.0 },
+    { "round": 3, "n": 5, "hp": 1.512, "atk": 1.21, "tableHp": 1.512, "tableAtk": 1.21, "hpErrPct": 0, "atkErrPct": 0, "attackSpeed": 110, "moveSpeedMaxRatio": 1.15 },
+    { "round": 4, "n": 5, "hp": 1.8144, "atk": 1.331667, "tableHp": 1.8144, "tableAtk": 1.331, "hpErrPct": 0, "atkErrPct": 0.0501, "attackSpeed": 110, "moveSpeedMaxRatio": 1.15 },
+    { "round": 5, "n": 3, "hp": 2.268, "atk": 1.331667, "tableHp": 2.268, "tableAtk": 1.331, "hpErrPct": 0, "atkErrPct": 0.0501, "attackSpeed": 110, "moveSpeedMaxRatio": 1.15 },
+    { "round": 6, "n": 3, "hp": 2.721615, "atk": 1.466, "tableHp": 2.7216, "tableAtk": 1.4641, "hpErrPct": 0.0006, "atkErrPct": 0.1298, "attackSpeed": 110, "moveSpeedMaxRatio": 1.15 },
+    { "round": 7, "n": 4, "hp": 3.265887, "atk": 1.53598, "tableHp": 3.26592, "tableAtk": 1.537305, "hpErrPct": -0.001, "atkErrPct": -0.0862, "attackSpeed": 110, "moveSpeedMaxRatio": 1.15 },
+    { "round": 8, "n": 3, "hp": 3.755833, "atk": 1.615, "tableHp": 3.755808, "tableAtk": 1.61417, "hpErrPct": 0.0007, "atkErrPct": 0.0514, "attackSpeed": 110, "moveSpeedMaxRatio": 1.15 },
+    { "round": 9, "n": 4, "hp": 4.506983, "atk": 1.615222, "tableHp": 4.50697, "tableAtk": 1.61417, "hpErrPct": 0.0003, "atkErrPct": 0.0652, "attackSpeed": 110, "moveSpeedMaxRatio": 1.15 },
+    { "round": 10, "n": 3, "hp": 5.8588, "atk": 1.696774, "tableHp": 5.85906, "tableAtk": 1.694879, "hpErrPct": -0.0044, "atkErrPct": 0.1118, "attackSpeed": 110, "moveSpeedMaxRatio": 1.15 },
+    { "round": 11, "n": 4, "hp": 7.030817, "atk": 1.864459, "tableHp": 7.030873, "tableAtk": 1.864367, "hpErrPct": -0.0008, "atkErrPct": 0.0049, "attackSpeed": 115, "moveSpeedMaxRatio": 1.15 },
+    { "round": 12, "n": 3, "hp": 8.788667, "atk": 1.8675, "tableHp": 8.788591, "tableAtk": 1.864367, "hpErrPct": 0.0009, "atkErrPct": 0.168, "attackSpeed": 115, "moveSpeedMaxRatio": 1.15 },
+    { "round": 13, "n": 5, "hp": 9.667333, "atk": 1.956364, "tableHp": 9.66745, "tableAtk": 1.957585, "hpErrPct": -0.0012, "atkErrPct": -0.0624, "attackSpeed": 115, "moveSpeedMaxRatio": 1.15 },
+    { "round": 14, "n": 1, "hp": 11.118909, "atk": 2.158065, "tableHp": 11.117567, "tableAtk": 2.153343, "hpErrPct": 0.0121, "atkErrPct": 0.2193, "attackSpeed": 115, "moveSpeedMaxRatio": 1.15 }
+  ],
+  "excluded": [
+    { "round": 15, "enemyId": "enemy_9025_aclts", "name": "“一个小节”", "reason": "莱塔尼亚盟约召唤物，四维均为图鉴白值，不属于普通敌方缩放样本" }
+  ]
+}
