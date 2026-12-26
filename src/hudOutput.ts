@@ -262,6 +262,23 @@ export function recSecs(r: { gameSecs?: number; battleSecs?: number }): number {
 }
 
 /**
+ * 记录里某一回合的 DPS 分母（口径同 `recSecs`：游戏钟优先、老存档退回真实钟）。
+ *
+ * `LiveStatus.gameSecs / battleSecs` 只在战斗阶段（state 4/5/6/100/104）有值；备战 / 结算时
+ * 输出卡还按 `charOutputRound` 留着上一场的行（ADR-0123）。那几拍的分母要从该回合已落盘的
+ * 记录里接住 —— 否则 DPS 整列都是「—」（ADR-0244）。
+ */
+function recordedRoundSecs(rec: Records | null, round: number): number {
+  if (!rec || !(round > 0)) return 0;
+  for (const p of rec.players ?? []) {
+    const r = p.rounds?.find((x) => x.round === round);
+    const secs = r ? recSecs(r) : 0;
+    if (secs > 0) return secs;
+  }
+  return 0;
+}
+
+/**
  * 这一回合**自己场上**每名干员有几只（ADR-0123 / ADR-0107 §2）。
  * `null` = 布阵还没记下来（或站位不可信）—— 调用方不过滤、退回老口径。
  */
@@ -762,11 +779,13 @@ export function createOutputProjection(): OutputProjection {
   function live(input: LiveProjectionInput): LiveProjection {
     const { status: st, records: rec, self, resolver } = input;
     const diagnostics: string[] = [];
-    const battleSecs = (() => {
+    const round = st?.charOutputRound || st?.round || 0;
+    const liveBattleSecs = (() => {
       const g = st?.gameSecs ?? 0;
       return g > 0 ? g : (st?.battleSecs ?? 0);
     })();
-    const round = st?.charOutputRound || st?.round || 0;
+    // 战斗结束后 LiveStatus 不再带钟，但输出卡还保留上一场的行：分母沿用该回合记录里的时长
+    const battleSecs = liveBattleSecs > 0 ? liveBattleSecs : recordedRoundSecs(rec, round);
     // 这一回合的布阵（不看是不是首领回合都算：`[output-ui]` 诊断要用）
     const field = selfFieldChars(rec, round, self, resolver);
     const others = otherFieldChars(rec, round, self, resolver);

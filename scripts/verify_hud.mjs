@@ -5566,6 +5566,40 @@ check(
         !carry.liveOutputRows.some((r) => r.charId === "char_c"),
     );
 
+    // 战斗结束后的备战 / 结算拍：LiveStatus 只在战斗阶段带游戏钟（其余阶段是 0），
+    // 但输出卡还留着上一场的行。分母必须沿用该回合记录里已落盘的 gameSecs，不能整个「—」。
+    {
+      const doneRec = mkRecords({
+        players: [
+          mkPlayer(1, [
+            mkRound(14, [mkChess("chess_a", { inst: 1 })], { gameSecs: 20, battleSecs: 40 }),
+          ]),
+        ],
+      });
+      const done = createOutputProjection().live({
+        status: mkStatus({
+          state: 3,
+          round: 15,
+          charOutputRound: 14,
+          gameSecs: 0,
+          battleSecs: 0,
+          charOutput: [{ charId: "char_a", damage: 1000 }],
+        }),
+        records: doneRec,
+        self: 1,
+        resolver,
+      });
+      check(
+        "输出投影·实况：战斗结束后 DPS 沿用该回合记录的游戏钟，不显示「—」（ADR-0244）",
+        done.liveBattleSecs === 20 &&
+          done.liveOutputTotalDps === 50 &&
+          done.liveOutputRows.length === 1 &&
+          done.liveOutputRows[0].secs === 20 &&
+          done.liveOutputRows[0].dps === 50 &&
+          /DPS 50（游戏时间 20秒）/.test(done.liveOutputRows[0].tip),
+      );
+    }
+
     // 结算拍：R15 的上行从本拍 status 清掉了，但 records 还留着最后一回合那份；
     // 最后一回合是首领时仍应画「对领袖」，而不是退回总表。
     const finalRecords = mkRecords({

@@ -12618,6 +12618,23 @@ struct CoinGainProbe {
 /// 等多少拍（约 0.5 s/拍 → 10 s）还没有客户端金币变化就放弃确认。
 const COIN_GAIN_TIMEOUT_TICKS: u32 = 20;
 
+/// 当前这一段还没封口的战斗时钟（ADR-0244）。
+///
+/// 整局是同一个 `BattleController`，所以用「钟回落」而不是地址切段；`provisional`
+/// = 这段是在刚进入战斗阶段时读到的、还没被一次回落证实 —— 第一次回落时丢掉。
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug)]
+struct BattleClockSeg {
+    bc: usize,
+    round: i32,
+    /// `m_realPlayTime`：真实秒（诊断用）
+    real: f32,
+    /// `s_fixedPlayTime`：游戏内秒（DPS 分母）；这一拍没读到就是 `None`
+    game: Option<f32>,
+    /// 入场待定段：第一次钟回落之前不往回合总时长里加
+    provisional: bool,
+}
+
 #[cfg(target_os = "windows")]
 #[derive(Default)]
 struct RecBook {
@@ -12780,20 +12797,22 @@ struct RecBook {
     ///
     /// `None` = 没人在写；换局时随 `RecBook` 一起重置。
     save_claim: Option<u64>,
-    /// **回合 → 这一场战斗打到过的最大游戏时钟**（`BattleController.m_realPlayTime`，秒；ADR-0160）。
-    /// 读到的就是精确的「从开打到现在」，取最大值即最终时长（不再按 poll 累加墙钟）。
+    /// **回合 → 已经结束的几段战斗之和 + 当前这一段**（秒；`m_realPlayTime`，ADR-0160 / 0244）。
+    /// 只在战斗阶段（4 / 5 / 6）累计，离开战斗阶段就封口（ADR-0244）。
     battle_secs: std::collections::BTreeMap<i32, f32>,
     /// 已经写过 `[battle] R<n> 结束` 的回合（同上，写最终时钟）。
     battle_done: std::collections::BTreeSet<i32>,
-    /// **正在打的那一场**：`(BattleController 地址, 回合, 这一拍读到的秒数)`。
-    /// 地址变了 = 换了一场（新一场从 0 起算），用来把旧钟的尾巴截掉。
-    battle_seg: Option<(usize, i32, f32)>,
+    /// **还没封口的那一段战斗**（ADR-0244）：`bc / 回合 / 真实钟 / 游戏钟 / 是否入场待定`。
+    ///
+    /// 同一场比赛里 `BattleController` 会被整个复用，地址不再能区分每段战斗；
+    /// 真正切段的信号是「钟回落到接近 0」。入场第一段可能是备战带出来的尾巴，
+    /// 所以先记成待定（provisional），第一次回落时整段丢掉；之后同一回合里的回落
+    /// （例如联防）才累加（ADR-0162 / 0163 / 0244）。
+    battle_seg: Option<BattleClockSeg>,
     /// **回合 → 已经结束的那几段战斗之和**（同一回合多段时累加）。
     battle_base: std::collections::BTreeMap<i32, f32>,
     /// **回合 → 游戏内战斗时长**（秒，`s_fixedPlayTime`，ADR-0163）。
     game_secs: std::collections::BTreeMap<i32, f32>,
-    /// 正在打的那一场的游戏钟：`(BattleController 地址, 回合, 这一拍读到的秒数)`。
-    game_seg: Option<(usize, i32, f32)>,
     /// 回合 → 已经结束的那几段游戏钟之和。
     game_base: std::collections::BTreeMap<i32, f32>,
     /// **由对局结束状态推断的奖杯数**（`settlement::trophy_from_settle`，PRTS 奖杯表；ADR-0206）。
@@ -12950,14 +12969,17 @@ impl RecBook {
         self.absorb_at(round, boards, escapes, in_match, self_index, 0)
     }
 
-    /// 与 `absorb` 相同，外加这一拍的**阶段**（`AutoChessGameStateType`）—— 布阵锁定用（ADR-0117）。
-    /// 记「这一回合实际打了多久」：按 **BattleController 地址**分段，取每段的游戏时钟（ADR-0162）。
+    /// 记「这一回合实际打了多久」（ADR-0160 / 0162 / 0163 / 0244）。
     ///
-    /// 为什么不能直接取最大值：换场时旧的 `BattleController` 还会多活几拍，那几拍读到的
-    /// 是**上一场**的钟（2026-12-11 实机 R15 开打读到 204 s，其实是 R14 的；新一场从 0 起算，
-    /// 结算 148 s）。地址一变就截断：把上一段的最后值记进它的回合，新一段从当前值重新起算。
+    /// **只在战斗阶段（4 作战 / 5 联防 / 6 首领战）累计**；一离开战斗阶段就把当前段封口
+    /// （`close_battle_seg`），备战 / 结算期间游戏钟再怎么涨都不再写进来 —— 2026-12-27 04:30
+    /// 那局 R14 只打了约 28 s，R15 备战 3.5 min 里钟涨到 208 s，旧实现把这截算进了 R14。
     ///
-    /// 返回 `true` = 这是**新的一段**（调用方写一行 `[battle]` 诊断）。
+    /// 同一把 `BattleController` 整局复用，切段靠**钟回落**而不是地址：
+    /// 刚进入战斗阶段的第一段可能是备战带出来的尾巴（`provisional`），第一次回落时整段丢掉；
+    /// 之后的回落（同一回合多段战斗，例如联防）把上一段加进 `*_base`，新一段接上。
+    ///
+    /// 返回 `true` = 开了新的一段（调用方写一行 `[battle]` 诊断）。
     fn absorb_phase(
         &mut self,
         round: i32,
@@ -12965,6 +12987,8 @@ impl RecBook {
         clock: Option<(usize, f32, Option<f32>)>,
     ) -> bool {
         if !matches!(state, 4 | 5 | 6) || !(1..=15).contains(&round) {
+            // 离开战斗阶段 = 这一场结束：封口，之后备战 / 结算里的钟涨爱涨多久都不算
+            self.close_battle_seg();
             return false;
         }
         let Some((bc, t, g)) = clock else { return false };
@@ -12973,106 +12997,100 @@ impl RecBook {
         }
         let g = g.filter(|v| v.is_finite() && *v >= 0.0);
 
-        // 游戏钟（`s_fixedPlayTime`）与真实钟同一段：只增、取最大；切段时累加。
-        let write_game = |this: &mut Self, seg_round: i32, seg_bc: usize, gv: f32| {
-            let last = match this.game_seg {
-                Some((gbc, grow, glast)) if gbc == seg_bc && grow == seg_round => glast,
-                _ => gv,
-            };
-            let v = last.max(gv);
-            this.game_seg = Some((seg_bc, seg_round, v));
-            let base = this.game_base.get(&seg_round).copied().unwrap_or(0.0);
-            this.game_secs.insert(seg_round, base + v);
-        };
-        let close_game = |this: &mut Self, seg_bc: usize, seg_round: i32| {
-            if let Some((gbc, grow, glast)) = this.game_seg {
-                if gbc == seg_bc && grow == seg_round {
-                    *this.game_base.entry(seg_round).or_insert(0.0) += glast;
-                    this.game_seg = None;
-                }
-            }
-        };
-
-        if let Some((seg_bc, seg_round, last)) = self.battle_seg {
-            if seg_bc == bc && seg_round == round {
-                // 回合没变、但钟回落：这是**真正开打**（之前的值是备战 / 入场），
-                // 丢掉复位前的值，从当前值重新起算 —— 否则短战斗会记成备战的时长。
-                let game_reset = match (g, self.game_seg) {
-                    (Some(gv), Some((gbc, grow, glast)))
-                        if gbc == bc && grow == round =>
-                    {
-                        gv + 0.5 < glast
+        if let Some(seg) = self.battle_seg {
+            if seg.bc == bc && seg.round == round {
+                // 确认过的段只认「两个钟都明显回落」（游戏钟先掉、实时钟晚一拍的那一拍照常取 max）。
+                // 入场待定段还认「回到开打附近」：回落后下一拍可能因为扫描慢了半拍落在 1~3 s。
+                let fresh = t < 3.0 && g.map_or(true, |v| v < 6.0);
+                let both_drop = t + 0.5 < seg.real
+                    && match (seg.game, g) {
+                        (Some(last), Some(now)) => now + 0.5 < last,
+                        _ => true,
+                    };
+                // 确认过的段不认 fresh（刚回落后 t 还小，连续几拍都 < 3 s 会把同一段反复切开）
+                let reset = both_drop || (seg.provisional && fresh);
+                if reset {
+                    // 入场待定段（多半是上一场 / 备战带出来的钟）整段丢掉；
+                    // 已经确认过的段（例如主战斗之后的联防）累加。
+                    if !seg.provisional {
+                        *self.battle_base.entry(round).or_insert(0.0) += seg.real;
+                        if let Some(gv) = seg.game {
+                            *self.game_base.entry(round).or_insert(0.0) += gv;
+                        }
                     }
-                    _ => false,
-                };
-                if t + 0.5 < last || game_reset {
-                    self.battle_seg = Some((bc, round, t));
-                    self.battle_secs.insert(round, t);
+                    self.battle_seg = Some(BattleClockSeg {
+                        bc,
+                        round,
+                        real: t,
+                        game: g,
+                        provisional: false,
+                    });
+                    let rb = self.battle_base.get(&round).copied().unwrap_or(0.0);
+                    self.battle_secs.insert(round, rb + t);
+                    let gb = self.game_base.get(&round).copied().unwrap_or(0.0);
                     if let Some(gv) = g {
-                        self.game_seg = Some((bc, round, gv));
-                        self.game_secs.insert(round, gv);
+                        self.game_secs.insert(round, gb + gv);
+                    } else if gb > 0.0 {
+                        self.game_secs.insert(round, gb);
                     } else {
-                        self.game_seg = None;
+                        self.game_secs.remove(&round);
                     }
                     return true;
                 }
-                // 还是同一场：时钟只增（暂停时可能停住），取最大
-                let v = last.max(t);
-                self.battle_seg = Some((seg_bc, seg_round, v));
-                let base = self.battle_base.get(&seg_round).copied().unwrap_or(0.0);
-                self.battle_secs.insert(seg_round, base + v);
-                if let Some(gv) = g {
-                    write_game(self, seg_round, seg_bc, gv);
-                }
-                return false;
-            }
-            if seg_bc == bc {
-                // **同一个 BattleController 跨回合复用**（2026-12-11 01:53 那局整局同一个 bc）：
-                // 回合已经翻了，但旧钟还会多活几拍。旧钟的尾巴仍归上一回合；等钟掉下来
-                // （新一场从 0 起算）再切段。钟已经很小也直接当新段，避免上一段恰好也很短。
-                let game_reset = match (g, self.game_seg) {
-                    (Some(gv), Some((gbc, grow, glast)))
-                        if gbc == bc && grow == seg_round =>
-                    {
-                        gv + 0.5 < glast || gv < 1.0
-                    }
-                    _ => false,
+                // 同一段：各自取最大（游戏钟可能先掉到 0，但实时钟还在旧值 ——
+                // 这一拍不能把旧游戏钟冲掉，等两钟都回落才切段）。
+                let real = seg.real.max(t);
+                let game = match (seg.game, g) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
                 };
-                if t + 0.5 < last || t < 1.0 || game_reset {
-                    *self.battle_base.entry(seg_round).or_insert(0.0) += last;
-                    close_game(self, seg_bc, seg_round);
-                    self.battle_seg = Some((bc, round, t));
-                    let base = self.battle_base.get(&round).copied().unwrap_or(0.0);
-                    self.battle_secs.insert(round, base + t);
-                    if let Some(gv) = g {
-                        self.game_seg = Some((bc, round, gv));
-                        let gbase = self.game_base.get(&round).copied().unwrap_or(0.0);
-                        self.game_secs.insert(round, gbase + gv);
-                    }
-                    return true;
-                }
-                let v = last.max(t);
-                self.battle_seg = Some((seg_bc, seg_round, v));
-                let base = self.battle_base.get(&seg_round).copied().unwrap_or(0.0);
-                self.battle_secs.insert(seg_round, base + v);
-                if let Some(gv) = g {
-                    write_game(self, seg_round, seg_bc, gv);
+                self.battle_seg = Some(BattleClockSeg { real, game, ..seg });
+                let rb = self.battle_base.get(&round).copied().unwrap_or(0.0);
+                self.battle_secs.insert(round, rb + real);
+                if let Some(gv) = game {
+                    let gb = self.game_base.get(&round).copied().unwrap_or(0.0);
+                    self.game_secs.insert(round, gb + gv);
                 }
                 return false;
             }
-            // 换了一场：上一段的最后值已经写进它的回合；新一段从 0 起算
-            *self.battle_base.entry(seg_round).or_insert(0.0) += last;
-            close_game(self, seg_bc, seg_round);
+            // 换回合 / 换战斗实例：旧段先封口（不再追加），新一段从头记
+            self.close_battle_seg();
         }
-        self.battle_seg = Some((bc, round, t));
-        let base = self.battle_base.get(&round).copied().unwrap_or(0.0);
-        self.battle_secs.insert(round, base + t);
+
+        // 新开一段。刚进战斗阶段时读到的钟可能是备战带出来的：先当待定段，
+        // 等第一次回落再丢；如果整场都没回落（HUD 中途接上），封口时照样算它。
+        let provisional = !(t < 3.0 && g.map_or(true, |v| v < 6.0));
+        self.battle_seg = Some(BattleClockSeg { bc, round, real: t, game: g, provisional });
+        let rb = self.battle_base.get(&round).copied().unwrap_or(0.0);
+        self.battle_secs.insert(round, rb + t);
         if let Some(gv) = g {
-            self.game_seg = Some((bc, round, gv));
-            let gbase = self.game_base.get(&round).copied().unwrap_or(0.0);
-            self.game_secs.insert(round, gbase + gv);
+            let gb = self.game_base.get(&round).copied().unwrap_or(0.0);
+            self.game_secs.insert(round, gb + gv);
         }
         true
+    }
+
+    /// 把当前还没封口的战斗段计入它所属回合，然后清空当前段（ADR-0244）。
+    ///
+    /// 只在**离开战斗阶段**或**换回合 / 换实例**时调。待定段也计入（HUD 中途接上时
+    /// 可能整场都等不到一次回落）；「待定段丢掉」只发生在同一段里的第一次回落。
+    fn close_battle_seg(&mut self) {
+        let Some(seg) = self.battle_seg.take() else { return };
+        *self.battle_base.entry(seg.round).or_insert(0.0) += seg.real;
+        let rb = self.battle_base.get(&seg.round).copied().unwrap_or(0.0);
+        self.battle_secs.insert(seg.round, rb);
+        if let Some(gv) = seg.game {
+            *self.game_base.entry(seg.round).or_insert(0.0) += gv;
+            let gb = self.game_base.get(&seg.round).copied().unwrap_or(0.0);
+            self.game_secs.insert(seg.round, gb);
+        } else {
+            let gb = self.game_base.get(&seg.round).copied().unwrap_or(0.0);
+            if gb > 0.0 {
+                self.game_secs.insert(seg.round, gb);
+            }
+        }
     }
 
     /// `(玩家序号, 实例 id)` → 棋子 id。自己序号已知就只看自己那行；未知时全表找、**唯一才用**
@@ -21374,7 +21392,8 @@ mod rec_round_tests {
         assert!(v.get("game_secs").is_none(), "不许漏出 snake_case");
     }
 
-    /// 战斗时长按 **BattleController 地址**分段：旧钟多活的几拍归上一回合，新一场从 0 起算。
+    /// 战斗时长按 **BattleController 地址**分段：换实例 = 新的一段（ADR-0162）。
+    /// 离开战斗阶段就封口，下一回合备战里的钟再高也不改写上一回合（ADR-0244）。
     #[cfg(target_os = "windows")]
     #[test]
     fn 回合战斗时长按战斗实例分段() {
@@ -21384,9 +21403,9 @@ mod rec_round_tests {
         assert!(b.absorb_phase(14, 6, Some((1, 50.0, None)))); // 第一场
         b.absorb_phase(14, 6, Some((1, 120.0, None)));
         assert_eq!(b.battle_secs.get(&14), Some(&120.0));
-        // R15 头几拍旧钟还在：仍归 R14，且把最后值补上
-        assert!(!b.absorb_phase(15, 6, Some((1, 150.0, None))));
-        assert_eq!(b.battle_secs.get(&14), Some(&150.0));
+        // 离开战斗阶段 → 封口；R15 备战里钟涨到 150 不再改写 R14
+        assert!(!b.absorb_phase(15, 3, Some((1, 150.0, None))));
+        assert_eq!(b.battle_secs.get(&14), Some(&120.0));
         assert!(!b.battle_secs.contains_key(&15));
         // 新一场（地址变了）：从 0 起算，归 R15
         assert!(b.absorb_phase(15, 6, Some((2, 0.4, None))));
@@ -21395,7 +21414,8 @@ mod rec_round_tests {
         assert_eq!(b.battle_secs.get(&15), Some(&42.5));
     }
 
-    /// 同一个 `BattleController` 跨回合复用时：旧钟尾巴归上一回合，钟掉下来才切到新回合。
+    /// 同一个 `BattleController` 跨回合复用时：上一场离开战斗阶段就封口；下一回合
+    /// 刚进战斗读到的是上一场多活的钟（待定），钟回落后丢掉它、从新值起算（ADR-0163 / 0244）。
     #[cfg(target_os = "windows")]
     #[test]
     fn 同一战斗实例跨回合按钟回落切段() {
@@ -21405,11 +21425,14 @@ mod rec_round_tests {
         b.absorb_phase(1, 6, Some((1, 50.0, Some(85.0))));
         assert_eq!(b.battle_secs.get(&1), Some(&50.0));
         assert_eq!(b.game_secs.get(&1), Some(&85.0));
-        // R2 头几拍旧钟还在（55 > 50）：仍归 R1，不写 R2
-        assert!(!b.absorb_phase(2, 6, Some((1, 55.0, Some(92.0)))));
-        assert_eq!(b.battle_secs.get(&1), Some(&55.0));
-        assert_eq!(b.game_secs.get(&1), Some(&92.0));
-        assert!(!b.battle_secs.contains_key(&2));
+        // 第 1 回合战斗结束 → 封口
+        assert!(!b.absorb_phase(2, 3, Some((1, 55.0, Some(92.0)))));
+        assert_eq!(b.battle_secs.get(&1), Some(&50.0));
+        assert_eq!(b.game_secs.get(&1), Some(&85.0));
+        // R2 头几拍同一个实例读到的是上一场多活的钟：待定，不回头改 R1
+        assert!(b.absorb_phase(2, 6, Some((1, 55.0, Some(92.0)))));
+        assert_eq!(b.battle_secs.get(&1), Some(&50.0));
+        assert_eq!(b.game_secs.get(&1), Some(&85.0));
         // 新一场从 0 起算：钟回落 → 切到 R2
         assert!(b.absorb_phase(2, 6, Some((1, 0.4, Some(0.6)))));
         assert_eq!(b.battle_secs.get(&2), Some(&0.4));
@@ -21434,6 +21457,84 @@ mod rec_round_tests {
         b.absorb_phase(1, 6, Some((1, 42.0, Some(63.0))));
         assert_eq!(b.battle_secs.get(&1), Some(&42.0));
         assert_eq!(b.game_secs.get(&1), Some(&63.0));
+    }
+
+    /// 战斗一离开战斗阶段就封口：备战期间游戏钟照涨，也不能再写进上一回合，更不能把
+    /// 上一场的尾巴带进下一回合。2026-12-27 04:30 那局：R14 只打了约 28 s，
+    /// R15 备战 3.5 分钟后进入战斗时读到同一把钟的 208.76 s，旧实现把它记进了 R14。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn 战斗结束后冻结时长_备战钟涨不再记上一回合() {
+        use super::RecBook;
+        let mut b = RecBook::default();
+        // R14 入场：先读到上一场 / 备战带下来的 37.37 s（不算数），回落之后才真正开打
+        assert!(b.absorb_phase(14, 6, Some((1, 37.4, Some(37.37)))));
+        b.absorb_phase(14, 6, Some((1, 0.23, Some(0.20))));
+        b.absorb_phase(14, 6, Some((1, 24.5, Some(45.0))));
+        assert_eq!(b.battle_secs.get(&14), Some(&24.5));
+        assert_eq!(b.game_secs.get(&14), Some(&45.0));
+        // 离开 boss 战 → 立刻封口，最后的 24.5 / 45.0 就是 R14 的终值
+        assert!(!b.absorb_phase(15, 3, Some((1, 52.6, Some(92.0)))));
+        assert_eq!(b.battle_secs.get(&14), Some(&24.5));
+        assert_eq!(b.game_secs.get(&14), Some(&45.0));
+        // 备战期间这把钟照涨（实测 game 到 203.6 / real 到 208.76），一拍都不许算
+        assert!(!b.absorb_phase(15, 3, Some((1, 200.0, Some(203.6)))));
+        assert!(!b.absorb_phase(15, 3, None));
+        assert_eq!(b.battle_secs.get(&14), Some(&24.5));
+        assert_eq!(b.game_secs.get(&14), Some(&45.0));
+        assert!(!b.battle_secs.contains_key(&15));
+        // R15 进入战斗，先读到的是沿用下来的 208.76 / 203.6 —— 这是准备阶段的钟，
+        // 既不能再写 R14，也不能当 R15 的时长
+        assert!(b.absorb_phase(15, 6, Some((1, 208.76, Some(203.6)))));
+        assert_eq!(b.battle_secs.get(&14), Some(&24.5));
+        assert_eq!(b.game_secs.get(&14), Some(&45.0));
+        // 钟回落到 0 才算真正开打
+        b.absorb_phase(15, 6, Some((1, 0.55, Some(0.03))));
+        b.absorb_phase(15, 6, Some((1, 40.58, Some(63.05))));
+        assert_eq!(b.battle_secs.get(&15), Some(&40.58));
+        assert_eq!(b.game_secs.get(&15), Some(&63.05));
+        assert_eq!(b.battle_secs.get(&14), Some(&24.5));
+        // 结算（state 7）同样封口：last 之后的任何读都不再改时长
+        assert!(!b.absorb_phase(15, 7, Some((1, 40.7, Some(63.1)))));
+        assert_eq!(b.battle_secs.get(&15), Some(&40.58));
+        assert_eq!(b.game_secs.get(&15), Some(&63.05));
+    }
+
+    /// 同一回合里的**真实多段战斗**（作战 → 联防，都是战斗阶段）要累加；
+    /// 只有「第一次回落前」的入场段才因为可能是备战尾巴而丢掉（ADR-0162 / 0163 / 0244）。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn 同回合多段战斗累加_联防不再覆盖主战斗() {
+        use super::RecBook;
+        let mut b = RecBook::default();
+        // 入场读到上一场留下的 37.37 / 37.4：先记作待定段，回落时整段丢掉
+        assert!(b.absorb_phase(3, 4, Some((1, 37.4, Some(37.37)))));
+        assert!(b.absorb_phase(3, 4, Some((1, 0.23, Some(0.20)))));
+        assert_eq!(b.battle_secs.get(&3), Some(&0.23));
+        assert_eq!(b.game_secs.get(&3), Some(&0.2));
+        // 主战斗到 52.58 / 92.0
+        b.absorb_phase(3, 4, Some((1, 52.58, Some(92.0))));
+        assert_eq!(b.battle_secs.get(&3), Some(&52.58));
+        assert_eq!(b.game_secs.get(&3), Some(&92.0));
+        // 联防开始：游戏钟先掉到 0、实时钟这一拍还停在 52.58（实测会差一拍）。
+        // 这一拍不能把主战斗的 92.0 冲掉；下一拍两边都回落才切段。
+        assert!(!b.absorb_phase(3, 5, Some((1, 52.58, Some(0.0)))));
+        assert_eq!(b.battle_secs.get(&3), Some(&52.58));
+        assert_eq!(b.game_secs.get(&3), Some(&92.0));
+        assert!(b.absorb_phase(3, 5, Some((1, 0.57, Some(0.53)))));
+        assert!((*b.battle_secs.get(&3).unwrap() - (52.58 + 0.57)).abs() < 0.001);
+        assert!((*b.game_secs.get(&3).unwrap() - (92.0 + 0.53)).abs() < 0.001);
+        // 联防打到 28.5 / 28.45；离开战斗阶段 → 封口，两段相加
+        b.absorb_phase(3, 5, Some((1, 28.5, Some(28.45))));
+        assert!(!b.absorb_phase(4, 3, Some((1, 30.0, Some(30.0)))));
+        let real = *b.battle_secs.get(&3).unwrap();
+        let game = *b.game_secs.get(&3).unwrap();
+        assert!((real - (52.58 + 28.5)).abs() < 0.001, "real={real}");
+        assert!((game - (92.0 + 28.45)).abs() < 0.001, "game={game}");
+        // 离开之后备战的钟再怎么涨都不算
+        b.absorb_phase(4, 3, Some((1, 80.0, Some(160.0))));
+        assert_eq!(b.battle_secs.get(&3), Some(&real));
+        assert_eq!(b.game_secs.get(&3), Some(&game));
     }
 
     /// 游戏钟 `s_fixedPlayTime` 是 32.32 定点：低 32 位小数，除数 `2^32`。
