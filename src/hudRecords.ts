@@ -40,6 +40,8 @@ export interface RecChessView {
    * 编码是游戏内部的网格坐标（`262152` = 行 4 列 8），界面只判符号，不显示数字。
    */
   pos: number;
+  /** 朝向原值（`-1` = 没读到）；与 `pos` 同表同源，界面暂不翻译、不显示（ADR-0245） */
+  direction: number;
   /** 这只棋子的站位读到了没有（`false` = 这一排分不出上阵 / 备战区，见 `splitChess`） */
   posKnown: boolean;
   /** 0 干员 / 1 装备 / 2 法术 */
@@ -551,6 +553,7 @@ function chessView(c: RecChess, resolver: ChessResolver, owner: number): RecChes
     charId: hit.charId ?? null,
     tier: hit.tier ?? 0,
     pos: c.pos,
+    direction: c.direction ?? -1,
     posKnown: c.posKnown === true,
     kind: c.kind,
     // 道具的判据以**内存的槽位**为准（1 装备 / 2 法术），数据表只用来兜底：

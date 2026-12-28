@@ -687,6 +687,13 @@ export interface RecChess {
    */
   pos: number;
   /**
+   * 朝向（`ChessPositionInfo.direction` 的**原值**；`-1` / 老存档没有这一格 = 没读到）。
+   *
+   * 与 `pos` 同一张站位表、同一套自检（`posKnown`）；读到就原样留存，不由坐标推，
+   * 界面暂不翻译、也不显示（ADR-0245）。
+   */
+  direction?: number;
+  /**
    * 这只棋子的站位**读到了没有**（站位表里有它这一条）。
    *
    * `false` + 老存档没有这一格 → 界面退回「干员全画在布阵」的老口径（`splitChess`）：

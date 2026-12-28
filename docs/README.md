@@ -225,6 +225,7 @@
 | [`adr/0242-enemy-scale-2026-12-23.md`](./adr/0242-enemy-scale-2026-12-23.md) | ADR-0242：12-23 更新后的终极模拟生命 / 攻击倍率与攻速、移速 | 2026-12-23 20:30 闪断更新后，用一局完整的多人·终极模拟（R1–R15，42 种敌人） |
 | [`adr/0243-debug-only-enemy-sampling.md`](./adr/0243-debug-only-enemy-sampling.md) | ADR-0243：敌人数值采样只在 debug 构建启用 | `enemy_stats_start` 只在启用 Cargo `debug_assertions` 的 debug 构建自动启动；release 构建不建采样线程、不读敌人属性、不写 `enemy-stats/*.jsonl`。debug 构建的采样口径、字段与对表脚本不变。 |
 | [`adr/0244-battle-duration-freeze-after-combat.md`](./adr/0244-battle-duration-freeze-after-combat.md) | ADR-0244：战斗时长只在战斗阶段累计，结束后冻结；实况 DPS 沿用该回合已落盘的时长 | `RecBook` 的战斗时长只在战斗阶段（state 4 / 5 / 6）累计，一离开战斗阶段就封口； |
+| [`adr/0245-record-chess-direction.md`](./adr/0245-record-chess-direction.md) | ADR-0245：对局记录保留棋子朝向原值 | 对局记录的每枚棋子新增 `RecChess.direction`（`ChessPositionInfo.direction` 的**原值**， |
 
 
 ## guides —— 操作手册

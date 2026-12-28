@@ -632,6 +632,11 @@ pub struct RecChess {
     /// **负数 = 整备区槽位**（-1 ~ -9），**0 = 没摆放**（游戏给的默认值，不算上阵）。
     /// 能不能拿来分排看 `pos_known`。
     pub pos: i32,
+    /// 朝向（`ChessPositionInfo.direction` 的**原值**；表里没有这一条 = -1）。
+    ///
+    /// 与 `pos` 同表同条、读到就记：不过滤、不翻译，也不由 `pos` 推（ADR-0245）。
+    /// 这份表可不可信仍看 `posKnown`；界面暂不使用这个值。
+    pub direction: i32,
     /// 这份站位**可信**吗（`true` = 可以按 `pos > 0` 分「上阵 / 备战区」，见 `read_player_battle` 的两道自检）。
     ///
     /// `false` 时界面退回老口径「干员全画在布阵」（`splitChess`）—— 读不到就说读不到，
@@ -11433,6 +11438,7 @@ fn read_player_battle(h: w::Handle, pbd: usize) -> (Vec<RecChess>, Vec<RecBond>)
                 id,
                 // 站位等这一排棋子全读出来再判（要先知道这位玩家有哪些实例，见下面的自检）
                 pos: -1,
+                direction: -1,
                 pos_known: false,
                 kind,
                 inst,
@@ -11441,12 +11447,14 @@ fn read_player_battle(h: w::Handle, pbd: usize) -> (Vec<RecChess>, Vec<RecBond>)
             });
         }
     }
-    // 站位**原值先无条件记进记录**（用户 2026-12-06：「position 的值记录下来，但 UI 上暂时不用体现」）：
-    // 表里有这条就把 `position` 原样写上，不过滤、不校验 —— 存档里能查到游戏给的原始数字，
-    // 以后要解网格坐标、要按别的口径分排，都不必再打一局。
+    // 站位**原值先无条件记进记录**（用户 2026-12-06：「position 的值记录下来，但 UI 上暂时不用体现」；
+    // 2026-12-29：「朝向也要保留」）：表里有这条就把 `position` / `direction` 原样写上，
+    // 不过滤、不校验 —— 存档里能查到游戏给的原始数字，以后要解网格坐标、要按朝向画，
+    // 都不必再打一局。
     for c in chess.iter_mut() {
-        if let Some((_, p)) = pos_entries.iter().find(|(i, _)| *i == c.inst) {
+        if let Some((_, p, d)) = pos_entries.iter().find(|(i, _, _)| *i == c.inst) {
             c.pos = *p;
+            c.direction = *d;
         }
     }
     // `pos_known` = 这份站位**可信**（能拿来分「上阵 / 备战区」）：
@@ -11458,10 +11466,10 @@ fn read_player_battle(h: w::Handle, pbd: usize) -> (Vec<RecChess>, Vec<RecBond>)
     // 两条都过才置 `pos_known`；否则它是 false，界面退回老口径「干员全画在布阵」（`splitChess`）——
     // 读不到就说读不到，不拿猜测冒充上阵。
     {
-        let entry_of: HashMap<i32, i32> = pos_entries.iter().copied().collect();
+        let entry_of: HashMap<i32, i32> = pos_entries.iter().map(|(i, p, _)| (*i, *p)).collect();
         let insts: std::collections::HashSet<i32> =
             chess.iter().filter(|c| c.inst > 0).map(|c| c.inst).collect();
-        let foreign = pos_entries.iter().filter(|(i, _)| !insts.contains(i)).count();
+        let foreign = pos_entries.iter().filter(|(i, _, _)| !insts.contains(i)).count();
         let on_field = chess
             .iter()
             .filter(|c| c.kind == 0 && entry_of.get(&c.inst).map(|p| *p > 0).unwrap_or(false))
@@ -20285,26 +20293,29 @@ fn list_i32(h: w::Handle, list_va: u64, max: usize) -> Vec<i32> {
     crate::memread::list_i32(&LiveMem(h), list_va, max)
 }
 
-/// **站位表** → `[(instId, position)]`（ADR-0107）。
+/// **站位表** → `[(instId, position, direction)]`（ADR-0107 / ADR-0245）。
 ///
 /// 客户端 `PlayerBattleData.chessPositionInfos@0x28` / 服务端 prep 条目 `positions@0x40` 是
 /// **同一个类**（`ChessPositionInfo`）：`instId@0x10 · position@0x14 · chessType@0x18 · direction@0x1C`。
-/// `position` **按原值返回，不过滤**：非负 = 上阵、负数 = 备战区，符号就是唯一要用的信息。
+/// `position` / `direction` 都**按原值返回，不过滤**：`position` 非负 = 上阵、负数 = 备战区；
+/// `direction` 只留给记录，界面不解释。
 ///
 /// 只收 `instId > 0` 且不重复的条目 —— 指错对象时宁可空着（空表 = 「没读到」，
 /// 界面会退回老口径），也不把垃圾当站位。
 #[cfg(target_os = "windows")]
-fn positions_of_list(h: w::Handle, lp: u64) -> Vec<(i32, i32)> {
-    let mut out: Vec<(i32, i32)> = Vec::new();
+fn positions_of_list(h: w::Handle, lp: u64) -> Vec<(i32, i32, i32)> {
+    let mut out: Vec<(i32, i32, i32)> = Vec::new();
     for p in list_items(h, lp, 64) {
         let p = p as usize;
         let (Some(inst), Some(pos)) = (w::rd_i32(h, p + 0x10), w::rd_i32(h, p + 0x14)) else {
             continue;
         };
-        if inst <= 0 || out.iter().any(|(i, _)| *i == inst) {
+        // 朝向与 position 同一条：读不到就留 -1，不因为朝向没读到而丢掉这条 position。
+        let direction = w::rd_i32(h, p + 0x1C).unwrap_or(-1);
+        if inst <= 0 || out.iter().any(|(i, _, _)| *i == inst) {
             continue;
         }
-        out.push((inst, pos));
+        out.push((inst, pos, direction));
     }
     out
 }
@@ -21855,6 +21866,46 @@ mod rec_round_tests {
         assert_eq!(round.chess.len(), 1);
         assert_eq!(round.chess[0].id, "chess_b", "保留进入战斗后的那一拍");
         assert!(round.chess[0].pos > 0, "上阵 / 备战区没被翻回去");
+    }
+
+    /// 朝向原值也要入记录（ADR-0245）：与 `pos` 一起随回合布阵快照保存、锁定，
+    /// 序列化后的键名是 `direction`。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn 朝向原值随布阵入记录并锁定() {
+        use super::{RecBoard, RecBook, RecChess};
+        let board = |pos: i32, direction: i32| RecBoard {
+            index: 1,
+            hp: 20,
+            connect: Some(true),
+            chess: vec![RecChess {
+                id: "chess_a".into(),
+                pos,
+                direction,
+                pos_known: true,
+                kind: 0,
+                inst: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut b = RecBook::default();
+        // 进首领战：可信站位 → 覆盖并锁定
+        b.absorb_at(14, vec![board(262152, 1)], vec![], true, 1, 6);
+        // 之后的备战 / 结算读到另一份布阵（棋子挪了位置也转了向）→ 不许覆盖
+        b.absorb_at(14, vec![board(262153, 3)], vec![], true, 1, 3);
+        let snap = b.snapshot(1);
+        let round = snap.players[0]
+            .rounds
+            .iter()
+            .find(|r| r.round == 14)
+            .expect("R14 那一行");
+        assert_eq!(round.chess[0].direction, 1, "保留进战斗那一拍的朝向");
+        let v = serde_json::to_value(&snap).unwrap();
+        assert_eq!(
+            v["players"][0]["rounds"][0]["chess"][0]["direction"], 1,
+            "朝向原值进存档，键名是 direction"
+        );
     }
 
     /// 每回合生命首末：同一回合第一次读到记 `hpStart`，之后刷 `hpEnd` —— 两者之差就是掉血。

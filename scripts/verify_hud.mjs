@@ -3504,7 +3504,7 @@ check(
     /fn positions_of_list\(/.test(read("src-tauri", "src", "memrounds.rs")) &&
     !/\(0\.\.=200\)\.contains\(&pos\)/.test(read("src-tauri", "src", "memrounds.rs")) &&
     // 原值**读到就记**（`pos = *p` 不在自检分支里），`posKnown` 才是可信标记
-    /if let Some\(\(_, p\)\) = pos_entries\.iter\(\)\.find/.test(
+    /if let Some\(\(_, p, d\)\) = pos_entries\.iter\(\)\.find/.test(
       read("src-tauri", "src", "memrounds.rs"),
     ) &&
     /c\.pos = \*p;/.test(read("src-tauri", "src", "memrounds.rs")) &&
@@ -3537,6 +3537,18 @@ check(
     !/\.ia-lineup\.bench/.test(hudSrc) &&
     /c\.pos > 0 \? "上阵" : "备战区"/.test(hudSrc) &&
     /站位没读到/.test(hudSrc),
+);
+
+// 用户 2026-12-29：「朝向也要保留。」
+check(
+  "对局记录保留朝向原值（ADR-0245）：同一张站位表读到就记、随布阵锁定，前端视图透传",
+  /pub direction: i32,/.test(read("src-tauri", "src", "memrounds.rs")) &&
+    /direction: -1,/.test(read("src-tauri", "src", "memrounds.rs")) &&
+    /w::rd_i32\(h, p \+ 0x1C\)/.test(read("src-tauri", "src", "memrounds.rs")) &&
+    /c\.direction = \*d;/.test(read("src-tauri", "src", "memrounds.rs")) &&
+    /direction\?: number;/.test(read("src", "liveRounds.ts")) &&
+    /direction: number;/.test(recKernel) &&
+    /direction: c\.direction \?\? -1/.test(recKernel),
 );
 
 // 用户 2026-12-06：「历史记录中，玩家自带的棋子好像识别不出来？」
@@ -3866,11 +3878,12 @@ check(
           {
             round: 14,
             chess: [
-              { id: "chess_char_1_20_a", pos: 1, posKnown: true, kind: 0, inst: 11 },
+              { id: "chess_char_1_20_a", pos: 1, direction: 2, posKnown: true, kind: 0, inst: 11 },
               { id: "chess_char_5_diy2_b", pos: 1, posKnown: true, kind: 0, inst: 12 },
               {
                 id: "chess_item_3_04_e_b",
                 pos: -1,
+                direction: 3,
                 posKnown: true,
                 kind: 1,
                 inst: 13,
@@ -3938,6 +3951,13 @@ check(
       unknown1?.charId === null &&
       diy2?.name === "乙" &&
       diy2?.charId === "char_2",
+  );
+  check(
+    "记录视图：朝向原值原样透传，老存档缺这一格按 -1（ADR-0245）",
+    normal1?.direction === 2 &&
+      item1?.direction === 3 &&
+      unknown1?.direction === -1 &&
+      diy1?.direction === -1,
   );
 }
 
