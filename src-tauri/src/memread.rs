@@ -20,7 +20,7 @@ pub(crate) trait MemSource {
 const PTR_MIN: u64 = 0x1_0000;
 const PTR_MAX: u64 = 0x8000_0000_0000;
 
-fn rd_i32<S: MemSource + ?Sized>(src: &S, va: usize) -> Option<i32> {
+pub(crate) fn rd_i32<S: MemSource + ?Sized>(src: &S, va: usize) -> Option<i32> {
     let mut b = [0u8; 4];
     let got = src.read(va, &mut b)?;
     if got < 4 {
@@ -29,7 +29,7 @@ fn rd_i32<S: MemSource + ?Sized>(src: &S, va: usize) -> Option<i32> {
     Some(i32::from_le_bytes(b))
 }
 
-fn rd_u64<S: MemSource + ?Sized>(src: &S, va: usize) -> Option<u64> {
+pub(crate) fn rd_u64<S: MemSource + ?Sized>(src: &S, va: usize) -> Option<u64> {
     let mut b = [0u8; 8];
     let got = src.read(va, &mut b)?;
     if got < 8 {

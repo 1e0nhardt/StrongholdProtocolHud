@@ -226,6 +226,8 @@
 | [`adr/0243-debug-only-enemy-sampling.md`](./adr/0243-debug-only-enemy-sampling.md) | ADR-0243：敌人数值采样只在 debug 构建启用 | `enemy_stats_start` 只在启用 Cargo `debug_assertions` 的 debug 构建自动启动；release 构建不建采样线程、不读敌人属性、不写 `enemy-stats/*.jsonl`。debug 构建的采样口径、字段与对表脚本不变。 |
 | [`adr/0244-battle-duration-freeze-after-combat.md`](./adr/0244-battle-duration-freeze-after-combat.md) | ADR-0244：战斗时长只在战斗阶段累计，结束后冻结；实况 DPS 沿用该回合已落盘的时长 | `RecBook` 的战斗时长只在战斗阶段（state 4 / 5 / 6）累计，一离开战斗阶段就封口； |
 | [`adr/0245-record-chess-direction.md`](./adr/0245-record-chess-direction.md) | ADR-0245：对局记录保留棋子朝向原值 | 对局记录的每枚棋子新增 `RecChess.direction`（`ChessPositionInfo.direction` 的**原值**， |
+| [`adr/0246-status-candidate-cap-and-weak-rescan.md`](./adr/0246-status-candidate-cap-and-weak-rescan.md) | ADR-0246：状态候选上限放宽到 100,000 / 线程；只扫到状态对象时也补找 DataCenter | 普通形状状态候选的每线程上限从 20,000 放宽到 100,000；并修正「只扫到状态对象」 |
+| [`adr/0247-status-via-service-static-chain.md`](./adr/0247-status-via-service-static-chain.md) | ADR-0247：状态对象改走服务静态实例链 | 服务端状态对象（`AutoChessBattleSceneStatus`）多一条**零扫堆**的获取路径：引导时把 |
 
 
 ## guides —— 操作手册
